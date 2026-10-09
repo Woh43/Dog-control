@@ -1,5 +1,7 @@
 # Units: m, s, N, rad unless the key specifies otherwise. Versioned startup-only settings.
 control:
+  sole_rolling_model: 0.0
+  body_follow_ratio: 0.0
   edge_margin_m: 0.02
   support_margin_m: 0.03
   target_tolerance_m: 0.02
