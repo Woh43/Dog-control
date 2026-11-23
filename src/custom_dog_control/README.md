@@ -21,7 +21,7 @@ ROS 2 Humble 四足模型式 NMPC＋WBC 控制包。真机与 Gazebo 复用控�
 | 站姿 | 地面到 `base` 原点 0.34 m；名义髋角 0 rad，左右足心间距约 0.2787 m |
 | PD 起身／起身稳定 | 髋／大腿／小腿 Kp **66／66／99**，Kd 均为 **1.2**；可能受预算缩放 |
 | MPC_STANCE／TROT 关节 PD | 髋／大腿／小腿 Kp **38.4／38.4／57.6**，Kd 均为 **2.2**；可能受预算缩放 |
-| 公共速度限制 | 前后 0.05 m/s、侧向 0.05 m/s、偏航 0.20 rad/s |
+| 公共速度限制 | 前后 ±1.0 m/s、侧向 ±0.6 m/s、偏航 ±3.0 rad/s |
 | 速度变化率限制 | 平移 0.2 m/s²，偏航 1.0 rad/s² |
 | 关节目标速度变化率限制 | 400 rad/s²；用于 WBC 和电机 `dq_des` |
 | 名义高度加速度修正 | 上限 2 m/s²，不平移足端目标 |
@@ -88,8 +88,7 @@ src/custom_dog_control/scripts/run_fortress.sh gui:=true
 
 ```bash
 source src/custom_dog_control/scripts/env.sh
-ros2 run custom_dog_control keyboard_teleop.py --ros-args \
-  -p max_speed_x:=0.05 -p max_speed_y:=0.05 -p max_speed_yaw:=0.2
+ros2 run custom_dog_control keyboard_teleop.py
 ```
 
 默认现代布局：`3` 请求起身，完成后 `4` 使能 Trot；`W/S` 调前后、`A/D` 调侧向、`J/L` 调偏航，空格或 `X` 归零，`Esc` 软件急停。命令是增量保持，归零后保持 MPC_STANCE，不原地踏步。只运行一个命令来源；上述键盘示例对应默认 `legacy_joy_layout:=false`。
@@ -102,7 +101,7 @@ CUSTOM_DOG_BUILD_ONLY=1 src/custom_dog_control/scripts/build_simulation.sh
 
 `build_simulation.sh` 未设 `CUSTOM_DOG_BUILD_ONLY=1` 时会在构建后启动 Gazebo Classic；`run_simulation.sh`、`test_simulation.sh` 也走 Classic，不能把其结果标为 Fortress 电机侧 PD 结果。
 
-更高速度使用独立 `controllers_file` profile，修改该文件的限速后传给 Fortress；`task_file` 可独立覆盖优化配置。公共限速仍为 0.05／0.05／0.2。运行速度扫描前，应确保测试与仿真位于同一专用 ROS domain，无键盘或其他测试同时发布命令。例如已运行合适限速的独立仿真后：
+运行速度扫描时，测试与仿真使用同一专用 ROS domain，并关闭其他速度输入。以下命令在公共限速范围内测试前进。自定义控制器或优化配置可分别通过 `controllers_file` 和 `task_file` 加载。
 
 ```bash
 source src/custom_dog_control/scripts/env.sh
@@ -207,6 +206,15 @@ MPC_TROT → 停车与新站立策略 → MPC_STANCE
 
 Run Dog／`run_real.sh` 默认另存 rosbag 到本工作区的 `log/rosbag/latest/bag`；下一次启动只替换带录包器所属标记的 `latest`，不清理其他日志。录制现有 IMU、完整关节反馈、手柄、诊断、模式、接触计划、里程计、TF 和模型话题，`/cmd_vel` 有发布者时也会录制；不增加发布频率。按 64 MiB 分片，保留首片与最新七片，通常约 512 MiB 加写入边界开销，长运行的中间片段会丢弃。`record_bag:=false` 可关闭，`bag_directory:=/绝对路径/latest` 可改目录；直接 `ros2 launch` 且未设置 `CUSTOM_DOG_ROSBAG_DIR` 时默认为 `~/.ros/custom_dog/rosbag/latest/bag`。
 
+在工作区根目录加载 ROS 环境后，可离线分析已保存的 bag 或 `control-diagnostics.jsonl`，无需回放或启动控制器。省略输入路径时，工具按修改时间选取工作区、已配置录包目录和 ROS 启动日志中最近的记录，结果中保留来源路径。报告按模式列出各关节的跟踪误差、同一采样时刻的 FF＋PD 请求，以及首次记录的 FAULT。
+
+```bash
+source src/custom_dog_control/scripts/env.sh
+python3 tools/analyze_control_recording.py --output log/analysis/control-summary.json
+```
+
+普通运动包中的 SDK effort 缺少独立的关节侧力矩标定。台架若另有已标定的 `JointState` 同步记录，应使用关节侧速度（rad/s）和克服传动阻力所需的有符号力矩（N·m）。测量条件为无接触、已消除重力与夹具负载、包含双向多档匀速及重复段。[`fit_calf_friction.py`](../../tools/fit_calf_friction.py) 从该话题提取匀速段，按腿拟合库仑摩擦和黏滞系数，并报告留出数据上的力矩预测误差。运行 `python3 tools/fit_calf_friction.py --help` 可查看输入字段和试验参数。
+
 真机入口默认另开 `cycle_trace:=true`，在**本次 ROS 日志目录的 `cycle-trace/`** 保存逐周期二进制记录（默认 Run Dog 约 250 Hz，随实际 update/read 执行，不额外补帧）。控制记录包含策略序号、同一查询时刻的新旧名义参考、插值节点、WBC 参考及 QP 力矩/建模 PD、最终控制接口五分量和同反馈样本的 FF/P/D；硬件记录包含上一 `write()` 的整数时间戳与序号、限幅后的命令、下一 `read()` 各电机最终 17 字节发送包、16 字节接收缓冲及 SDK 调用时刻/验收标志。本机控制管理器会分别采样 `update()`／`write()` 的 ROS 时间，不能假设两者相等；分析器使用源 `write()` 的单调时间落在控制结束至下一周期开始的唯一区间，并核对完整五分量命令，不能按文件行号或最近 ROS 时间硬配。后台写盘，控制线程仅复制到预分配队列，满队列丢记录且计数；每流按 64 MiB 分片，保留首片及最新三片，约 256 MiB。写盘失败仅停记录。`cycle_trace:=false` 可关闭；它独立于 rosbag 和 10 Hz 诊断，也不启用仿真 trace。
 
 离线运行 `python3 tools/analyze_cycle_trace.py --trace-dir /本次ROS日志目录/cycle-trace --output /分析输出目录`（从工作区根目录）。分析关联命令与发送，分别检查策略替换、同策略 q/dq、软件 FF＋PD 与 QP 建模总请求、SDK 编码和等待下一 `read()` 的时间，并报告缺口、丢帧及未正常关闭的文件。SDK 边界时刻不是设备实际执行时刻；合成力矩是软件请求，不是测得的电机力矩。上述记录与离线核验不构成承重/行走验收。
@@ -246,7 +254,7 @@ colcon test-result --verbose
 
 This ROS 2 Humble package provides model-based quadruped velocity control with OCS2 SQP NMPC and weighted whole-body QP control. Hardware and simulation share the controller core but use different actuator interfaces. RL policies and the removed precision-footstep runtime are outside this repository. Development and merges target `RC2027`.
 
-Shared YAML defaults are **250 Hz** controller/WBC, **50 Hz** NMPC with two runtime solver threads, a **0.40 s** full Trot cycle, **0.10 m** planned swing height, and a **0.34 m** nominal base-origin height. PD stand-up and settling use joint-side Kp **66/66/99** and Kd **1.2**; MPC_STANCE and TROT use Kp **38.4/38.4/57.6** and Kd **2.2**, subject to sampled budget scaling. The public velocity limits remain **0.05/0.05 m/s and 0.20 rad/s**. High-speed tests use isolated profiles.
+Shared YAML defaults are **250 Hz** controller/WBC, **50 Hz** NMPC with two runtime solver threads, a **0.40 s** full Trot cycle, **0.10 m** planned swing height, and a **0.34 m** nominal base-origin height. PD stand-up and settling use joint-side Kp **66/66/99** and Kd **1.2**; MPC_STANCE and TROT use Kp **38.4/38.4/57.6** and Kd **2.2**, subject to sampled budget scaling. Hardware and default Fortress share command limits of **±1.0 m/s forward, ±0.6 m/s lateral and ±3.0 rad/s yaw**.
 
 PD stand-up targets the nominal joint angles directly. Under load, it relies on position error to generate holding torque.
 
@@ -263,6 +271,8 @@ Earlier [16-case tuning comparisons](../../docs/validation/wbc-weight-rolling-20
 Current hardware work is restricted to zero-torque, zero-gain communication and IMU checks. `run_dog.sh` can automatically execute nonzero startup alignment and is not a zero-output check. Diagnostics publish at about 10 Hz; timing P99 uses 512 samples. Simulation trace is prohibited on hardware. The standalone [timing tool](../../tools/run_timing_identification.py) now records zero-command parallel IO, isolated estimator/NMPC/WBC computation, and receive-only IMU consumption. On 2026-11-16, IO and IO-plus-compute P99 were 1.77 and 3.05 ms, exceeding the 1 ms budget. It does not measure production ROS callback timing, internal sensor filtering, or motor application/physical response; SDK effort and torque-constant conventions remain uncalibrated. See the [hardware guide](../../docs/hardware.md).
 
 Run Dog / `run_real.sh` also records selected existing sensor, joint, command, diagnostic, mode, contact-plan, odometry, TF and model topics to `log/rosbag/latest/bag` in this workspace, without increasing publisher rates. The next launch replaces only the recorder-owned `latest` directory. It keeps the first and newest seven 64 MiB splits, approximately 512 MiB plus write-boundary overhead; long runs lose intermediate segments. Disable with `record_bag:=false` or change the directory with `bag_directory:=/absolute/path/latest`. Direct `ros2 launch` without `CUSTOM_DOG_ROSBAG_DIR` defaults to `~/.ros/custom_dog/rosbag/latest/bag`; a topic is recorded only when its publisher exists.
+
+After sourcing the workspace, run `python3 tools/analyze_control_recording.py --output log/analysis/control-summary.json` offline from the workspace root. With no input path it selects the most recently modified recording from the project bag and ROS launch-log locations. It also accepts an explicit bag directory or the initial `control-diagnostics.jsonl` with its retained segments. It reports sampled joint tracking, modeled FF + PD requests, and the first recorded fault. For bench measurements with independently calibrated joint-side torque, [fit_calf_friction.py](../../tools/fit_calf_friction.py) estimates each calf’s Coulomb and viscous friction from bidirectional constant-speed trials and validates the estimates on held-out data.
 
 Real launches also default to `cycle_trace:=true`: bounded native binary streams in this run's ROS log directory, `cycle-trace/`, follow each actual controller update/read (normally 250 Hz with Run Dog). They capture policy sequence and old/new nominal references at the same query time, interpolation nodes, WBC/QP and modeled PD, final interface FF/P/D, and the subsequent `read()`'s final 17-byte SDK packets/16-byte receive buffers and host timestamps. The local controller manager samples update/write ROS timestamps separately. Join by the retained monotonic write time in the unique controller-end/next-start interval and verify all five command fields; never use row number or nearest ROS timestamp. Preallocated producer queues feed background writers; full queues drop records with counters. Each stream retains the first and newest three 64 MiB splits, about 256 MiB. IO failure disables only tracing; `cycle_trace:=false` disables it explicitly. Analyze with `python3 tools/analyze_cycle_trace.py --trace-dir /run/log/cycle-trace --output /analysis/output` from the workspace root. Missing records/unclean files are reported. Host SDK timestamps do not measure motor execution, and reconstructed FF+PD is a software request rather than measured torque; no motion acceptance is implied.
 

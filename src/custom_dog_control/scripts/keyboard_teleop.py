@@ -33,13 +33,12 @@ class KeyboardTeleop(Node):
     def __init__(self):
         super().__init__('keyboard_teleop')
         self.declare_parameter('publish_rate', 20.0)
-        # Match the controller's validated command envelope. A small
-        # normalized increment keeps terminal key-repeat controllable while
-        # still allowing the complete range to be reached deliberately.
+        # Match the shared command limits. Keyboard increments are fractions
+        # of the configured maximum on the corresponding axis.
         self.declare_parameter('increment', 0.05)
-        self.declare_parameter('max_speed_x', 1.5)
-        self.declare_parameter('max_speed_y', 1.0)
-        self.declare_parameter('max_speed_yaw', 2.0)
+        self.declare_parameter('max_speed_x', 1.0)
+        self.declare_parameter('max_speed_y', 0.6)
+        self.declare_parameter('max_speed_yaw', 3.0)
 
         self.publish_rate = float(self.get_parameter('publish_rate').value)
         self.increment = float(self.get_parameter('increment').value)

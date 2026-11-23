@@ -16,7 +16,6 @@ import sys
 import time
 
 import rclpy
-from sensor_msgs.msg import Joy
 
 from simulation_fortress_test import add_motion_safety_arguments, angle_delta
 from simulation_planar_test import PlanarAcceptance
@@ -76,23 +75,6 @@ class SpeedSweepAcceptance(PlanarAcceptance):
         self.previous_truth_yaw = None
         self.unwrapped_yaw = 0.0
         super().__init__(args)
-
-    def publish_legacy_joy(self, vx, vy, yaw, button):
-        # Explicit normalization matches the isolated simulation controller
-        # profile. Requested-command diagnostics independently catch a mismatch.
-        normalized = (-yaw/self.args.joy_limit_yaw,
-                      -vx/self.args.joy_limit_x, -vy/self.args.joy_limit_y)
-        if any(abs(value) > 1.000001 for value in normalized):
-            raise RuntimeError("command exceeds explicitly configured legacy Joy limits")
-        joy = Joy()
-        joy.axes = [normalized[0], normalized[1], -1.0, normalized[2], 0.0, -1.0]
-        joy.buttons = [0]*10
-        if button is not None:
-            joy.buttons[button] = 1
-            if button != 7:
-                joy.axes[2] = 1.0
-        self.motion_guard.set_command(vx, vy)
-        self.joy_publisher.publish(joy)
 
     def on_truth(self, message):
         if message.header.frame_id != "world":
@@ -291,9 +273,9 @@ def main():
     parser.add_argument("--yaw-levels", type=parse_levels, default=parse_levels("0.4,0.8,1.2"))
     parser.add_argument("--already-standing", action="store_true")
     parser.add_argument("--legacy-joy", action="store_true")
-    parser.add_argument("--joy-limit-x", type=float, default=0.5)
-    parser.add_argument("--joy-limit-y", type=float, default=0.5)
-    parser.add_argument("--joy-limit-yaw", type=float, default=1.5)
+    for axis in ("x", "y", "yaw"):
+        parser.add_argument(f"--joy-limit-{axis}", type=float,
+                            help=f"Check that the running controller has this {axis} velocity limit")
     parser.add_argument("--truth-topic", default="/ground_truth/odom")
     parser.add_argument("--startup-timeout", type=float, default=900.0)
     parser.add_argument("--wall-factor", type=float, default=25.0)
@@ -339,6 +321,7 @@ def main():
     code = 1
     try:
         node.startup()
+        report["active_legacy_joy_limits_x_y_yaw"] = node.joy_limits
         report["simulation_preflight_passed"] = True
         node.hold("initial_stance", 3.0, "MPC_STANCE")
         signs = {"both": (1, -1), "positive": (1,), "negative": (-1,)}[args.direction]

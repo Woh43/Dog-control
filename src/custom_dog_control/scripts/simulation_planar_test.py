@@ -19,7 +19,7 @@ import rclpy
 from sensor_msgs.msg import Joy
 
 from simulation_fortress_test import (
-    FortressAcceptance, add_motion_safety_arguments, angle_delta,
+    FortressAcceptance, add_motion_safety_arguments, angle_delta, legacy_test_speed,
 )
 
 
@@ -69,6 +69,7 @@ class PlanarAcceptance(FortressAcceptance):
                 raise RuntimeError("unexpected WBC backend")
             if self.latest.get("policy_mode") != "15":
                 continue
+            self.read_legacy_joy_limits()
             self.simulation_verified = True
             print("MPC_STANCE ready: advancing /clock, physics truth, IMU and 12 joints", flush=True)
             return
@@ -184,8 +185,8 @@ def main():
     parser.add_argument("--settle-duration", type=float, default=1.0)
     parser.add_argument("--soak-duration", type=float, default=0.0,
                         help="Additional final stance simulation seconds")
-    parser.add_argument("--speed", type=float, default=0.05)
-    parser.add_argument("--yaw-rate", type=float, default=0.20)
+    parser.add_argument("--speed", type=float, help="Translation in m/s; default 0.05, subject to legacy Joy deadband")
+    parser.add_argument("--yaw-rate", type=float, help="Yaw in rad/s; default 0.20, subject to legacy Joy deadband")
     parser.add_argument("--min-height", type=float, default=0.18)
     parser.add_argument("--max-height", type=float, default=0.40)
     parser.add_argument("--max-tilt", type=float, default=0.35)
@@ -201,7 +202,8 @@ def main():
                 args.reverse_speed_threshold, args.reverse_duration)
     if not all(math.isfinite(value) and value > 0 for value in positive) or args.min_height >= args.max_height:
         parser.error("timeouts and limits must be finite positive values, min-height < max-height")
-    if not 0.04 < args.speed <= 0.10 or not 0.15 < args.yaw_rate <= 0.30:
+    if ((args.speed is not None and not 0.04 < args.speed <= 0.10) or
+            (args.yaw_rate is not None and not 0.15 < args.yaw_rate <= 0.30)):
         parser.error("this basic-direction test limits speed to (0.04,0.10] and yaw rate to (0.15,0.30]")
     if not 3.0 <= args.phase_duration <= 10.0:
         parser.error("phase-duration must be 3..10 simulation seconds")
@@ -219,6 +221,16 @@ def main():
     code = 1
     try:
         node.wait_standing_ready()
+        if args.legacy_joy:
+            args.speed = legacy_test_speed(args.speed, 0.05, node.joy_limits[:2])
+            args.yaw_rate = legacy_test_speed(args.yaw_rate, 0.20, node.joy_limits[2:])
+            if args.speed > 0.10 or args.yaw_rate > 0.30:
+                raise ValueError("active Joy deadband exceeds the basic-direction test range")
+        else:
+            args.speed = 0.05 if args.speed is None else args.speed
+            args.yaw_rate = 0.20 if args.yaw_rate is None else args.yaw_rate
+        report["settings"].update(speed=args.speed, yaw_rate=args.yaw_rate)
+        report["active_legacy_joy_limits_x_y_yaw"] = node.joy_limits
         report["simulation_preflight_passed"] = True
         node.settle("initial_stance")
         cases = (

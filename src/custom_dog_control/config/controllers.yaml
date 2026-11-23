@@ -160,12 +160,12 @@ nmpc_wbc_controller:
     simulation_passive_leg_kp: 60.0
     # 仿真趴姿保持的十二关节 Kd，单位 N·m·s/rad。
     simulation_passive_kd: 0.35
-    # 指令机身前后速度绝对值上限，单位 m/s；当前公共配置是低速验收范围，高速试验用独立配置放开。
-    velocity_limit_x: 0.05
+    # 真机与仿真共用的机身前后速度指令上限，单位 m/s。
+    velocity_limit_x: 1.0
     # 指令机身左右速度绝对值上限，单位 m/s；REP-103 规定 y 正方向向左。
-    velocity_limit_y: 0.05
+    velocity_limit_y: 0.6
     # 指令偏航角速度绝对值上限，单位 rad/s；它们限制命令，不等于实测超速保护阈值。
-    velocity_limit_yaw: 0.20
+    velocity_limit_yaw: 3.0
     # 对 vx、vy 分别限制的指令变化率，单位 m/s²；超时停车同样经过此斜坡。
     acceleration_limit_xy: 0.2
     # 偏航角速度指令变化率上限，单位 rad/s²。

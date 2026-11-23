@@ -469,7 +469,7 @@ src/custom_dog_control/scripts/run_dog.sh
 
 电机配置顺序固定为 FR、FL、RR、RL，每腿 hip、thigh、calf。方向映射按旧驱动与当前 URDF 坐标推导，并通过 launch 参数开放。零输出通信只能确认协议反馈，不能物理确认关节正方向；正式标定与带力矩动作前仍需核对安装方向。
 
-真机与 Fortress 从同一 `controllers.yaml` 读取主循环 250 Hz、NMPC 50 Hz、求解线程 2，以及起身/WBC 增益、步态和速度限制；`real_controller.yaml` 只覆盖时钟、硬件/启动等差异。主循环预算 4 ms、NMPC 请求周期 20 ms 均为目标值，尚不能视为完整活动模式实测达标。公共低速限制为前后/侧向各 0.05 m/s、偏航 0.2 rad/s。
+真机与 Fortress 从同一 `controllers.yaml` 读取主循环 250 Hz、NMPC 50 Hz、求解线程 2，以及起身/WBC 增益、步态和速度限制；`real_controller.yaml` 只覆盖时钟、硬件/启动等差异。主循环预算 4 ms、NMPC 请求周期 20 ms 均为目标值，尚不能视为完整活动模式实测达标。公共速度指令范围为前后 ±1.0 m/s、侧向 ±0.6 m/s、偏航 ±3.0 rad/s。
 
 当前安装版本的仿真与最新 `real.launch` PTY 实际参数已重新对照：并集 73 项中 64 项相同，其余涉及 `use_sim_time`、`hardware_mode`、`simulation_passive_hold`、`joint_limit_tolerance_rad`、四项 `/clock` QoS 与 `robot_description`。描述差异包含 IO 插件、仿真传感器、初始姿态和碰撞配置；惯性、视觉和运动学关节一致。两路使用同一控制器库、规范 URDF 和 NMPC task/reference；controller_manager 均为 250 Hz，29 份共享文件指纹一致。真机参数来自完整启动 PTY，不代表实物承重运动通过。参数差异与指纹见 [兼容验收记录](compatibility-validation-20261103.md)。
 

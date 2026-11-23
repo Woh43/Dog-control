@@ -20,6 +20,7 @@ import rclpy
 from diagnostic_msgs.msg import DiagnosticArray
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
+from rcl_interfaces.srv import GetParameters
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
@@ -31,6 +32,18 @@ JOINTS = tuple(
     for leg in ("FR", "FL", "RR", "RL")
     for joint in ("hip", "thigh", "calf")
 )
+
+LEGACY_JOY_DEADBAND = 0.08  # LegacyJoystickAxis in JoystickMapping.hpp
+
+
+def legacy_test_speed(requested, preferred, limits):
+    """Pick a representable default, while preserving an explicit test command."""
+    if requested is None:
+        requested = max(preferred, *(LEGACY_JOY_DEADBAND * limit for limit in limits))
+    if not all(LEGACY_JOY_DEADBAND * limit <= requested <= limit for limit in limits):
+        raise ValueError(f"{requested:g} cannot be commanded with the active legacy "
+                         f"Joy limits {limits} and {LEGACY_JOY_DEADBAND:.0%} deadband")
+    return requested
 
 
 def quaternion_rpy(q):
@@ -72,6 +85,7 @@ class FortressAcceptance(Node):
         self.imu_valid = False
         self.last_imu_wall = 0.0
         self.simulation_verified = False
+        self.joy_limits = None
         self.motion_guard = PhysicsMotionGuard(args)
         self.mode_history = []
         self.phases = []
@@ -153,15 +167,38 @@ class FortressAcceptance(Node):
             joy.buttons[button] = 1
             self.joy_publisher.publish(joy)
 
+    def read_legacy_joy_limits(self):
+        if not self.args.legacy_joy:
+            return
+        client = self.create_client(GetParameters, "/nmpc_wbc_controller/get_parameters")
+        try:
+            if not client.wait_for_service(timeout_sec=self.args.telemetry_timeout):
+                raise RuntimeError("controller parameter service unavailable")
+            keys = ["velocity_limit_x", "velocity_limit_y", "velocity_limit_yaw"]
+            future = client.call_async(GetParameters.Request(names=keys + ["legacy_joy_layout"]))
+            rclpy.spin_until_future_complete(self, future, timeout_sec=self.args.telemetry_timeout)
+            if not future.done() or future.result() is None:
+                raise RuntimeError("could not read the controller's legacy Joy limits")
+            values = future.result().values
+            if len(values) != 4 or not values[3].bool_value:
+                raise RuntimeError("legacy Joy test requires legacy_joy_layout:=true")
+            limits = tuple(value.double_value for value in values[:3])
+            if not all(math.isfinite(value) and value > 0 for value in limits):
+                raise RuntimeError(f"invalid active controller velocity limits: {limits}")
+            for axis, limit in zip(("x", "y", "yaw"), limits):
+                expected = getattr(self.args, f"joy_limit_{axis}", None)
+                if expected is not None and not math.isclose(expected, limit):
+                    raise ValueError(f"expected Joy limit {axis}={expected:g}, controller uses {limit:g}")
+            self.joy_limits = limits
+        finally:
+            self.destroy_client(client)
+
     def publish_legacy_joy(self, vx, vy, yaw, button):
-        # Exercise the original event2joy axes through the production callback;
-        # no /cmd_vel is published in this test mode. These limits match the
-        # shared initial profile in controllers.yaml.
-        normalized = (-yaw / 0.20, -vx / 0.05, -vy / 0.05)
-        if any(abs(value) > 1.000001 for value in normalized):
-            raise RuntimeError("legacy Joy test exceeds the shared low-speed profile")
+        normalized = tuple(-speed / limit for speed, limit in zip((vx, vy, yaw), self.joy_limits))
+        if any(abs(value) > 1.000001 or 0 < abs(value) < LEGACY_JOY_DEADBAND for value in normalized):
+            raise ValueError(f"command {(vx, vy, yaw)} exceeds the active Joy range or falls in its deadband")
         joy = Joy()
-        joy.axes = [normalized[0], normalized[1], -1.0, normalized[2], 0.0, -1.0]
+        joy.axes = [normalized[2], normalized[0], -1.0, normalized[1], 0.0, -1.0]
         joy.buttons = [0] * 10
         if button is not None:
             joy.buttons[button] = 1
@@ -213,6 +250,7 @@ class FortressAcceptance(Node):
                 raise RuntimeError("unexpected NMPC backend")
             if self.latest.get("wbc_backend") != "legged::WeightedWbc":
                 raise RuntimeError("unexpected WBC backend")
+            self.read_legacy_joy_limits()
             self.simulation_verified = True
             print("PASSIVE ready: advancing simulation clock, physics odometry, IMU and 12 joints", flush=True)
             return
@@ -317,7 +355,8 @@ def main():
     parser.add_argument("--startup-timeout", type=float, default=900.0)
     parser.add_argument("--wall-factor", type=float, default=25.0)
     parser.add_argument("--telemetry-timeout", type=float, default=5.0)
-    parser.add_argument("--speed", type=float, default=0.05)
+    parser.add_argument("--speed", type=float,
+                        help="Forward speed in m/s; default 0.05 or the smallest higher legacy Joy speed")
     parser.add_argument("--walk-duration", type=float, default=10.0)
     parser.add_argument("--resume-duration", type=float, default=6.0)
     parser.add_argument("--min-height", type=float, default=0.18)
@@ -331,7 +370,7 @@ def main():
                 args.overspeed_duration, args.reverse_speed_threshold, args.reverse_duration)
     if not all(math.isfinite(value) and value > 0 for value in positive) or args.min_height >= args.max_height:
         parser.error("timeouts/limits must be finite positive values, with min-height < max-height")
-    if not 0.04 < args.speed <= 0.15 or min(args.walk_duration, args.resume_duration) < 2.0:
+    if (args.speed is not None and not 0.04 < args.speed <= 0.15) or min(args.walk_duration, args.resume_duration) < 2.0:
         parser.error("speed must be in (0.04,0.15] and movement phases at least 2 simulation seconds")
     rclpy.init(args=[])
     node = FortressAcceptance(args)
@@ -346,6 +385,14 @@ def main():
     code = 1
     try:
         node.wait_ready()
+        if args.legacy_joy:
+            args.speed = legacy_test_speed(args.speed, 0.05, node.joy_limits[:1])
+            if args.speed > 0.15:
+                raise ValueError("active Joy deadband exceeds the 0.15 m/s forward test range")
+        elif args.speed is None:
+            args.speed = 0.05
+        report["settings"]["speed"] = args.speed
+        report["active_legacy_joy_limits_x_y_yaw"] = node.joy_limits
         report["simulation_preflight_passed"] = True
         if args.legacy_joy:
             start = node.seconds()

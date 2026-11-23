@@ -16,6 +16,7 @@ import unittest
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 from simulation_speed_sweep_test import body_velocity, parse_levels, weighted_mean
+from simulation_fortress_test import FortressAcceptance, legacy_test_speed
 
 
 def quaternion(roll, pitch, yaw, scale=1.0):
@@ -98,6 +99,24 @@ class SpeedSweepMeasurements(unittest.TestCase):
             with self.subTest(levels=value):
                 with self.assertRaises(argparse.ArgumentTypeError):
                     parse_levels(value)
+
+    def test_legacy_defaults_and_explicit_deadband(self):
+        self.assertEqual(legacy_test_speed(None, .05, (.05,)), .05)
+        self.assertEqual(legacy_test_speed(None, .05, (1.0, .6)), .08)
+        self.assertEqual(legacy_test_speed(None, .2, (3.0,)), .24)
+        with self.assertRaisesRegex(ValueError, "deadband"):
+            legacy_test_speed(.05, .05, (1.0,))
+
+    def test_legacy_joy_normalizes_using_loaded_axis_limits(self):
+        messages = []
+        node = SimpleNamespace(joy_limits=(1.0, .6, 3.0),
+                               motion_guard=SimpleNamespace(set_command=lambda x, y: None),
+                               joy_publisher=SimpleNamespace(publish=messages.append))
+        FortressAcceptance.publish_legacy_joy(node, 1.0, -.6, 1.5, 2)
+        self.assertEqual(list(messages[0].axes), [-.5, -1., 1., 1., 0., -1.])
+        self.assertEqual(messages[0].buttons[2], 1)
+        with self.assertRaisesRegex(ValueError, "deadband"):
+            FortressAcceptance.publish_legacy_joy(node, .05, 0., 0., None)
 
 
 if __name__ == "__main__":
