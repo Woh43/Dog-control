@@ -61,6 +61,9 @@ class RealLaunchTimingTest(unittest.TestCase):
         self.assertNotIn('candidate', self.message)
         self.assertFalse(manager['use_sim_time'])
         self.assertEqual(controller['hardware_mode'], 'real')
+        self.assertTrue(controller['legacy_joy_layout'])
+        self.assertEqual([controller[f'velocity_limit_{axis}'] for axis in ('x', 'y', 'yaw')],
+                         [1.0, 0.6, 3.0])
 
     def test_lowering_a_custom_rate_tightens_failure_budget_and_preserves_gains(self):
         config = yaml.safe_load((PACKAGE / 'config/controllers.yaml').read_text())

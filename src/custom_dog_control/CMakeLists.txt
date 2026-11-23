@@ -385,6 +385,16 @@ if(BUILD_TESTING AND CUSTOM_DOG_CONTROL_BUILD_TESTING)
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/test/test_analyze_cycle_trace.py
   )
+  add_test(
+    NAME test_analyze_control_recording
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test/test_analyze_control_recording.py
+  )
+  add_test(
+    NAME test_fit_calf_friction
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test/test_fit_calf_friction.py
+  )
   ament_add_gtest(test_cycle_trace test/test_cycle_trace.cpp)
   target_include_directories(test_cycle_trace PRIVATE include)
   target_link_libraries(test_cycle_trace pthread)
