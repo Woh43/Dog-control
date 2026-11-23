@@ -298,7 +298,7 @@ def main():
     parser.add_argument('--port', default='/dev/ttyUSB0')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--duration', type=float, default=30)
-    parser.add_argument('--consumer-hz', type=float, default=1000)
+    parser.add_argument('--consumer-hz', type=float, default=250)
     parser.add_argument('--consumer-cpus', default='4-7')
     parser.add_argument('--consumer-binary', type=Path)
     parser.add_argument('--self-test', action='store_true')

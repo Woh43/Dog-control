@@ -183,8 +183,7 @@ class FortressMotorSystem final : public gz_ros2_control::GazeboSimSystemInterfa
     // itself stays in the motor and does not wait for another host sample.
     ObserveTime(time);
     if (pending_valid_) {
-      // Normal 500 Hz operation needs at most 25 packets for the allowed
-      // 50 ms delay. Bound memory even if reads repeat at a frozen timestamp.
+      // Bound memory even if reads repeat at a frozen simulation timestamp.
       if (delayed_.size() >= kMaxDelayedCommands) {
         Reset();
         RCLCPP_ERROR(nh_->get_logger(), "Motor simulation delay queue overflow; commands cleared");

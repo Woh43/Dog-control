@@ -165,7 +165,7 @@ mpc
   coldStart                       false  ; false 表示保留上轮解作热启动；true 会在每次求解前重置求解器。
   debugPrint                      false  ; OCS2 MPC 性能调试输出开关。
   mpcDesiredFrequency             50  ; OCS2 通用期望频率，单位 Hz；本项目真实节拍由 controllers.yaml.mpc_frequency_hz 驱动。
-  mrtDesiredFrequency             1000  ; OCS2 通用策略执行期望频率，单位 Hz；实际 WBC 频率由 controller_manager.update_rate 驱动。
+  mrtDesiredFrequency             250  ; OCS2 通用策略执行期望频率，单位 Hz；实际 WBC 频率由 controller_manager.update_rate 驱动。
 }
 
 ; 启动初始化的 24 维质心状态，进入运行后由状态估计持续更新。

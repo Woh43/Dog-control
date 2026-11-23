@@ -10,11 +10,11 @@ ROS 2 Humble 四足模型式 NMPC＋WBC 控制包。真机与 Gazebo 复用控�
 
 ### 当前公共配置
 
-参数以 [controllers.yaml](config/controllers.yaml)、[task.info](config/nmpc/task.info) 和 [Fortress 启动文件](launch/fortress.launch.py) 为准；下表核对于 2026-11-17。频率是配置目标，桌面仿真不证明板载实时期限。
+参数以 [controllers.yaml](config/controllers.yaml)、[task.info](config/nmpc/task.info) 和 [Fortress 启动文件](launch/fortress.launch.py) 为准；下表核对于 2026-11-23。频率是配置目标，桌面仿真不证明板载实时期限。
 
 | 项目 | 默认值与含义 |
 | --- | --- |
-| 主控／状态估计／WBC | 公共 YAML 1000 Hz；桌面 Run Dog 默认覆盖为 250 Hz |
+| 主控／状态估计／WBC | 250 Hz（Fortress、直接真机入口和桌面 Run Dog） |
 | NMPC | 50 Hz，运行时求解线程数 2，预测时域 1.0 s |
 | Trot | 完整周期 0.40 s，每组对角腿摆动约 0.20 s，无四足支撑重叠 |
 | 摆足 | 规划抬脚高度 0.10 m，不等同于实测足底净空 |
@@ -30,7 +30,7 @@ ROS 2 Humble 四足模型式 NMPC＋WBC 控制包。真机与 Gazebo 复用控�
 | 姿态前推 | `imu_orientation_prediction_max_s=0`，默认保持最新 AHRS 姿态 |
 | 实验执行模式 | 延迟窗口预算、主机总力矩输出、名义关节参考、关节加速度耦合均默认关闭 |
 
-起身目标包含模型静力补偿：`q_target=q_nominal+(g-Jᵀf)/Kp`，接触力用于平衡浮基座力／力矩。它是对 15.15 kg 模型的估计，不能用名义关节角直接替代。PASSIVE、CALIBRATION、FAULT 不使用上表主动阶段高增益保持。
+起身 PD 的位置目标直接使用表中的名义站姿角。纯 PD 在承重时通过位置误差产生支撑力矩，因此实际站高可能低于名义高度。PASSIVE、CALIBRATION、FAULT 不使用上表主动阶段高增益保持。
 
 NMPC 的主要 Q 对角项为：归一化线动量 100／20／100、角动量 10／30／30、位置 xyz 1000／1000／**2000**、欧拉姿态 yaw／pitch／roll 100／300／300；每条腿关节位置 20／5／2.5。`task.info` 的 R 模板整体缩放为 `1e-3`，12 个足端力项填 1，12 个关节速度项填 5000；不要将这些模板系数当作关节 PD 或直接的电机力矩惩罚。
 
@@ -127,7 +127,7 @@ Fortress 默认 `actuator_model:=motor_pd`，每个 1 ms 物理步根据当前�
 | `simulation_friction_velocity_scale` | 0.05 rad/s |
 | `use_sim_ground_truth` | false；独立评估仍可读取真值 |
 
-5 ms 和摩擦系数是仿真假设，**尚未通过真机辨识**。1000 Hz 外环的一周期约 1 ms，不能继续套用历史 500 Hz 的 2 ms。小腿附加 2:1 齿轮连杆，总减速比为 12.66；髋／大腿仍有电机内部 6.33 减速。摩擦输入已在关节输出侧，不重复乘减速比；髋／大腿附加摩擦设 0 不表示内部摩擦严格为零。
+5 ms 和摩擦系数是仿真假设，**尚未通过真机辨识**。当前 250 Hz 外环的一个周期为 4 ms，仿真物理步为 1 ms。小腿附加 2:1 齿轮连杆，总减速比为 12.66；髋／大腿仍有电机内部 6.33 减速。摩擦输入已在关节输出侧，不重复乘减速比；髋／大腿附加摩擦设 0 不表示内部摩擦严格为零。
 
 附加负载为 `-Fc*tanh(dq/0.05)-B*dq`，不包含静摩擦锁止、齿隙、正反向差异、连杆位置相关阻力或真实电流／热限制。摩擦参数接受 1 个统一值、3 个关节类型值或 12 个关节值；12 值顺序为 FR、FL、RR、RL，每腿依次髋、大腿、小腿。它们仅适用于 `motor_pd`。停机、安全输出、超时、无效反馈和时钟回退会清空延迟队列，旧包不会恢复后重放。
 
@@ -142,13 +142,13 @@ src/custom_dog_control/scripts/run_fortress.sh gui:=true \
 
 这仍保留外环一周期及物理步相位延迟。默认 Fortress profile 根据额外延迟派生计划接触信任 delay／ramp 为 5／10 ms，零额外延迟时为 0／0；自定义 `controllers_file` 保留其自设值，也可通过 `simulation_estimator_planned_contact_delay_s`／`simulation_estimator_planned_contact_ramp_s` 显式覆盖。这是计划接触的信任时序，**不是实测触地或足底力**。
 
-1000 Hz 估计器在两帧 100 Hz IMU 之间保持输入并按实际控制步长积分。姿态前推默认关闭；真机 AHRS 主机接收时间与设备内部延迟不是同一个量，AHRS／gyro 对齐未标定。可选球足半径 0.026 m 只修正平地无滑动球足的速度观测和足心位置预测；不改变 NMPC/WBC 接触模型，显式 `ContactSupport.center_velocity` 仍由调用者提供。实际半径与适用条件尚未标定。
+250 Hz 估计器在两帧 100 Hz IMU 之间保持输入并按实际控制步长积分。姿态前推默认关闭；真机 AHRS 主机接收时间与设备内部延迟不是同一个量，AHRS／gyro 对齐未标定。可选球足半径 0.026 m 只修正平地无滑动球足的速度观测和足心位置预测；不改变 NMPC/WBC 接触模型，显式 `ContactSupport.center_velocity` 仍由调用者提供。实际半径与适用条件尚未标定。
 
 ### 最新仿真结果与不足
 
-2026-11-16 的[5／20 ms 配套延迟对照](../../docs/validation/delay5-comparison-20261116.json)使用相同源码、安装库和输入 profile，在两个新世界中各顺序测试 0.5／1.0 m/s，各 20 秒并最终站立 30 秒。只联动改变电机额外指令延迟及估计器计划接触信任延后，ramp 保持 10 ms；两组均通过原脚本检查，未记录名义力矩越限。1 m/s 下实际速度为 0.9586／1.0281 m/s（20／5 ms），横滚峰峰值 4.48°／2.08°，总请求最大名义限值占用 94.0%／78.2%，摆动足机身坐标 FK 误差 RMS 为 13.60／6.52 mm。5 ms 的平均高度升至 0.3461 m，0.5 m/s 高度峰峰值从 5.02 增至 7.17 mm；仍存在高度偏差和波动。仅一次前进对照，不代替多方向重复回归或真机验收。
+2026-11-16 在 1000／50 Hz 下完成的[5／20 ms 配套延迟对照](../../docs/validation/delay5-comparison-20261116.json)使用相同源码、安装库和输入 profile，在两个新世界中各顺序测试 0.5／1.0 m/s，各 20 秒并最终站立 30 秒。只联动改变电机额外指令延迟及估计器计划接触信任延后，ramp 保持 10 ms；两组均通过原脚本检查，未记录名义力矩越限。1 m/s 下实际速度为 0.9586／1.0281 m/s（20／5 ms），横滚峰峰值 4.48°／2.08°，总请求最大名义限值占用 94.0%／78.2%，摆动足机身坐标 FK 误差 RMS 为 13.60／6.52 mm。5 ms 的平均高度升至 0.3461 m，0.5 m/s 高度峰峰值从 5.02 增至 7.17 mm；仍存在高度偏差和波动。仅一次前进对照，不代替多方向重复回归或真机验收。
 
-2026-11-15 可视化展示使用当时的 20 ms 额外延迟（当前默认已改为 5 ms），控制增益、步态、100 Hz IMU 和摩擦保持原配置，仅在隔离 profile 放开速度限制；关闭真值反馈。**一个新世界中顺序执行**前进 0.5 m/s、1.0 m/s 各 20 秒，阶段间停车，最后站立 30 秒，不是两次独立重复试验。精简证据与原始文件指纹见[展示记录](../../docs/validation/simulation-showcase-20261115.json)。
+2026-11-15 可视化展示使用当时的 1000／50 Hz 配置和 20 ms 额外延迟（当前默认已改为 5 ms），控制增益、步态、100 Hz IMU 和摩擦保持原配置，仅在隔离 profile 放开速度限制；关闭真值反馈。**一个新世界中顺序执行**前进 0.5 m/s、1.0 m/s 各 20 秒，阶段间停车，最后站立 30 秒，不是两次独立重复试验。精简证据与原始文件指纹见[展示记录](../../docs/validation/simulation-showcase-20261115.json)。
 
 | 指标 | 0.5 m/s 阶段 | 1.0 m/s 阶段 |
 | --- | ---: | ---: |
@@ -186,9 +186,9 @@ src/custom_dog_control/scripts/run_fortress.sh gui:=true \
 
 本轮硬件检查限于**零力矩、零增益通信和 IMU 数据**。以下只说明软件接口；没有自动起身、台架激励或真机行走验收。机器人只有 IMU 与关节反馈，无足底接触传感器，计划接触和运动学接触估计不能标成实测足底力。SDK `effort` 含义、力矩标定、扭矩常数 0.63895 N·m/A 的轴侧与电流约定仍需确认，暂不据此改力矩上限。
 
-`build_real.sh` 只构建、不打开电机端口；`run_real.sh` 会进入真实硬件链路。桌面 `run_dog.sh` 释放本工具身份匹配的 mode 0 监视占用并启动真机，默认以 `control_frequency_hz:=250 use_rviz:=false` 运行并保留单次预对位，用户显式参数可覆盖；**预对位会发送非零力矩，即使控制器仍显示 PASSIVE**，不能把该入口作为零输出检查命令。预对位关节侧幅值髋／大腿／小腿为 0.95／0.63／1.52 N·m，通信或心跳失效时中止且不自动重试；真实辅助流程仍未验收。详细启动参数以[硬件说明](../../docs/hardware.md)为准。
+`build_real.sh` 只构建、不打开电机端口；`run_real.sh` 会进入真实硬件链路。桌面 `run_dog.sh` 释放本工具身份匹配的 mode 0 监视占用并启动真机，继承公共 250／50 Hz 配置，默认关闭 RViz 并保留单次预对位，用户显式参数可覆盖；**预对位会发送非零力矩，即使控制器仍显示 PASSIVE**，不能把该入口作为零输出检查命令。预对位关节侧幅值髋／大腿／小腿为 0.95／0.63／1.52 N·m，通信或心跳失效时中止且不自动重试；真实辅助流程仍未验收。详细启动参数以[硬件说明](../../docs/hardware.md)为准。
 
-2026-11-16 晚间两次真机站立在首次交接中触发策略过期。现保存故障当周期的策略年龄与门限，并提供 `control_frequency_hz:=250 use_rviz:=false` 显式排查入口；保持 NMPC 50 Hz、40 ms 门限，降频时 WBC 连续失败次数由 5 收紧至 1。公共 YAML 及直接 `run_real.sh` 保持 1000 Hz，桌面 Run Dog 现默认使用 250 Hz 并关闭 RViz；仍需真实持续站立验收。有效参数保存到本次 ROS 日志目录的 `real-controllers.yaml`。
+2026-11-16 晚间两次真机站立在首次交接中触发策略过期。控制器会保存故障当周期的策略年龄与门限。直接真机入口和桌面 Run Dog 均默认 250／50 Hz，策略年龄上限为 40 ms，MPC_STANCE／TROT 中一次 WBC 求解无效即进入 FAULT。真实持续站立仍待验收。有效参数保存到本次 ROS 日志目录的 `real-controllers.yaml`。
 
 ```text
 若启用启动辅助：12 路反馈／接管／心跳有效 → 单次预对位 → 释放
@@ -246,7 +246,9 @@ colcon test-result --verbose
 
 This ROS 2 Humble package provides model-based quadruped velocity control with OCS2 SQP NMPC and weighted whole-body QP control. Hardware and simulation share the controller core but use different actuator interfaces. RL policies and the removed precision-footstep runtime are outside this repository. Development and merges target `RC2027`.
 
-Shared YAML defaults are **1000 Hz** controller/WBC, **50 Hz** NMPC with two runtime solver threads, a **0.40 s** full Trot cycle, **0.10 m** planned swing height, and a **0.34 m** nominal base-origin height. PD stand-up and settling use joint-side Kp **66/66/99** and Kd **1.2**; MPC_STANCE and TROT use Kp **38.4/38.4/57.6** and Kd **2.2**, subject to sampled budget scaling. The public velocity limits remain **0.05/0.05 m/s and 0.20 rad/s**. High-speed tests use isolated profiles.
+Shared YAML defaults are **250 Hz** controller/WBC, **50 Hz** NMPC with two runtime solver threads, a **0.40 s** full Trot cycle, **0.10 m** planned swing height, and a **0.34 m** nominal base-origin height. PD stand-up and settling use joint-side Kp **66/66/99** and Kd **1.2**; MPC_STANCE and TROT use Kp **38.4/38.4/57.6** and Kd **2.2**, subject to sampled budget scaling. The public velocity limits remain **0.05/0.05 m/s and 0.20 rad/s**. High-speed tests use isolated profiles.
+
+PD stand-up targets the nominal joint angles directly. Under load, it relies on position error to generate holding torque.
 
 NMPC produces time-indexed states and inputs: normalized centroidal momentum, base pose, joint positions, contact forces and joint velocities. WBC combines these references with measured state to optimize generalized accelerations, contact forces and feedforward joint torques under dynamics/contact/torque constraints. Motor-side PD adds position and velocity feedback. The default sampled budget does not guarantee delayed execution stays below nominal total torque; joint position/velocity references are not yet strictly integrable.
 
@@ -254,7 +256,7 @@ Fortress defaults to a **100 Hz IMU**, **5 ms additional command delay**, and eq
 
 From the repository root, use `scripts/run_fortress.sh` under this package with `gui:=true`; the Chinese simulation section provides the full keyboard and build commands. This simulation entry does not open hardware ports. The Classic Gazebo scripts follow a different actuator path and must not be labeled Fortress motor-PD tests.
 
-The [2026-11-15 visual showcase](../../docs/validation/simulation-showcase-20261115.json) used the then-configured **20 ms additional delay**, rather than the current 5 ms default. It ran sequential 20 s forward phases at 0.5 and 1.0 m/s followed by 30 s standing in one fresh world. Both script checks passed; final-2-second actual speeds were **0.5193 and 0.9609 m/s**. Mean motion height was approximately **0.335 m**. At 1.0 m/s, one delayed FF+PD request reached **24.119 N·m**, above the thigh's **23.7 N·m nominal limit** but below the **26.07 N·m guard**. The strict nominal total-torque budget therefore failed. Body oscillation, drift and motion-height error remain; this single demonstration does not establish repeatability or hardware movement acceptance.
+The [2026-11-15 visual showcase](../../docs/validation/simulation-showcase-20261115.json) used the historical 1000/50 Hz configuration with **20 ms additional delay**. It ran sequential 20 s forward phases at 0.5 and 1.0 m/s followed by 30 s standing in one fresh world. Both script checks passed; final-2-second actual speeds were **0.5193 and 0.9609 m/s**. Mean motion height was approximately **0.335 m**. At 1.0 m/s, one delayed FF+PD request reached **24.119 N·m**, above the thigh's **23.7 N·m nominal limit** but below the **26.07 N·m guard**. The strict nominal total-torque budget therefore failed. Body oscillation, drift and motion-height error remain; this single demonstration does not establish repeatability or hardware movement acceptance.
 
 Earlier [16-case tuning comparisons](../../docs/validation/wbc-weight-rolling-20261115.json) did not produce a balanced replacement for the shared defaults. Historical 500 Hz and lower-PD records retain their original configurations and failures. No hardware locomotion or onboard real-time deadline acceptance is claimed.
 
@@ -264,4 +266,4 @@ Run Dog / `run_real.sh` also records selected existing sensor, joint, command, d
 
 Real launches also default to `cycle_trace:=true`: bounded native binary streams in this run's ROS log directory, `cycle-trace/`, follow each actual controller update/read (normally 250 Hz with Run Dog). They capture policy sequence and old/new nominal references at the same query time, interpolation nodes, WBC/QP and modeled PD, final interface FF/P/D, and the subsequent `read()`'s final 17-byte SDK packets/16-byte receive buffers and host timestamps. The local controller manager samples update/write ROS timestamps separately. Join by the retained monotonic write time in the unique controller-end/next-start interval and verify all five command fields; never use row number or nearest ROS timestamp. Preallocated producer queues feed background writers; full queues drop records with counters. Each stream retains the first and newest three 64 MiB splits, about 256 MiB. IO failure disables only tracing; `cycle_trace:=false` disables it explicitly. Analyze with `python3 tools/analyze_cycle_trace.py --trace-dir /run/log/cycle-trace --output /analysis/output` from the workspace root. Missing records/unclean files are reported. Host SDK timestamps do not measure motor execution, and reconstructed FF+PD is a software request rather than measured torque; no motion acceptance is implied.
 
-Two operator standing attempts that evening faulted during the initial handoff because of stale policies. The triggering policy age and threshold are now retained. The explicit `control_frequency_hz:=250 use_rviz:=false` candidate keeps NMPC at 50 Hz and its age limit at 40 ms, tightening the WBC failure count from 5 to 1. Desktop Run Dog now defaults to `control_frequency_hz:=250 use_rviz:=false`, retaining startup alignment and allowing explicit argument overrides. Shared YAML and direct `run_real.sh` remain at 1000 Hz; sustained hardware standing remains unverified. Effective parameters are saved beside each launch log as `real-controllers.yaml`.
+Two operator standing attempts that evening faulted during the initial handoff because of stale policies. The triggering policy age and threshold are now retained. Direct hardware launch and desktop Run Dog both default to 250/50 Hz. The policy age limit is 40 ms. In MPC_STANCE and TROT, a single invalid WBC solve triggers FAULT. Sustained standing on hardware still needs validation. Effective parameters are saved beside each launch log as `real-controllers.yaml`.

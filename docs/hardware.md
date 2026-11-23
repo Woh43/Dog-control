@@ -16,16 +16,15 @@ WBC 有效；FL 小腿停止回包警告发生在故障约 0.51 秒之后。
 实际用于检查的年龄、门限、策略序号、估计／求解状态、控制和 IO 周期随首次故障保存，
 避免后续 `inf` 或通信异常覆盖原因。`last_solve_ms_async` 明确表示异步最近求解值。
 
-提供显式 `control_frequency_hz` 真机启动覆盖；直接 `run_real.sh`／`ros2 launch` 留空仍继承公共 1000 Hz 配置。
-2026-11-17 起桌面 Run Dog 默认传入 250 Hz 并关闭 RViz，用户显式参数可覆盖；下面的完整写法与桌面默认值一致：
+当前直接 `run_real.sh`／`ros2 launch` 继承公共默认值：主控／WBC 250 Hz，NMPC 50 Hz。真机可用 `control_frequency_hz` 显式覆盖主控频率。
+桌面 Run Dog 继承公共 250／50 Hz 配置，并默认关闭 RViz。下面的显式参数与默认值相同。
 
 ```bash
 src/custom_dog_control/scripts/run_dog.sh control_frequency_hz:=250 use_rviz:=false
 ```
 
 **这是会打开硬件并执行启动预对位的人工运动入口，不是零输出探针；本轮未执行此命令。**
-候选保持 NMPC 50 Hz 和 40 ms 策略保护。降频会保守缩短 WBC 允许连续失败次数：
-1000→250 Hz 时由 5→1，首个无效 WBC 周期进入 FAULT，避免名义失败等待从 5 ms 延长至 20 ms。
+250／50 Hz 默认配置保留 40 ms 策略年龄上限。WBC 连续失败阈值为 1，运动阶段首个无效 WBC 周期进入 FAULT。
 该换算只约束名义周期预算，不保证实际调度时长；过低频率若连一个周期都超过原名义预算，启动会拒绝。
 最终合并参数随日志保存为 `real-controllers.yaml`，可以核对真正使用的频率与保护值。
 
@@ -39,7 +38,7 @@ src/custom_dog_control/scripts/run_dog.sh control_frequency_hz:=250 use_rviz:=fa
 
 ## 2026-11-16：零输出时序测量
 
-本节为最新时序结果；后文保留各历史阶段的配置与原始问题。结果表明，**本次测试条件没有满足当前 1000 Hz 配置的 1 ms 周期预算**。通信成功不能替代实时期限或真机运动验收。
+本节为最新时序结果；后文保留各历史阶段的配置与原始问题。结果表明，**本次测试条件没有满足当时 1000 Hz 配置的 1 ms 周期预算**。通信成功不能替代实时期限或真机运动验收。
 
 按顺序完成三个有限时长阶段：四腿并行 IO、真实 IO 加隔离数值控制负载、只接收 IMU 加隔离估计器消费。前两阶段各记录约 30 秒，固定 CPU 4–7、OpenBLAS 1 线程、OMP 2 线程，四腿使用生产 `IOSDK` 的常驻 worker，每腿串行访问三个电机。实际调度为 `SCHED_OTHER`；NMPC 的 FIFO 优先级 50 申请被系统拒绝，没有修改系统实时权限。
 
@@ -69,7 +68,7 @@ src/custom_dog_control/scripts/run_dog.sh control_frequency_hz:=250 use_rviz:=fa
 复现入口（需要先完成控制包构建；会打开真实串口，仅发送上述停止包）：
 
 ```bash
-python3 tools/run_timing_identification.py --duration 30 \
+python3 tools/run_timing_identification.py --hz 1000 --duration 30 \
   --output log/timing-identification-new
 ```
 
@@ -88,7 +87,7 @@ python3 tools/run_timing_identification.py --duration 30 \
 
 超期按对应计划释放时刻后的 4 ms 完成期限计算；跳过时隙另列。含跳过时隙的失败比例依次为 1.21%、2.97%、2.31%、0.87%。四组共 355,776 个电机回包全部有效，最终全零报文和每组 12 个退出停止包均通过编码检查，估计、WBC 与求解器均有效。
 
-两次 250／50 在这些窗口中表现较好，故优先保留为**板载时序候选**：WBC 250 Hz，NMPC 保留 50 Hz 请求上限，明确实际新策略约 35.6–37.2 Hz。正式配置仍是 1000／50 Hz。25／20 Hz 自动把真机“两周期”策略门限从 40 ms 放宽为 80／100 ms；分别有 913／7,360 和 1,436／7,386 个周期超过原来的 40 ms，不能把放宽后全部 fresh 当作改进。策略年龄从主线程采用新策略开始计时，不包含完整的观测、求解和电机执行延迟。
+两次 250／50 在这些窗口中表现较好，故优先保留为**板载时序候选**：WBC 250 Hz，NMPC 保留 50 Hz 请求上限，明确实际新策略约 35.6–37.2 Hz。该轮实验时的正式配置为 1000／50 Hz。25／20 Hz 自动把真机“两周期”策略门限从 40 ms 放宽为 80／100 ms；分别有 913／7,360 和 1,436／7,386 个周期超过原来的 40 ms，不能把放宽后全部 fresh 当作改进。策略年龄从主线程采用新策略开始计时，不包含完整的观测、求解和电机执行延迟。
 
 CPU governor 仍为 `ondemand`；后两组每 100 ms 读取系统状态，20 Hz 组的大核策略频率在 0.408–2.4 GHz 间变化，50 Hz 重复组在 0.816–2.4 GHz 间变化。没有锁频或修改权限，各组并非随机交叉实验，不能将单次求解变慢唯一归因于降低 NMPC 频率。250／50 的逐电机 `shadow_write`→下一轮 SDK 调用 P99 约 2.56–3.11 ms，比原 1000／50 的 1.14–1.74 ms 更长；减少计算超期不等于缩短所有链路等待。按周期计数的保护也须重新核查，例如连续 5 次 WBC 失败在名义 250 Hz 下对应约 20 ms，而名义 1000 Hz 下约 5 ms。
 
@@ -136,7 +135,7 @@ NMPC 另用临时复制并插桩的 OCS2 节点组装对象，放在独立可执
 
 新增一次 20 秒纯并行 IO、500 Hz 请求测试：实际执行约 480.25 Hz，IO P99 **2.404 ms**、最大 23.612 ms；9,605 个执行周期中 171 个超出 2 ms 完成期限，另跳过 395 个时隙。它仍不能保证 500 Hz，更不能证明同步整链 1 kHz。异步 IO／多频率方案尚未实现；后续设计需携带反馈采样／接收时间与命令序号、采用有截止时间的最新命令邮箱、保留反馈年龄和停机保护，并区分取消阻塞与实际电机应用延迟。
 
-所有真机窗口合计 710,256／710,256 个有效电机回包，报文及退出停止包检查均为 mode 0 全零。正式频率仍是 1000／50 Hz，复用未默认启用，安装插件未替换；全部窗口均为合成站姿观测，未做真实运动。完整概要见 [本轮优化验证](validation/control-optimization-20261116.json)，原始数据保留在 `log/optimization_validation_20261116/`。复现工具为 `build_timing_probe.py`、`validate_control_optimizations.py`（默认每组 30 秒）、`cpu_timing_environment.py` 和 `build_nmpc_profile.py`；本次对照使用 `--duration 20 --repetitions 2`。记录器首次因策略过龄将窗口判失败后停止，修正为记录该现象并从已完成窗口恢复；原始记录与初版来源快照保留，控制器保护逻辑没有修改。
+所有真机窗口合计 710,256／710,256 个有效电机回包，报文及退出停止包检查均为 mode 0 全零。该轮实验时的正式频率为 1000／50 Hz，复用未默认启用，安装插件未替换；全部窗口均为合成站姿观测，未做真实运动。完整概要见 [本轮优化验证](validation/control-optimization-20261116.json)，原始数据保留在 `log/optimization_validation_20261116/`。复现工具为 `build_timing_probe.py`、`validate_control_optimizations.py`（默认每组 30 秒）、`cpu_timing_environment.py` 和 `build_nmpc_profile.py`；本次对照使用 `--duration 20 --repetitions 2`。记录器首次因策略过龄将窗口判失败后停止，修正为记录该现象并从已完成窗口恢复；原始记录与初版来源快照保留，控制器保护逻辑没有修改。
 
 ## 历史：小腿独立增益与固定齿轮传动（2026-11-10）
 
@@ -470,7 +469,7 @@ src/custom_dog_control/scripts/run_dog.sh
 
 电机配置顺序固定为 FR、FL、RR、RL，每腿 hip、thigh、calf。方向映射按旧驱动与当前 URDF 坐标推导，并通过 launch 参数开放。零输出通信只能确认协议反馈，不能物理确认关节正方向；正式标定与带力矩动作前仍需核对安装方向。
 
-真机与 Fortress 从同一 `controllers.yaml` 读取主循环 250 Hz、NMPC 20 Hz、求解线程 2，以及起身/WBC 增益、步态和速度限制；`real_controller.yaml` 只覆盖时钟、硬件/启动等差异。主循环预算 4 ms、NMPC 周期 50 ms 均为目标值，尚不能视为完整活动模式实测达标。公共低速限制为前后/侧向各 0.05 m/s、偏航 0.2 rad/s。
+真机与 Fortress 从同一 `controllers.yaml` 读取主循环 250 Hz、NMPC 50 Hz、求解线程 2，以及起身/WBC 增益、步态和速度限制；`real_controller.yaml` 只覆盖时钟、硬件/启动等差异。主循环预算 4 ms、NMPC 请求周期 20 ms 均为目标值，尚不能视为完整活动模式实测达标。公共低速限制为前后/侧向各 0.05 m/s、偏航 0.2 rad/s。
 
 当前安装版本的仿真与最新 `real.launch` PTY 实际参数已重新对照：并集 73 项中 64 项相同，其余涉及 `use_sim_time`、`hardware_mode`、`simulation_passive_hold`、`joint_limit_tolerance_rad`、四项 `/clock` QoS 与 `robot_description`。描述差异包含 IO 插件、仿真传感器、初始姿态和碰撞配置；惯性、视觉和运动学关节一致。两路使用同一控制器库、规范 URDF 和 NMPC task/reference；controller_manager 均为 250 Hz，29 份共享文件指纹一致。真机参数来自完整启动 PTY，不代表实物承重运动通过。参数差异与指纹见 [兼容验收记录](compatibility-validation-20261103.md)。
 

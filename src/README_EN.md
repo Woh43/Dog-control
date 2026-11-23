@@ -14,7 +14,7 @@ This workspace maintains the basic NMPC + WBC velocity-control chain. Developmen
 
 The active motor entry is [custom_dog_control/src/hardware/IOSDK.cpp](custom_dog_control/src/hardware/IOSDK.cpp), using the Unitree SDK. Total hip/thigh ratios are 6.33 and the calf ratio is 12.66. `third_party/legged_control`, `legged_wbc`, and qpOASES compile with the control package; the independent OCS2 underlay resides in [external/ocs2_ws](../external/README.md). Sources and revisions are recorded in the [dependency lock file](custom_dog_control/config/dependencies.lock.yaml).
 
-Shared defaults are 1000 Hz main control/WBC, 50 Hz NMPC, a 0.40 s gait cycle, 0.10 m planned clearance, and 0.34 m nominal height; active-stage joint Kp is 60/60/90 with Kd 2. A configured rate or successful simulation does not establish hardware deadlines or loaded-motion acceptance. Shared limits remain 0.05 m/s forward/lateral and 0.2 rad/s yaw; faster experiments use isolated simulation profiles.
+Shared defaults are 250 Hz main control/WBC, 50 Hz NMPC, a 0.40 s gait cycle, 0.10 m planned clearance, and 0.34 m nominal height. The [controller parameter table](custom_dog_control/README.md) lists the joint gains by operating mode. A configured rate or successful simulation does not establish hardware deadlines or loaded-motion acceptance. Shared limits remain 0.05 m/s forward/lateral and 0.2 rad/s yaw; faster experiments use isolated simulation profiles.
 
 Precision foothold control and the `qr_*` packages were removed. RL training, policies, and deployment belong to the separate `himloco_custom_dog` repository. The robot has no sole contact sensors; planned/estimated contacts and SDK effort must not be described as measured sole forces.
 

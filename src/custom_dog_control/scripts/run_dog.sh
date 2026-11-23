@@ -5,7 +5,7 @@ dog_launcher_dir="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Desktop defaults precede explicit arguments so an operator can override them.
 dog_launch_defaults=(
   require_physical_estop_confirmation:=false
-  control_frequency_hz:=250 use_rviz:=false
+  use_rviz:=false
   startup_alignment_enabled:=true
 )
 # Introspection remains usable without starting nodes or opening any device.

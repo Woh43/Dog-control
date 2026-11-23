@@ -4,7 +4,7 @@
 
 A ROS 2 Humble workspace for model-based quadruped locomotion: state estimation, OCS2 NMPC, Weighted WBC, Gazebo Fortress simulation, and Unitree motor / FDILink IMU interfaces. The target platform is an Orange Pi 5 Plus / RK3588 running Ubuntu 22.04 ARM64; desktop development requires the corresponding dependencies.
 
-Development and integration target **`RC2027` / `origin/RC2027`**. Precision foothold control and its `qr_*` packages have been removed. RL training, policies, and deployment belong to the separate `himloco_custom_dog` repository. Documentation reviewed **2026-11-16**; the latest motion data below was collected **2026-11-15**.
+Development and integration target **`RC2027` / `origin/RC2027`**. Precision foothold control and its `qr_*` packages have been removed. RL training, policies, and deployment belong to the separate `himloco_custom_dog` repository. The current configuration was reviewed on **2026-11-23**. The simulation showcase is from November 15 and the delay comparison is from November 16.
 
 ## Current configuration
 
@@ -12,7 +12,7 @@ The sources of truth are [controllers.yaml](src/custom_dog_control/config/contro
 
 | Item | Default / meaning |
 | --- | --- |
-| Shared YAML / direct hardware entry: main control / WBC, NMPC | 1000 Hz / 50 Hz; two NMPC solver threads |
+| Main control / WBC and NMPC on Fortress and hardware | 250 Hz / 50 Hz, with two NMPC solver threads |
 | Desktop Run Dog | 250 Hz main control / WBC, 50 Hz NMPC, RViz off; explicit arguments override these defaults |
 | Trot | Full cycle 0.40 s; each diagonal swing 0.20 s; four-foot support overlap defaults to 0 |
 | Planned swing clearance | 0.10 m; actual clearance requires measurement, and short swings scale the planned amplitude |
@@ -26,7 +26,7 @@ The sources of truth are [controllers.yaml](src/custom_dog_control/config/contro
 | Model / transmission | 15.15 kg; internal motor ratio 6.33, total calf ratio 12.66; nominal joint torque limits 23.7/23.7/45 N·m |
 | Simulation stress defaults | 100 Hz IMU; 5 ms additional command delay; equal added calf Coulomb friction 0.45 N·m and viscous coefficient 0.0175 N·m·s/rad; zero added hip/thigh friction |
 
-1000 Hz is a configured target, not proof of a 1 ms hardware deadline. The additional 5 ms excludes one outer-loop cycle and physics-step phase. Neither delay nor friction has been identified on the robot. The default Fortress profile uses a 5 ms planned-contact confidence delay and a 10 ms ramp; a custom `controllers_file` preserves its values unless explicitly overridden. Attitude prediction defaults to disabled in simulation and hardware; optional rolling-foot estimation defaults to radius 0.
+The 250 Hz main loop has a 4 ms budget. Board timing tests still show occasional deadline misses. The simulation adds 5 ms on top of one outer-loop cycle and the physics-step phase. Neither delay nor friction has been identified on the robot. The default Fortress profile uses a 5 ms planned-contact confidence delay and a 10 ms ramp; a custom `controllers_file` preserves its values unless explicitly overridden. Attitude prediction defaults to disabled in simulation and hardware; optional rolling-foot estimation defaults to radius 0.
 
 Other retained defaults are a joint velocity-reference slew limit of 400 rad/s², nominal-height acceleration correction capped at 2 m/s², and a cross-track reference position error cap of 0.04 m. Windowed torque budgeting, fixed-total-torque execution, nominal joint references, and joint-acceleration coupling remain disabled experimental options.
 
@@ -86,21 +86,21 @@ Both scripted checks passed without FAULT, and final stance height was 0.340062�
 
 In the preceding 16 independent-world weight/PD/rolling-estimator cases, 14 ±1 m/s cases failed lateral-drift checks and three candidates exceeded nominal torque limits. No new weights or PD were adopted; rolling compensation also failed to improve the overall result and remains disabled. See the [comparison evidence](docs/validation/wbc-weight-rolling-20261115.json). One successful showcase does not supersede those failures or establish all-direction, terrain, repeatability, onboard deadline, or hardware locomotion acceptance.
 
-Results at 500/50 Hz, 250/20 Hz, and older gains/heights are historical profiles. They do not validate current defaults. See the [execution-boundary audit](docs/validation/execution-budget-consistency-20261115.md), [historical baselines](docs/validation-baselines.md), and [validation reports](docs/validation/). This documentation update does not rerun motion experiments.
+The delay comparison and showcase above used the historical 1000/50 Hz configuration. Results at 500/50 Hz, 250/20 Hz or older gains and heights also apply to their respective test profiles. See the [execution-boundary audit](docs/validation/execution-budget-consistency-20261115.md), [historical baselines](docs/validation-baselines.md), and [validation reports](docs/validation/).
 
 ## Hardware entry and logs
 
 The current hardware-check scope is zero-torque, zero-gain communication and IMU inspection. Builds, offline solves, PTY tests, and communication success do not establish loaded-motion acceptance. Historical user stand-up/stance logs do not formally validate the current profile; see the [hardware guide](docs/hardware.md).
 
-On 2026-11-16, this board's zero-command timing probe measured **1.77 ms P99** for four-leg IO and **3.05 ms P99** for IO plus isolated estimator/WBC computation with background NMPC, missing the configured 1 ms deadline. It used CPU 4–7 and ordinary scheduling, without a production ROS controller or real motion. See the [timing evidence and limits](docs/validation/timing-identification-20261116.json).
+On 2026-11-16, this board's zero-command timing probe measured **1.77 ms P99** for four-leg IO and **3.05 ms P99** for IO plus isolated estimator/WBC computation with background NMPC, missing the 1 ms deadline of the 1000 Hz configuration used in that test. It used CPU 4–7 and ordinary scheduling, without a production ROS controller or real motion. See the [timing evidence and limits](docs/validation/timing-identification-20261116.json).
 
 Follow-up comparisons at 250 Hz WBC with 50/25/20 Hz NMPC favor 250/50 Hz as a board timing candidate, with actual new policies at about 35.6–37.2 Hz. Occasional deadline misses remained in those tests; shared defaults were kept at 1000/50 Hz, without dynamic acceptance of the candidate. See the [frequency candidate evidence](docs/validation/control-frequency-candidates-20261116.json).
 
 Optimization checks found equivalent WBC hot/cold results without a substantial speedup. A CPU-layout candidate measured about 2.06–2.19 ms loop P99 but still had stale policies and was not deployed. NMPC node-stage profiling and a 500 Hz IO-only check are included in the [optimization evidence](docs/validation/control-optimization-20261116.json).
 
-Two operator standing attempts that evening faulted on stale policies about 1.585/0.140 seconds after entering MPC_STANCE, before completing the initial handoff or entering Trot. The controller now retains the triggering timing snapshot. Hardware launch accepts an explicit `control_frequency_hz:=250` candidate, retaining 50 Hz NMPC and the 40 ms policy guard while tightening the WBC failure count from 5 to 1. Shared YAML and direct `run_real.sh` remain at 1000/50 Hz. Desktop Run Dog now defaults to 250/50 Hz with RViz off; sustained standing validation is still required. See the [standing fault procedure](docs/hardware.md#2026-11-16站立交接策略超时与处理入口).
+Two operator standing attempts that evening faulted on stale policies about 1.585/0.140 seconds after entering MPC_STANCE, before completing the initial handoff or entering Trot. The controller now retains the triggering timing snapshot. Hardware now defaults to 250/50 Hz. The policy age limit is 40 ms from adoption, and a single invalid WBC solve during MPC stance or Trot triggers FAULT. Sustained standing still needs validation. See the [standing fault procedure](docs/hardware.md#2026-11-16站立交接策略超时与处理入口).
 
-The desktop **Run Dog** entry invokes the controller package's `scripts/run_dog.sh`, passing `control_frequency_hz:=250 use_rviz:=false` and retaining approximately 0.9 seconds of startup alignment. Explicit operator arguments override these defaults. Alignment can produce nonzero torque before START, so this entry is not a zero-output communication probe. Direct `run_real.sh` defaults to alignment and RViz disabled; confirmation-parameter differences are documented in the hardware guide.
+The desktop **Run Dog** entry invokes the controller package's `scripts/run_dog.sh`, using the shared 250/50 Hz defaults with RViz off and approximately 0.9 seconds of startup alignment. Explicit operator arguments override these defaults. Alignment can produce nonzero torque before START, so this entry is not a zero-output communication probe. Direct `run_real.sh` defaults to alignment and RViz disabled; confirmation-parameter differences are documented in the hardware guide.
 
 | Existing gamepad operation | Behavior |
 | --- | --- |
@@ -111,7 +111,7 @@ The desktop **Run Dog** entry invokes the controller package's `scripts/run_dog.
 
 Hardware launches record approximately 10 Hz diagnostics to `control-diagnostics.jsonl` beside `launch.log` in the current ROS log directory. Each segment is capped at 16 MiB, retaining the initial segment and latest three subsequent segments. Set `record_diagnostics:=false` to disable. Logged controller requests may differ from final motor packets.
 
-Timing percentiles cover the latest 512 control samples. `io_period_ms` measures a complete host SDK exchange, not a single motor's one-way delay. Existing 10 Hz diagnostics cannot accurately identify 5–20 ms dynamics, and the simulation-only high-rate trace is rejected on hardware. Per-motor monotonic timestamps, final-packet logging, asynchronous high-rate recording, and bench response/friction identification are **proposed work**, without an implemented new recorder, identified datasets, or resulting hardware compensation. The shaft-side and current convention of the 0.63895 N·m/A constant also remain unconfirmed.
+Timing percentiles cover the latest 512 control samples. `io_period_ms` measures a complete host SDK exchange, not a single motor's one-way delay. Existing 10 Hz diagnostics cannot accurately identify 5–20 ms dynamics, and the simulation-only high-rate trace is rejected on hardware. On hardware, the separate `cycle-trace/` recorder captures host timestamps and final SDK packets for comparison with controller requests. Motor execution delay, motor response and calf transmission friction still require bench identification. The shaft-side and current convention of the 0.63895 N·m/A constant also remain unconfirmed.
 
 ## Packages, dependencies, and checks
 
