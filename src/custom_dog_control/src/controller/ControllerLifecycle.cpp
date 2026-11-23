@@ -33,14 +33,6 @@ std::array<double, kJointCount> DefaultNominalJointPositions() {
        0.0, 0.870485702, -1.779097810};
 }
 
-std::array<double, kJointCount> DefaultStandUpJointPositions() {
-  return {
-       0.026376720, 0.876889620, -1.709903390,
-      -0.026442310, 0.876586360, -1.710184030,
-       0.026459680, 0.876378750, -1.710350660,
-      -0.026379650, 0.874245170, -1.712185710};
-}
-
 std::array<double, kJointCount> DefaultPassiveJointPositions() {
   std::array<double, kJointCount> result{};
   for (std::size_t leg = 0; leg < kLegCount; ++leg) {
@@ -134,7 +126,7 @@ controller_interface::CallbackReturn NmpcWbcController::on_init() {
     auto_declare<double>("stance_reanchor_distance_m", 1.0);
     auto_declare<double>("trot_entry_dwell_s", 0.15);
     auto_declare<double>("trot_exit_dwell_s", 0.30);
-    auto_declare<int>("max_consecutive_wbc_failures", 5);
+    auto_declare<int>("max_consecutive_wbc_failures", 1);
     auto_declare<double>("nominal_height_m", 0.28);
     auto_declare<double>("safe_damping", 1.0);
     auto_declare<bool>("simulation_passive_hold", true);
@@ -151,10 +143,8 @@ controller_interface::CallbackReturn NmpcWbcController::on_init() {
     auto_declare<std::vector<double>>(
         "nominal_joint_positions",
         std::vector<double>(defaults.begin(), defaults.end()));
-    const auto stand_defaults = DefaultStandUpJointPositions();
-    auto_declare<std::vector<double>>(
-        "stand_up_joint_positions",
-        std::vector<double>(stand_defaults.begin(), stand_defaults.end()));
+    // An omitted stand target inherits the nominal angles at configure time.
+    auto_declare<std::vector<double>>("stand_up_joint_positions", {});
     const auto passive_defaults = DefaultPassiveJointPositions();
     auto_declare<std::vector<double>>(
         "passive_joint_positions",
@@ -301,8 +291,11 @@ controller_interface::CallbackReturn NmpcWbcController::on_configure(
       throw std::invalid_argument("nominal_joint_positions must contain 12 values");
     }
     std::copy(nominal.begin(), nominal.end(), nominal_joint_positions_.begin());
-    const auto stand_up =
+    auto stand_up =
         node->get_parameter("stand_up_joint_positions").as_double_array();
+    if (stand_up.empty()) {
+      stand_up = nominal;
+    }
     if (stand_up.size() != kJointCount) {
       throw std::invalid_argument("stand_up_joint_positions must contain 12 values");
     }

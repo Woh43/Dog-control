@@ -52,7 +52,7 @@ def main():
     parser.add_argument('--output', type=Path)
     parser.add_argument('--duration', type=float, default=30,
                         help='seconds per measured phase, 1..120 (model initialization excluded)')
-    parser.add_argument('--hz', type=float, default=1000)
+    parser.add_argument('--hz', type=float, default=250)
     parser.add_argument('--cpus', default='4-7')
     args = parser.parse_args()
     if not 1 <= args.duration <= 120 or not 1 <= args.hz <= 2000:

@@ -178,7 +178,7 @@ int SelfTest() {
 int main(int argc, char** argv) {
   try {
     std::string phase, workspace, output, snapshot, control_cpus, mpc_cpus;
-    double duration = 30.0, hz = 1000.0, mpc_hz_override = 0.0;
+    double duration = 30.0, hz = 250.0, mpc_hz_override = 0.0;
     bool override_mpc = false;
     for (int i = 1; i < argc; ++i) {
       const std::string arg = argv[i];

@@ -55,7 +55,7 @@ Gazebo ground truth ────────────────────
   旧 effort 仿真路径仅用于历史对照，可由 `actuator_model:=effort` 显式选择。
 - 起身交接同时改变目标位置和增益，因此补偿前馈项，确保当前测量状态下的总力矩连续。
   `test_joint_command_utils` 验证交接端点及中间阶段的力矩性质。
-- 真机与默认 Fortress 共用主控 250 Hz、NMPC 20 Hz、2 个求解线程。
+- 真机与默认 Fortress 共用主控／WBC 250 Hz、NMPC 50 Hz、2 个求解线程。
   仿真以仿真时钟推进求解，真机以单调墙钟推进；实际硬件完整时序需独立测量。
 
 ## 状态机与故障行为
@@ -75,8 +75,7 @@ START 只标定，不自动起身。标定完成后重置估计器，并使旧 N
 速度超过进入阈值并满足驻留时间后请求 Trot；归零并满足退出条件后恢复四足站立。
 切换等待新 policy，避免接触计划和控制输出错位。
 
-短暂 WBC 无效时使用站立 PD 保持；连续失败达到 `max_consecutive_wbc_failures`
-（默认 5 次）进入 FAULT。安全监控中的过期 policy 故障判断针对 `MPC_STANCE` 和 `MPC_TROT`；
+运动阶段 WBC 求解连续失败达到 `max_consecutive_wbc_failures` 时进入 FAULT。默认阈值为 1，即首次无效就进入 FAULT。安全监控中的过期 policy 故障判断针对 `MPC_STANCE` 和 `MPC_TROT`；
 硬件通信、IMU、关节限位等有各自检查。具体阈值见配置及 `SafetyMonitor`。
 FAULT 锁存后需 PASSIVE 确认复位，真机需重新标定。
 

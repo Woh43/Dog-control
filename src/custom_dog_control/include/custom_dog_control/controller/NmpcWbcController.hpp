@@ -135,7 +135,7 @@ class NmpcWbcController final : public controller_interface::ControllerInterface
   double stance_reanchor_distance_m_ = 1.0;
   double trot_entry_dwell_s_ = 0.15;
   double trot_exit_dwell_s_ = 0.30;
-  int max_consecutive_wbc_failures_ = 5;
+  int max_consecutive_wbc_failures_ = 1;
   int consecutive_wbc_failures_ = 0;
   double nominal_height_m_ = 0.28;
   double safe_damping_ = 1.0;

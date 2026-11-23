@@ -14,7 +14,7 @@
 
 当前电机入口是 [custom_dog_control/src/hardware/IOSDK.cpp](custom_dog_control/src/hardware/IOSDK.cpp)，使用 Unitree SDK；髋／大腿总减速比为 6.33，小腿为 12.66。`third_party/legged_control`、`legged_wbc` 和 qpOASES 随控制包编译，独立 OCS2 underlay 位于 [external/ocs2_ws](../external/README.md)。来源与版本由 [依赖锁定文件](custom_dog_control/config/dependencies.lock.yaml) 管理。
 
-当前公共配置为主控／WBC 1000 Hz、NMPC 50 Hz、周期 0.40 s、规划抬脚 0.10 m、名义高度 0.34 m；主动阶段关节 Kp 60/60/90、Kd 2。配置目标与仿真通过不证明真机实时期限或承重运动已验收。公共限速仍为前后／侧向 0.05 m/s、偏航 0.2 rad/s；高速试验使用独立仿真 profile。
+当前公共配置为主控／WBC 250 Hz、NMPC 50 Hz、周期 0.40 s、规划抬脚 0.10 m、名义高度 0.34 m。各阶段关节增益见[控制包参数表](custom_dog_control/README.md)。配置目标与仿真通过不证明真机实时期限或承重运动已验收。公共限速仍为前后／侧向 0.05 m/s、偏航 0.2 rad/s；高速试验使用独立仿真 profile。
 
 精准落足与对应 `qr_*` 包已移除；RL 训练、策略和部署属于独立 `himloco_custom_dog`，不要引入本工作区。机器人没有足底接触传感器，计划／估计接触及 SDK effort 不能标成实测足底力。
 

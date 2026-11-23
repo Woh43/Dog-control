@@ -83,7 +83,7 @@ def _configure_controllers(context, common_file, real_file, canonical_urdf):
         f'WBC failure cycles {previous_failures} -> '
         f'{parameters["max_consecutive_wbc_failures"]}; '
         f'NMPC {mpc_hz:g} Hz; policy age limit {2.0 / mpc_hz:g} s; '
-        + ('candidate, requires standing validation; ' if frequency_override else '')
+        + ('candidate, requires standing validation; ' if manager['update_rate'] != previous_hz else '')
         + f'parameters saved to {snapshot}')
     return [LogInfo(msg=timing_message),
             SetLaunchConfiguration('real_controllers_file', str(path)),
