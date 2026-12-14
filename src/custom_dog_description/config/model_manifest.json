@@ -91,9 +91,10 @@
     "custom_dog.urdf": {
       "changed_collision_links": [],
       "physical_changes_from_upstream": [
-        "base_inertial_battery_correction"
+        "base_inertial_battery_correction",
+        "symmetric_leg_axes_lengths_and_mirrored_inertias"
       ],
-      "tested_stage_sha256": "bf01f817cfb7fe3d0112333b7c6e767c441a80c03bd78f73a82c5c3b36540741"
+      "historical_tested_stage_sha256": "bf01f817cfb7fe3d0112333b7c6e767c441a80c03bd78f73a82c5c3b36540741"
     },
     "custom_dog_gazebo_point_foot.urdf": {
       "changed_collision_links": [
@@ -107,9 +108,10 @@
         "RR_thigh"
       ],
       "physical_changes_from_upstream": [
-        "base_inertial_battery_correction"
+        "base_inertial_battery_correction",
+        "symmetric_leg_axes_lengths_and_mirrored_inertias"
       ],
-      "tested_stage_sha256": "e80eef8b84ef1db90b89fd04de8e5511ebb372ada3fbdd7c1ea17b0b064cd79f"
+      "historical_tested_stage_sha256": "e80eef8b84ef1db90b89fd04de8e5511ebb372ada3fbdd7c1ea17b0b064cd79f"
     },
     "custom_dog_selective_collision.urdf": {
       "changed_collision_links": [
@@ -123,9 +125,10 @@
         "RR_thigh"
       ],
       "physical_changes_from_upstream": [
-        "base_inertial_battery_correction"
+        "base_inertial_battery_correction",
+        "symmetric_leg_axes_lengths_and_mirrored_inertias"
       ],
-      "tested_stage_sha256": "247abf334d356016e1e7a8c1da2fed8d0a05be419a737e404bad30334f846616"
+      "historical_tested_stage_sha256": "247abf334d356016e1e7a8c1da2fed8d0a05be419a737e404bad30334f846616"
     }
   },
   "import_baseline": {
@@ -139,7 +142,8 @@
   "local_integration_changes": [
     "CMake installs provenance/license/README resources and registers an offline CTest.",
     "package.xml declares existing display launch dependencies and offline test dependencies.",
-    "Added Chinese/English model documentation and static resource validation."
+    "Added Chinese/English model documentation and static resource validation.",
+    "2026-12-14: aligned all legs to 213.00/207.56 mm and updated the 34 cm stance. Historical simulation results apply to the prior model."
   ],
   "files": {
     "LICENSE.upstream": {
@@ -388,38 +392,52 @@
       ]
     },
     "urdf/custom_dog.urdf": {
-      "size_bytes": 18128,
-      "sha256": "bf01f817cfb7fe3d0112333b7c6e767c441a80c03bd78f73a82c5c3b36540741",
+      "size_bytes": 17324,
+      "sha256": "600723fa8c69aa862e1068564caa29fb2f825c2196dd7465ead268aae5d7e88d",
       "upstream_path": "ros2/src/custom_dog_description/urdf/custom_dog.urdf",
       "upstream_git_blob_oid": "0ee3f946dcedda0ebc486ee574e0d06c88d5223e",
       "upstream_git_blob_sha256": "43257604c8353ffc993937e7dcf4c93f1379299e5585d28bd24c832040c03fc6",
-      "origin": "upstream_model_with_local_battery_correction",
+      "origin": "local_symmetric_battery_model",
       "local_changes": [
-        "Merged battery mass, center of mass and parallel-axis inertia into base."
+        "Merged battery mass, center of mass and parallel-axis inertia into base.",
+        "Unified leg axes, segment lengths, mirrored centers of mass and inertia tensors."
       ]
     },
     "urdf/custom_dog_gazebo_point_foot.urdf": {
-      "size_bytes": 16667,
-      "sha256": "e80eef8b84ef1db90b89fd04de8e5511ebb372ada3fbdd7c1ea17b0b064cd79f",
+      "size_bytes": 15970,
+      "sha256": "a5f4fe814c90e38673b0bdd6276622f1e347dd285632b9996003cf68d3d02888",
       "upstream_path": "ros2/src/custom_dog_description/urdf/custom_dog_gazebo_point_foot.urdf",
       "upstream_git_blob_oid": "dc6d639baf39ba479b2b34d8c485b24ef1f5cae8",
       "upstream_git_blob_sha256": "18b69a515ddc16024adca07f4a5f936ecf1591369bc3b3d13970d70d36791fb0",
-      "origin": "upstream_model_with_local_battery_correction",
+      "origin": "local_symmetric_battery_model",
       "local_changes": [
         "Merged battery mass, center of mass and parallel-axis inertia into base.",
-        "Re-derived from canonical by removing eight thigh/calf collisions; XML serialization omits the battery comment."
+        "Re-derived from canonical by removing eight thigh/calf collisions; XML serialization omits the battery comment.",
+        "Unified leg axes, segment lengths, mirrored centers of mass and inertia tensors."
       ]
     },
     "urdf/custom_dog_selective_collision.urdf": {
-      "size_bytes": 18077,
-      "sha256": "247abf334d356016e1e7a8c1da2fed8d0a05be419a737e404bad30334f846616",
+      "size_bytes": 17274,
+      "sha256": "c6d4585c92252e8f65af28290d7fbe7033d8396bbd22b51ef29559ec7bcd1674",
       "upstream_path": "ros2/src/custom_dog_description/urdf/custom_dog_selective_collision.urdf",
       "upstream_git_blob_oid": "021d94ca886f43b64e8cf6ca49d63ba6dbade3fc",
       "upstream_git_blob_sha256": "1e3c2f4c8c05d38a5aca52cf38eef7648f7bf9cfe68265403555794bebf5ece7",
-      "origin": "upstream_model_with_local_battery_correction",
+      "origin": "local_symmetric_battery_model",
       "local_changes": [
-        "Merged battery mass, center of mass and parallel-axis inertia into base."
+        "Merged battery mass, center of mass and parallel-axis inertia into base.",
+        "Unified leg axes, segment lengths, mirrored centers of mass and inertia tensors."
       ]
     }
+  },
+  "symmetric_leg_model": {
+    "thigh_m": 0.213,
+    "calf_m": 0.20756,
+    "calf_source": "Median of the four CAD offsets rounded to 0.01 mm, pending drawing confirmation",
+    "nominal_angles_rad": [
+      0,
+      0.715734334765,
+      -1.454491403759
+    ],
+    "canonical_sha256": "600723fa8c69aa862e1068564caa29fb2f825c2196dd7465ead268aae5d7e88d"
   }
 }

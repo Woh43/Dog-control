@@ -36,7 +36,7 @@ struct NmpcBackendConfig {
   // Zero retains full XY reanchoring during velocity commands. A positive
   // value preserves bounded position memory perpendicular to linear motion.
   double max_cross_track_error_m = 0.0;
-  double nominal_height_m = 0.28;
+  double nominal_height_m = kDefaultNominalHeightM;
   // WBC 前先把 NMPC 关节目标投影到 URDF 限位内，并额外收紧髋关节活动范围。
   double max_hip_angle_rad = 0.20;
   double joint_limit_margin_rad = 0.03;
@@ -55,7 +55,7 @@ struct NmpcBackendConfig {
   std::array<double, kJointCount> motion_joint_kp{};
   double motion_joint_kd = 0.0;
   double max_nominal_height_correction_mps2 = 0.0;
-  std::array<double, kJointCount> nominal_joint_positions{};  // 硬件顺序，单位 rad。
+  std::array<double, kJointCount> nominal_joint_positions = kDefaultNominalJointPositions;  // 硬件顺序，单位 rad。
 };
 
 // valid=false 时 command 不可下发，由状态机决定短暂站立保持或进入 FAULT。
