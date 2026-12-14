@@ -33,9 +33,9 @@
 | `config/joint_contract.yaml` | FR、FL、RR、RL，每腿 hip、thigh、calf 的关节顺序及足端名称 |
 | `config/model_manifest.json` | 来源提交、LFS 内容标识、文件大小/SHA-256 和本地电池修正 |
 
-三份 URDF 的质量、惯量、视觉和关节树一致，区别限于碰撞代理。保留的规范 URDF SHA-256 为 `bf01f817cfb7fe3d0112333b7c6e767c441a80c03bd78f73a82c5c3b36540741`，与 2026-11-03 已测 15.15 kg 模型的字节一致。这里的资源迁入与静态校验不新增物理仿真或真机运动验收。
+三份 URDF 的质量、惯量、视觉和关节树一致，区别限于碰撞代理。当前采用对称腿模型，大腿 213.00 mm，小腿 207.56 mm。每条腿的名义站姿为 0、0.715734334765、−1.454491403759 rad。小腿长度按导出值中位数取整，待核对图纸。旧模型的仿真结果仅供历史参考。
 
-来源为 [Woh43/custom_dog_stack](https://github.com/Woh43/custom_dog_stack)，固定提交 `6c776de8deb76b8fd565cd80f16ac6a4cc8b635d` 的 `ros2/src/custom_dog_description`。该提交的原始质量仍为 13.84916 kg；15.15 kg 来自本工作区先前的电池修正。本包复制当前已测 `external/model_ws` 中的资源，保留三份修正后 URDF 的字节。上游 STL 通过 Git LFS 保存，实体文件已逐个核对其 SHA-256 内容标识与大小；没有复制训练代码、策略或部署程序。
+来源为 [Woh43/custom_dog_stack](https://github.com/Woh43/custom_dog_stack)，固定提交 `6c776de8deb76b8fd565cd80f16ac6a4cc8b635d` 的 `ros2/src/custom_dog_description`。该提交的原始质量仍为 13.84916 kg；15.15 kg 来自本工作区先前的电池修正。清单中的 `import_baseline` 只记录最初导入时的版本。当前三份 URDF 的哈希以 `files` 为准。上游 STL 通过 Git LFS 保存，实体文件已逐个核对其 SHA-256 内容标识与大小；没有复制训练代码、策略或部署程序。
 
 上游许可证声明不一致：根目录 [LICENSE.upstream](LICENSE.upstream) 为 MIT，版权为 `Copyright (c) 2026 h43`；描述包原 `package.xml` 声明为 `Proprietary`，维护者为 `hsc`。本次保留这两项原声明，不据此重新许可模型或网格。新增的构建/测试配置和依赖声明属于本仓库集成；详细文件来源及原始摘要见 manifest。
 

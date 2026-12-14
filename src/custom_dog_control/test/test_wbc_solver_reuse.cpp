@@ -8,7 +8,9 @@
 
 #include <legged_wbc/WeightedWbc.h>
 #include <ocs2_centroidal_model/CentroidalModelPinocchioMapping.h>
+#include <pinocchio/multibody/model.hpp>
 
+#include "custom_dog_control/control/ControlTypes.hpp"
 #include "custom_dog_control/model/RobotModel.hpp"
 
 namespace custom_dog_control {
@@ -65,11 +67,13 @@ class WbcSolverReuse : public ::testing::Test {
     cold.loadTasksSetting(CUSTOM_DOG_CONTROL_WBC_TASK_FILE, false);
     reused.loadTasksSetting(CUSTOM_DOG_CONTROL_WBC_TASK_FILE, false);
     reused.setSolverReuseEnabled(true);
-    state(8) = measured(5) = .34;
-    state.tail(12) << 0.0, .716130233, -1.454294645,
-                      0.0, .715821774, -1.454461972,
-                      0.0, .715631114, -1.454556830,
-                      0.0, .713540237, -1.455606346;
+    state(8) = measured(5) = kDefaultNominalHeightM;
+    const auto& model = robot.pin.getModel();
+    for (std::size_t i = 0; i < kJointCount; ++i) {
+      const auto id = model.getJointId(std::string(kJointNames[i]));
+      // Centroidal state starts with six momentum components before q.
+      state(6 + model.joints[id].idx_q()) = kDefaultNominalJointPositions[i];
+    }
     measured.segment(6, 12) = state.tail(12);
     SetForces(15);
   }

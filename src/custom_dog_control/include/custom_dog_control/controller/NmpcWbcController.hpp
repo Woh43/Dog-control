@@ -137,7 +137,7 @@ class NmpcWbcController final : public controller_interface::ControllerInterface
   double trot_exit_dwell_s_ = 0.30;
   int max_consecutive_wbc_failures_ = 1;
   int consecutive_wbc_failures_ = 0;
-  double nominal_height_m_ = 0.28;
+  double nominal_height_m_ = kDefaultNominalHeightM;
   double safe_damping_ = 1.0;
   bool simulation_passive_hold_ = true;
   double simulation_passive_hip_kp_ = 20.0;
@@ -154,7 +154,7 @@ class NmpcWbcController final : public controller_interface::ControllerInterface
   bool target_command_was_moving_ = false;
   std::array<double, 2> stance_anchor_xy_{};
   double last_diagnostics_seconds_ = -1.0;
-  std::array<double, kJointCount> nominal_joint_positions_{};
+  std::array<double, kJointCount> nominal_joint_positions_ = kDefaultNominalJointPositions;
   std::array<double, kJointCount> stand_up_joint_positions_{};
   std::array<double, kJointCount> passive_joint_positions_{};
   std::array<double, kJointCount> stand_start_positions_{};

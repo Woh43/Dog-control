@@ -25,14 +25,6 @@ std::vector<std::string> DefaultJointNames() {
   return result;
 }
 
-std::array<double, kJointCount> DefaultNominalJointPositions() {
-  return {
-       0.0, 0.873118638, -1.776967680,
-       0.0, 0.872802956, -1.777230490,
-       0.0, 0.872609587, -1.777385860,
-       0.0, 0.870485702, -1.779097810};
-}
-
 std::array<double, kJointCount> DefaultPassiveJointPositions() {
   std::array<double, kJointCount> result{};
   for (std::size_t leg = 0; leg < kLegCount; ++leg) {
@@ -127,7 +119,7 @@ controller_interface::CallbackReturn NmpcWbcController::on_init() {
     auto_declare<double>("trot_entry_dwell_s", 0.15);
     auto_declare<double>("trot_exit_dwell_s", 0.30);
     auto_declare<int>("max_consecutive_wbc_failures", 1);
-    auto_declare<double>("nominal_height_m", 0.28);
+    auto_declare<double>("nominal_height_m", kDefaultNominalHeightM);
     auto_declare<double>("safe_damping", 1.0);
     auto_declare<bool>("simulation_passive_hold", true);
     auto_declare<double>("simulation_passive_hip_kp", 20.0);
@@ -139,7 +131,7 @@ controller_interface::CallbackReturn NmpcWbcController::on_init() {
     auto_declare<double>("acceleration_limit_xy", 1.0);
     auto_declare<double>("acceleration_limit_yaw", 1.5);
     auto_declare<double>("joint_limit_tolerance_rad", 0.005);
-    const auto defaults = DefaultNominalJointPositions();
+    const auto& defaults = kDefaultNominalJointPositions;
     auto_declare<std::vector<double>>(
         "nominal_joint_positions",
         std::vector<double>(defaults.begin(), defaults.end()));
