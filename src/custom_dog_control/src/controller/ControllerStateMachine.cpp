@@ -8,6 +8,9 @@
 namespace custom_dog_control {
 namespace {
 
+constexpr double kStopHeightMaxSpeedMps = 0.08;
+constexpr double kStopHeightMaxAccelerationMps2 = 0.6;
+
 // 归一化时间超过两端时不外插；三次曲线在起止点的导数为零。
 double SmoothStep(double x) {
   x = std::clamp(x, 0.0, 1.0);
@@ -32,9 +35,33 @@ void NmpcWbcController::TransitionTo(
       get_node()->get_logger(), "Control mode %s -> %s",
       ToString(mode_).data(), ToString(next).data());
   mode_ = next;
+  if (next == OperatingMode::FAULT || next == OperatingMode::CALIBRATION) {
+    prone_return_.Reset();
+  } else if (next == OperatingMode::PASSIVE) {
+    prone_return_.Cancel();
+  }
+  stance_fore_aft_hold_.Reset();
+  if (stance_fore_aft_hold_enabled_ && previous == OperatingMode::STAND_UP &&
+      next == OperatingMode::MPC_STANCE && estimate_.valid) {
+    stance_fore_aft_hold_.Capture(estimate_.foot_vertical, estimate_.position.x(),
+                                 estimate_.position.y(), estimate_.euler_zyx.x());
+  }
+  if (next != OperatingMode::MPC_TROT) {
+    trot_height_reference_.Reset();
+    stop_contact_transfer_.Reset();
+    stop_ground_plane_.Reset();
+    qualified_ground_slope_.reset();
+    stop_ground_stamp_s_ = -1.0;
+    last_wbc_trot_diagonal_ = kStanceMode;
+  }
+  if (next != OperatingMode::MPC_STANCE) stance_height_recovery_.Reset();
   if (next == OperatingMode::PASSIVE || next == OperatingMode::CALIBRATION ||
       next == OperatingMode::FAULT) {
     simulation_effort_delay_.Reset();
+    reverse_motion_guard_.Reset();
+    motion_height_guard_.Reset();
+    motion_height_recovery_.Reset();
+    recovery_velocity_ = {};
   }
   if (next == OperatingMode::PASSIVE) {
     // A fresh active interval must not inherit an unfinished overspeed dwell.
@@ -43,20 +70,34 @@ void NmpcWbcController::TransitionTo(
     controller_fault_reason_.clear();
   }
   state_entered_seconds_ = now_seconds;
+  stand_up_ready_since_s_ = -1.0;
   if (next == OperatingMode::PASSIVE || next == OperatingMode::STAND_UP) {
     backend_->RequestGait(false);
     backend_->InvalidateObservation();
     last_policy_ = PolicySample{};
     policy_buffer_.writeFromNonRT(PolicySample{});
     last_target_update_seconds_ = -1.0;
+    last_submitted_velocity_ = {};
     target_command_was_moving_ = false;
     trot_enabled_ = false;
     gait_transition_ = GaitTransition::NONE;
     gait_condition_since_seconds_ = -1.0;
+    last_gait_dwell_started_ros_s_ = -1.0;
+    last_gait_request_ros_s_ = -1.0;
+    last_gait_confirmation_ros_s_ = -1.0;
+    last_start_cancel_ros_s_ = -1.0;
   }
   if (next == OperatingMode::STAND_UP) {
     consecutive_wbc_failures_ = 0;
-    stand_start_positions_ = joints_state_.position;
+    const auto& limits = safety_monitor_->limits();
+    for (std::size_t i = 0; i < kJointCount; ++i) {
+      stand_start_positions_[i] = std::clamp(
+          joints_state_.position[i], limits.lower_position[i], limits.upper_position[i]);
+    }
+  } else if (next == OperatingMode::MPC_TROT) {
+    // Discard the pre-confirmation ramp. The next fresh stick sample starts
+    // at the configured forward minimum, without inheriting accumulated speed.
+    limited_command_ = {};
   } else if (next == OperatingMode::MPC_STANCE) {
     // 固定站姿混合只用于起身 PD→WBC 的首次交接。
     // Trot 停车后重复混合会把已落地的脚拖回初始姿态，转向后尤其容易破坏平衡。
@@ -66,12 +107,20 @@ void NmpcWbcController::TransitionTo(
     // automatic stop preserves arming; an explicit A/STANCE request keeps it
     // disabled until X, even if a nonzero velocity command remains present.
     if (previous == OperatingMode::STAND_UP) {
+      if (stance_recenter_) stance_height_recovery_.AfterStandUp();
       trot_enabled_ = !IsRealHardware() && !legacy_joy_layout_;
+    } else if (previous == OperatingMode::MPC_TROT) {
+      reverse_motion_guard_.FinishStop();
+      motion_height_guard_.BeginStoppedRecovery(estimate_.position.z());
+      motion_height_recovery_.Reset();
+      limited_command_ = {};
+      recovery_velocity_ = {};
     }
     backend_->RequestGait(false);
     // 起身 PD 会改变浮动基座位姿。接管时锚定实际达到的位置/朝向，
     // 避免追踪 Gazebo 尚未解除暂停时捕获的旧参考。
     backend_->SetVelocityCommand(VelocityCommand{}, true, true);
+    last_submitted_velocity_ = {};
     last_target_update_seconds_ = now_seconds;
     target_command_was_moving_ = false;
     stance_anchor_xy_ = {estimate_.position.x(), estimate_.position.y()};
@@ -83,16 +132,17 @@ void NmpcWbcController::TransitionTo(
   }
 }
 
-// 速度滞回和驻留时间抑制抖动；发出请求后还必须收到更高序号、接触模式匹配的策略，
-// 才改变 OperatingMode，确保控制器模式与优化器接触约束同步。
+// 主动起步与停车完成都要求新序号策略确认。非预期的对角支撑进入停车交接。
 void NmpcWbcController::UpdateLocomotionSupervisor(
     double now_seconds, const VelocityCommand& command, const JoyInput& joy,
-    const PolicySample& policy, double policy_age_seconds) {
+    const PolicySample& policy, bool policy_fresh, double dt) {
   const RequestedMode request =
       now_seconds - joy.stamp_seconds <= joy_timeout_s_
           ? joy.requested_mode
           : RequestedMode::NONE;
-  if (request == RequestedMode::TROT &&
+  if (prone_return_.pending()) {
+    trot_enabled_ = false;
+  } else if (request == RequestedMode::TROT &&
       (mode_ == OperatingMode::MPC_STANCE ||
        mode_ == OperatingMode::MPC_TROT)) {
     trot_enabled_ = true;
@@ -107,22 +157,52 @@ void NmpcWbcController::UpdateLocomotionSupervisor(
     return;
   }
 
-  const bool policy_fresh =
-      policy.valid && backend_->solverHealthy() &&
-      policy_age_seconds <= safety_monitor_->limits().max_policy_age_s;
+  const auto request_gait = [&](bool trot) {
+    backend_->RequestGait(trot);
+    gait_request_policy_sequence_ = policy.sequence;
+    last_gait_dwell_started_ros_s_ = gait_condition_since_seconds_;
+    last_gait_request_ros_s_ = now_seconds;
+    last_gait_confirmation_ros_s_ = -1.0;
+    last_gait_request_trot_ = trot;
+    gait_transition_ = trot ? GaitTransition::STARTING_TROT : GaitTransition::STOPPING_TROT;
+    gait_condition_since_seconds_ = -1.0;
+  };
 
+  // While standing, the slewed command can remain large for many samples
+  // after release. A first step also needs live intent on the same axis.
+  const auto& intent = selected_velocity_intent_;
+  const auto live_axis = [](double ramp, double raw, double enter, double exit) {
+    return std::abs(ramp) > enter && std::abs(raw) >= exit && raw * ramp > 0.0;
+  };
+  const auto& gates = trot_command_thresholds_;
+  const bool wants_trot = trot_enabled_ && intent.active &&
+      (live_axis(command.vx, intent.vx, gates.entry_speed_m_s, gates.exit_speed_m_s) ||
+       live_axis(command.vy, intent.vy, gates.entry_speed_m_s, gates.exit_speed_m_s) ||
+       live_axis(command.yaw, intent.yaw, gates.entry_yaw_rate_rad_s, gates.exit_yaw_rate_rad_s));
+  // Cancellation and a fresh diagonal policy can cross in either order.
+  // WBC executes that diagonal this cycle: park from it and requalify each
+  // returning foot before the previous standing anchors can be used again.
+  if (mode_ == OperatingMode::MPC_STANCE && policy_fresh && IsTrotMode(policy.mode)) {
+    const bool confirmed_start = gait_transition_ == GaitTransition::STARTING_TROT &&
+        wants_trot && policy.sequence > gait_request_policy_sequence_;
+    TransitionTo(OperatingMode::MPC_TROT, now_seconds);
+    if (confirmed_start) {
+      last_gait_confirmation_ros_s_ = now_seconds;
+      gait_transition_ = GaitTransition::NONE;
+      gait_condition_since_seconds_ = -1.0;
+    } else {
+      request_gait(false);
+    }
+    return;
+  }
   if (gait_transition_ == GaitTransition::STARTING_TROT) {
     // 启动尚未确认时允许取消；确认后才进入正常 Trot 的停车流程。
-    if (!trot_enabled_ || !ExceedsTrotEntryThreshold(command)) {
-      backend_->RequestGait(false);
+    if (!wants_trot) {
+      backend_->CancelPendingTrot();
+      last_start_cancel_ros_s_ = now_seconds;
+      limited_command_ = {};
       gait_transition_ = GaitTransition::NONE;
       gait_condition_since_seconds_ = -1.0;
-    } else if (policy_fresh &&
-               policy.sequence > gait_request_policy_sequence_ &&
-               IsTrotMode(policy.mode)) {
-      gait_transition_ = GaitTransition::NONE;
-      gait_condition_since_seconds_ = -1.0;
-      TransitionTo(OperatingMode::MPC_TROT, now_seconds);
     } else {
       backend_->RequestGait(true);
     }
@@ -131,9 +211,42 @@ void NmpcWbcController::UpdateLocomotionSupervisor(
 
   if (gait_transition_ == GaitTransition::STOPPING_TROT) {
     // 等待新的四足站立策略，不在对角支撑阶段直接宣告停车完成。
-    if (policy_fresh &&
+    const bool stance_confirmed = policy_fresh &&
         policy.sequence > gait_request_policy_sequence_ &&
-        policy.mode == kStanceMode) {
+        policy.mode == kStanceMode && !IsTrotMode(policy.next_contact_mode);
+    if (policy_fresh && !stance_confirmed && stop_contact_transfer_.output().active) {
+      stop_contact_transfer_.Reset();
+    }
+    if (stance_confirmed) {
+      if (stop_contact_transfer_enabled_ &&
+          (stop_contact_transfer_.output().active || IsTrotMode(last_wbc_trot_diagonal_))) {
+        if (!stop_contact_transfer_.output().active) {
+          stop_contact_transfer_.Start(last_wbc_trot_diagonal_, qualified_ground_slope_, posture_recovery_);
+        }
+        const bool quiet_for_probe = estimate_.valid &&
+            estimate_.velocity_world.head<2>().norm() <= 0.10 &&
+            std::abs(estimate_.velocity_world.z()) <= 0.05 &&
+            estimate_.angular_velocity_world.norm() <= 0.35 &&
+            estimate_.euler_zyx.tail<2>().cwiseAbs().maxCoeff() <= 0.30 &&
+            consecutive_wbc_failures_ == 0;
+        const bool attitude_ok = estimate_.valid && consecutive_wbc_failures_ == 0 &&
+            estimate_.euler_zyx.allFinite() && estimate_.euler_zyx.tail<2>().cwiseAbs().maxCoeff() <= .25 &&
+            estimate_.angular_velocity_world.norm() <= .35;
+        stop_contact_transfer_.Advance(estimate_.foot_vertical, dt, quiet_for_probe, attitude_ok);
+        // Keep WBC on the confirmed supports until the remaining feet qualify.
+        if (!stop_contact_transfer_.output().complete) return;
+      }
+      if (stop_height_recovery_enabled_ && estimate_.valid) {
+        const double height_m = estimate_.position.z();
+        const double vertical_speed_mps = std::clamp(estimate_.velocity_world.z(),
+            -kStopHeightMaxSpeedMps, kStopHeightMaxSpeedMps);
+        stance_height_recovery_.StartAfterParking(height_m, vertical_speed_mps,
+            stop_contact_transfer_.output().complete,
+            motion_height_guard_.active() || motion_height_guard_.BelowRecoveryHeight(height_m) ||
+            (guarded_rearm_ && reverse_motion_guard_.reverseInhibited() &&
+             height_m < reverse_motion_guard_.recoveryThreshold().value_or(height_m)));
+      }
+      last_gait_confirmation_ros_s_ = now_seconds;
       gait_transition_ = GaitTransition::NONE;
       gait_condition_since_seconds_ = -1.0;
       TransitionTo(OperatingMode::MPC_STANCE, now_seconds);
@@ -142,8 +255,7 @@ void NmpcWbcController::UpdateLocomotionSupervisor(
   }
 
   if (mode_ == OperatingMode::MPC_STANCE) {
-    if (!trot_enabled_ || !ExceedsTrotEntryThreshold(command) ||
-        !policy_fresh) {
+    if (!wants_trot || !policy_fresh || motion_height_guard_.stopping() || !reverse_motion_guard_.AllowsOtherMotion()) {
       gait_condition_since_seconds_ = -1.0;
       return;
     }
@@ -151,17 +263,32 @@ void NmpcWbcController::UpdateLocomotionSupervisor(
       gait_condition_since_seconds_ = now_seconds;
     }
     if (now_seconds - gait_condition_since_seconds_ >= trot_entry_dwell_s_) {
-      backend_->RequestGait(true);
-      gait_request_policy_sequence_ = policy.sequence;
-      gait_transition_ = GaitTransition::STARTING_TROT;
-      gait_condition_since_seconds_ = -1.0;
+      request_gait(true);
     }
     return;
   }
 
+  if (reverse_motion_guard_.braking() || motion_height_guard_.stopping()) {
+    // Switch to permanent stance at the next gait event after braking.
+    // Skip the normal stick dwell once the governed target has reached zero.
+    if (policy_fresh && command.vx == 0.0 && command.vy == 0.0 && command.yaw == 0.0) {
+      request_gait(false);
+    }
+    return;
+  }
   const bool stop_requested =
-      !trot_enabled_ || IsBelowTrotExitThreshold(command) || !command.active;
-  if (!stop_requested) {
+      !trot_enabled_ || IsBelowTrotExitThreshold(command, trot_command_thresholds_) || !command.active;
+  // A live input can cancel the neutral dwell before the asynchronous
+  // STANCE request. Once sent, wait for safe support rather than racing it.
+  const auto& submitted = last_submitted_velocity_;
+  const bool resumed_before_request = trot_enabled_ && !motion_height_guard_.active() &&
+      gait_condition_since_seconds_ >= 0.0 && policy_fresh && intent.active &&
+      ExceedsTrotEntryThreshold(intent, trot_command_thresholds_) &&
+      intent.vx * submitted.vx >= 0.0 && intent.vy * submitted.vy >= 0.0 &&
+      intent.yaw * submitted.yaw >= 0.0 &&
+      (!reverse_motion_guard_.reverseBlocked() || intent.vx >= 0.0 ||
+       std::hypot(intent.vy, intent.yaw) > 0.0);
+  if (!stop_requested || resumed_before_request) {
     backend_->RequestGait(true);
     gait_condition_since_seconds_ = -1.0;
     return;
@@ -170,10 +297,7 @@ void NmpcWbcController::UpdateLocomotionSupervisor(
     gait_condition_since_seconds_ = now_seconds;
   }
   if (now_seconds - gait_condition_since_seconds_ >= trot_exit_dwell_s_) {
-    backend_->RequestGait(false);
-    gait_request_policy_sequence_ = policy.sequence;
-    gait_transition_ = GaitTransition::STOPPING_TROT;
-    gait_condition_since_seconds_ = -1.0;
+    request_gait(false);
   }
 }
 
@@ -183,8 +307,14 @@ bool NmpcWbcController::ApplyStateMachine(
     double now_seconds, double dt, const JoyInput& joy,
     const PolicySample& policy, bool policy_available,
     HybridJointCommand& command, WbcOutput& wbc) {
-  const bool joy_fresh = now_seconds - joy.stamp_seconds <= joy_timeout_s_;
+  const bool joy_fresh = now_seconds >= joy.stamp_seconds &&
+      now_seconds - joy.stamp_seconds <= joy_timeout_s_;
   const RequestedMode request = joy_fresh ? joy.requested_mode : RequestedMode::NONE;
+  const bool passive_edge = request == RequestedMode::PASSIVE && !passive_button_held_;
+  if (joy_fresh) {
+    passive_button_held_ = request == RequestedMode::PASSIVE || request == RequestedMode::ESTOP;
+    if (joy.calibration_button_valid && request != RequestedMode::STANCE) require_stand_release_ = false;
+  }
   const bool startup_ready = !IsRealHardware() ||
       startup_alignment_status_ == 0.0 || startup_alignment_status_ == 5.0;
   const bool calibration_requested = startup_calibration_input_gate_.Allow(
@@ -198,7 +328,7 @@ bool NmpcWbcController::ApplyStateMachine(
   }
   if (mode_ == OperatingMode::FAULT) {
     // 故障锁存只由明确的 PASSIVE 请求复位；真机下次启动还需重新完成标定。
-    if (request == RequestedMode::PASSIVE) {
+    if (passive_edge && now_seconds > state_entered_seconds_) {
       safety_monitor_->Reset();
       reset_calibration_pending_ = IsRealHardware();
       requires_recalibration_ = true;
@@ -207,13 +337,49 @@ bool NmpcWbcController::ApplyStateMachine(
     return true;
   }
 
-  if (request == RequestedMode::PASSIVE) {
+  if (IsRealHardware() && mode_ == OperatingMode::CALIBRATION && calibrated_ &&
+      communication_ok_ && !reset_calibration_pending_) {
+    // IOSDK recomputes this exact sample with the newly captured offsets.
+    // It also reflects non-default calibration angles passed to the driver.
+    prone_return_.Capture(joints_state_, safety_monitor_->limits());
+  }
+  if (mode_ == OperatingMode::LIE_DOWN) {
+    const auto result = calibrated_ && !requires_recalibration_ && !reset_calibration_pending_
+        ? prone_return_.Advance(joints_state_, dt, lie_down_duration_s_,
+                                lie_down_kp_, lie_down_kd_, command)
+        : ProneReturn::Result::Blocked;
+    if (result == ProneReturn::Result::Blocked) {
+      controller_fault_reason_ = "Lie-down blocked, invalid feedback or target not reached";
+      RCLCPP_ERROR(get_node()->get_logger(), "%s", controller_fault_reason_.c_str());
+      TransitionTo(OperatingMode::FAULT, now_seconds);
+      return false;
+    }
+    if (result == ProneReturn::Result::Complete) {
+      require_stand_release_ = true;
+      TransitionTo(OperatingMode::PASSIVE, now_seconds);
+    }
+    return true;
+  }
+  const bool manual_return = IsRealHardware() &&
+      (mode_ == OperatingMode::STAND_UP || mode_ == OperatingMode::MPC_STANCE ||
+       mode_ == OperatingMode::MPC_TROT);
+  if (manual_return && passive_edge && calibrated_ && !requires_recalibration_ &&
+      !reset_calibration_pending_ && prone_return_.hasTarget()) {
+    prone_return_.Request(now_seconds);
+    trot_enabled_ = false;
+    RCLCPP_INFO(get_node()->get_logger(), "Manual lie-down requested");
+  } else if (request == RequestedMode::PASSIVE && (!manual_return || !prone_return_.hasTarget())) {
     if (IsRealHardware() && startup_alignment_status_ >= 1.0 &&
         startup_alignment_status_ <= 4.0) {
       // LT+B also cancels the one-shot startup assist; no automatic retry.
       reset_calibration_pending_ = true;
     }
     TransitionTo(OperatingMode::PASSIVE, now_seconds);
+  }
+  if (prone_return_.pending() && (!joy_fresh || prone_return_.Expired(now_seconds))) {
+    // Never execute a delayed fold after a failed parking attempt or input loss.
+    prone_return_.Cancel();
+    RCLCPP_WARN(get_node()->get_logger(), "Lie-down cancelled: joystick stale or parking not settled");
   }
   if (mode_ == OperatingMode::PASSIVE) {
     const bool explicit_start_flow = IsRealHardware() || legacy_joy_layout_;
@@ -224,7 +390,7 @@ bool NmpcWbcController::ApplyStateMachine(
                ((!explicit_start_flow &&
                  (request == RequestedMode::CALIBRATE ||
                   request == RequestedMode::STANCE || request == RequestedMode::TROT)) ||
-                (explicit_start_flow && calibrated_ && !requires_recalibration_ &&
+                (explicit_start_flow && calibrated_ && !requires_recalibration_ && !require_stand_release_ &&
                  request == RequestedMode::STANCE))) {
       TransitionTo(OperatingMode::STAND_UP, now_seconds);
     }
@@ -267,11 +433,13 @@ bool NmpcWbcController::ApplyStateMachine(
               ? stand_up_settle_hip_kp_
               : (joint_in_leg == 1 ? stand_up_settle_leg_kp_
                                    : stand_up_settle_calf_kp_);
-      command.kp[i] =
-          (1.0 - settle_phase) * initial_kp + settle_phase * settled_kp;
-      command.kd[i] =
-          (1.0 - settle_phase) * stand_up_kd_ +
-          settle_phase * stand_up_settle_kd_;
+      command.kp[i] = initial_kp + settle_phase * (settled_kp - initial_kp);
+      command.kd[i] = stand_up_kd_ + settle_phase * (stand_up_settle_kd_ - stand_up_kd_);
+    }
+    if (prone_return_.pending()) {
+      prone_return_.Begin(joints_state_, command);
+      TransitionTo(OperatingMode::LIE_DOWN, now_seconds);
+      return true;
     }
     // 时间到达只是必要条件；关节位置/速度、基座速度及策略可用性同时满足才交接。
     bool joints_settled = true;
@@ -283,11 +451,16 @@ bool NmpcWbcController::ApplyStateMachine(
           std::abs(joints_state_.velocity[i]) <=
               stand_up_velocity_tolerance_rad_s_;
     }
-    if (elapsed >= stand_up_duration_s_ + stand_up_settle_duration_s_ &&
-        joints_settled &&
+    const bool ready = elapsed >= duration + stand_up_settle_duration_s_ &&
+        joints_settled && estimate_.valid && policy_available && policy.mode == kStanceMode &&
         estimate_.velocity_world.norm() <=
-            stand_up_base_velocity_tolerance_m_s_ &&
-        estimate_.valid && policy_available && policy.mode == kStanceMode) {
+            stand_up_base_velocity_tolerance_m_s_;
+    if (!ready) {
+      stand_up_ready_since_s_ = -1.0;
+    } else if (stand_up_ready_since_s_ < 0.0) {
+      stand_up_ready_since_s_ = now_seconds;
+    }
+    if (ready && now_seconds - stand_up_ready_since_s_ >= stand_up_ready_dwell_s_) {
       if (host_total_torque_command_) {
         // Sample the actual last stand command exactly once. A live stand
         // PD here would become a delayed high-gain feedback loop after the
@@ -304,15 +477,74 @@ bool NmpcWbcController::ApplyStateMachine(
         command = host_stance_handoff_start_;
       }
       TransitionTo(OperatingMode::MPC_STANCE, now_seconds);
+    } else if (stand_up_timeout_s_ > 0.0 && elapsed >= stand_up_timeout_s_) {
+      controller_fault_reason_ = "Stand-up timed out before stable MPC handoff";
+      RCLCPP_ERROR(get_node()->get_logger(), "%s", controller_fault_reason_.c_str());
+      TransitionTo(OperatingMode::FAULT, now_seconds);
+      return false;
     }
     return true;
   }
 
+  // A stop can be accepted only a few ticks before the diagonal changes.
+  // Use the final swing while the neutral dwell is still pending if it will
+  // expire before landing, or if sag recovery has already braked to rest.
+  const bool pending_stop = gait_transition_ == GaitTransition::NONE &&
+      gait_condition_since_seconds_ >= 0. &&
+      (now_seconds - gait_condition_since_seconds_ + policy.time_to_contact_change_s >= trot_exit_dwell_s_ ||
+       (motion_height_guard_.active() && IsBelowTrotExitThreshold(
+           last_submitted_velocity_, trot_command_thresholds_)));
+  // A renewed command can cancel the dwell. Finish only the landing already
+  // in progress to avoid stepping the joint target back up mid-swing.
+  const bool finishing_swing = IsTrotMode(policy.mode) &&
+      stop_contact_transfer_.output().descent.mode == policy.mode;
+  stop_contact_transfer_.PrepareLanding(
+      posture_recovery_ && stop_contact_transfer_enabled_ && policy_available && estimate_.valid &&
+      mode_ == OperatingMode::MPC_TROT &&
+      (gait_transition_ == GaitTransition::STOPPING_TROT || pending_stop || finishing_swing), policy, dt);
   if (!policy_available || measured_rbd_state_.size() == 0) {
     return false;
   }
-  wbc = backend_->ComputeWbc(policy, measured_rbd_state_, dt);
+  const bool stable_stance = mode_ == OperatingMode::MPC_STANCE &&
+      gait_transition_ == GaitTransition::NONE && policy.mode == kStanceMode &&
+      !IsTrotMode(policy.next_contact_mode);
+  if (guarded_rearm_ && reverse_motion_guard_.reverseInhibited()) {
+    stance_height_recovery_.ObserveReverseSag(stable_stance && estimate_.valid,
+        estimate_.position.z() < reverse_motion_guard_.recoveryThreshold().value_or(0.));
+  }
+  stance_height_recovery_.ObserveParkedTilt(stable_stance && estimate_.valid,
+      estimate_.euler_zyx.tail<2>().cwiseAbs().maxCoeff(), dt);
+  auto recovery = mode_ == OperatingMode::MPC_STANCE && policy.mode == kStanceMode &&
+          stance_height_recovery_.active()
+      ? stance_height_recovery_.Advance(dt, nominal_height_m_, kStopHeightMaxSpeedMps,
+                                        kStopHeightMaxAccelerationMps2)
+      : std::nullopt;
+  if (mode_ == OperatingMode::MPC_TROT && motion_height_guard_.active() &&
+      motion_height_guard_.referenceHeight()) {
+    recovery = motion_height_recovery_.Advance(
+        dt, *motion_height_guard_.referenceHeight(), kStopHeightMaxSpeedMps, kStopHeightMaxAccelerationMps2);
+    if (recovery) recovery->extra_acceleration_limit_mps2 = TrotHeightReference::kMaxExtraAcceleration;
+  }
+  if (mode_ == OperatingMode::MPC_TROT && anticipate_trot_height_) {
+    const bool unloading = policy.mode == kStanceMode && IsTrotMode(policy.next_contact_mode);
+    auto early = trot_height_reference_.Update(
+        motion_height_guard_.referenceHeight(), nominal_height_m_, estimate_.position.z(),
+        estimate_.velocity_world.z(), unloading ? std::optional<double>(policy.time_to_contact_change_s) : std::nullopt,
+        gait_transition_ == GaitTransition::NONE, motion_height_guard_.active(), dt);
+    if (early) recovery = early;
+  }
+  if (recovery && recovery->anchor_confirmed_support) {
+    recovery->recenter = stance_recenter_;
+    recovery->nominal_support_offset_m = nominal_support_offset_m_;
+  }
+  wbc = backend_->ComputeWbc(policy, measured_rbd_state_, dt, stable_stance,
+                             stop_contact_transfer_.output(), recovery,
+                             stable_stance ? stance_fore_aft_hold_.acceleration() : 0.);
+  if (posture_recovery_ && stop_contact_transfer_.output().active) {
+    stop_contact_transfer_.ObserveSolution(wbc.valid, wbc.qp_fz_n, backend_->modelInfo().robotMass * 9.81, dt);
+  }
   if (!wbc.valid) {
+    prone_return_.Ready(false, dt);
     ++consecutive_wbc_failures_;
     if (consecutive_wbc_failures_ >= max_consecutive_wbc_failures_) {
       RCLCPP_ERROR(
@@ -347,6 +579,9 @@ bool NmpcWbcController::ApplyStateMachine(
     return true;
   }
   consecutive_wbc_failures_ = 0;
+  if (mode_ == OperatingMode::MPC_TROT && IsTrotMode(wbc.support_mode)) {
+    last_wbc_trot_diagonal_ = wbc.support_mode;
+  }
   command = wbc.command;
   // The backend uses the same final PD gains/targets to reserve torque before
   // solving. Preserve those gains after the QP's budget check.
@@ -375,6 +610,17 @@ bool NmpcWbcController::ApplyStateMachine(
            stand_up_settle_calf_kp_},
           stand_up_settle_kd_);
       command = BlendHybridCommands(stand_command, command, joints_state_, alpha);
+    }
+  }
+  if (prone_return_.pending()) {
+    const bool quiet = stable_stance && wbc.support_mode == kStanceMode &&
+        calibrated_ && !requires_recalibration_ && estimate_.valid &&
+        estimate_.velocity_world.norm() < .10 && estimate_.angular_velocity_world.norm() < .35 &&
+        estimate_.euler_zyx.tail<2>().cwiseAbs().maxCoeff() < .18 &&
+        ProneReturn::Supporting(wbc.qp_fz_n, backend_->modelInfo().robotMass * 9.81);
+    if (prone_return_.Ready(quiet, dt)) {
+      prone_return_.Begin(joints_state_, command);
+      TransitionTo(OperatingMode::LIE_DOWN, now_seconds);
     }
   }
   return true;

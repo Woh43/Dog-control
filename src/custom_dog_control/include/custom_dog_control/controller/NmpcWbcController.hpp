@@ -1,4 +1,5 @@
 #pragma once
+#include "custom_dog_control/control/AttitudeInnovation.hpp"
 
 #include <array>
 #include <memory>
@@ -20,8 +21,13 @@
 #include "custom_dog_control/control/CalibrationGate.hpp"
 #include "custom_dog_control/control/JoystickMapping.hpp"
 #include "custom_dog_control/control/HostTotalTorqueCommand.hpp"
+#include "custom_dog_control/control/MotionHeightGuard.hpp"
+#include "custom_dog_control/control/ProneReturn.hpp"
+#include "custom_dog_control/control/ReverseMotionGuard.hpp"
 #include "custom_dog_control/control/SimulationEffortDelay.hpp"
+#include "custom_dog_control/control/StanceForeAftHold.hpp"
 #include "custom_dog_control/control/TimingStatistics.hpp"
+#include "custom_dog_control/control/TrotHeightReference.hpp"
 #include "custom_dog_control/diagnostics/CycleTrace.hpp"
 #include "custom_dog_control/diagnostics/CycleTraceTypes.hpp"
 #include "custom_dog_control/nmpc/KinematicStateEstimator.hpp"
@@ -50,6 +56,7 @@ class NmpcWbcController final : public controller_interface::ControllerInterface
       const rclcpp::Time& time, const rclcpp::Duration& period) override;
 
  private:
+  friend class ParkingTransitionTest;
   using RequestedMode = JoystickModeRequest;
   using JoyInput = JoystickInput;
 
@@ -67,10 +74,11 @@ class NmpcWbcController final : public controller_interface::ControllerInterface
   void TransitionTo(OperatingMode next, double now_seconds);
   bool ResolveInterfaceIndices();
   void ReadHardwareState();
-  VelocityCommand SelectVelocityCommand(double now_seconds, double dt);
+  VelocityCommand SelectVelocityCommand(const JoyInput& joy, const VelocityCommand& cmd_vel,
+                                        double now_seconds, double dt);
   void UpdateLocomotionSupervisor(
       double now_seconds, const VelocityCommand& command, const JoyInput& joy,
-      const PolicySample& policy, double policy_age_seconds);
+      const PolicySample& policy, bool policy_fresh, double dt);
   void WriteHybridCommand(const HybridJointCommand& command,
                           bool locomotion_output = true);
   void WriteSimulationEffort(
@@ -104,12 +112,27 @@ class NmpcWbcController final : public controller_interface::ControllerInterface
   double imu_orientation_prediction_s_ = 0.0;
 
   VelocityLimits velocity_limits_;
+  double joystick_min_forward_m_s_ = 0.0;
+  VelocityCommandSelector velocity_command_selector_;
+  TrotCommandThresholds trot_command_thresholds_;
+  double joystick_deceleration_xy_ = 0.4;
+  double joystick_deceleration_yaw_ = 1.5;
   double command_timeout_s_ = 0.30;
   double joy_timeout_s_ = 0.30;
   double max_reference_lead_xy_m_s_ = 0.25;
   double max_reference_lead_yaw_rad_s_ = 0.40;
+  ProneReturn prone_return_;
+  bool passive_button_held_ = false;
+  bool require_stand_release_ = false;
+  double lie_down_duration_s_ = 2.5;
+  double lie_down_kp_ = 100.;
+  double lie_down_kd_ = 2.2;
   double stand_up_duration_s_ = 2.5;
   double stand_up_settle_duration_s_ = 1.0;
+  double stand_up_ready_dwell_s_ = 0.0;
+  double stand_up_timeout_s_ = 0.0;
+  bool fault_on_effort_limit_ = true;
+  double stand_up_ready_since_s_ = -1.0;
   double stand_up_hip_kp_ = 60.0;
   double stand_up_leg_kp_ = 60.0;
   double stand_up_calf_kp_ = 30.0;
@@ -123,6 +146,17 @@ class NmpcWbcController final : public controller_interface::ControllerInterface
   double stand_up_base_velocity_tolerance_m_s_ = 0.05;
   double handoff_duration_s_ = 1.0;
   bool stance_handoff_active_ = false;
+  bool stop_contact_transfer_enabled_ = false;
+  bool stop_height_recovery_enabled_ = false;
+  bool stance_fore_aft_hold_enabled_ = false;
+  StanceForeAftHold stance_fore_aft_hold_;
+  std::optional<GroundSlope> qualified_ground_slope_;
+  std::size_t last_wbc_trot_diagonal_ = kStanceMode;
+  StanceContactTransfer stop_contact_transfer_;
+  StanceGroundPlaneReference stop_ground_plane_;
+  Eigen::Vector3d stop_ground_xy_yaw_ = Eigen::Vector3d::Zero();
+  double stop_ground_stamp_s_ = -1.0;
+  StanceHeightRecovery stance_height_recovery_;
   // Host-only first handoff starts from one sampled, already bounded effort,
   // never a high-gain stand PD recomputed through the delivery delay.
   HybridJointCommand host_stance_handoff_start_;
@@ -182,9 +216,32 @@ class NmpcWbcController final : public controller_interface::ControllerInterface
   bool trot_enabled_ = false;
   GaitTransition gait_transition_ = GaitTransition::NONE;
   double gait_condition_since_seconds_ = -1.0;
+  double last_gait_dwell_started_ros_s_ = -1.0;
+  double last_gait_request_ros_s_ = -1.0;
+  double last_start_cancel_ros_s_ = -1.0;
+  double last_gait_confirmation_ros_s_ = -1.0;
+  bool last_gait_request_trot_ = false;
+  double joy_publish_to_callback_s_ = std::numeric_limits<double>::quiet_NaN();
+  double joy_callback_to_update_s_ = std::numeric_limits<double>::quiet_NaN();
   // limited 是输入仲裁后的加速度斜坡；governed 再限制参考领先于实测速度的幅度。
   VelocityCommand limited_command_;
+  VelocityCommand selected_velocity_intent_;
   VelocityCommand governed_command_;
+  VelocityCommand last_submitted_velocity_;
+  ReverseMotionGuard reverse_motion_guard_;
+  bool posture_recovery_ = false;
+  bool stance_recenter_ = false;
+  double nominal_support_offset_m_ = 0.;
+  bool guarded_rearm_ = false, reverse_from_joy_ = false;
+  double reverse_block_start_ = 0.;
+  double attitude_rate_rad_s_ = 0.;
+  AttitudeInnovation attitude_innovation_;
+  MotionHeightGuard motion_height_guard_;
+  StanceHeightRecovery motion_height_recovery_;
+  bool anticipate_trot_height_ = false;
+  TrotHeightReference trot_height_reference_;
+  VelocityCommand recovery_velocity_;
+  double rear_calf_torque_request_ratio_ = 0.0;
   JointSample joints_state_;
   ImuSample imu_sample_;
   PolicySample last_policy_;

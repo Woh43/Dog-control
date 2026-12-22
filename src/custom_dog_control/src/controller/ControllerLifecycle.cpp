@@ -67,9 +67,24 @@ controller_interface::CallbackReturn NmpcWbcController::on_init() {
     // SQP 迭代数和求解时域由 task.info 配置，两层控制频率不要混用。
     auto_declare<double>("mpc_frequency_hz", 50.0);
     auto_declare<int>("mpc_solver_threads", 0);
+    auto_declare<bool>("mpc_use_friction_cone_cost", false);
     auto_declare<double>("trot_period_s", kTrotPeriodSeconds);
     auto_declare<double>("trot_double_support_s", 0.0);
     auto_declare<double>("wbc_contact_force_ramp_s", 0.0);
+    auto_declare<double>("trot_feedforward_transition_s", 0.0);
+    auto_declare<bool>("wbc_limit_trot_contact_reference", false);
+    auto_declare<bool>("wbc_redistribute_trot_load", false);
+    auto_declare<bool>("wbc_smooth_static_force", false);
+    auto_declare<bool>("reverse_neutral_rearm", false);
+    auto_declare<bool>("posture_recovery", false);
+    auto_declare<bool>("stance_recenter", false);
+    auto_declare<bool>("smooth_swing_xy", false);
+    auto_declare<double>("imu_innovation_limit_deg_s", 0.0);
+    auto_declare<bool>("wbc_anticipate_trot_height", false);
+    auto_declare<double>("wbc_max_contact_force_feedback_az_mps2", 0.0);
+    auto_declare<bool>("stop_contact_transfer", false);
+    auto_declare<bool>("stop_height_recovery", false);
+    auto_declare<bool>("wbc_stance_fore_aft_hold", false);
     auto_declare<double>("safety_max_joint_velocity_rad_s", 15.0);
     auto_declare<double>("safety_max_horizontal_speed_m_s", 3.0);
     auto_declare<double>("safety_overspeed_duration_s", 0.1);
@@ -79,8 +94,14 @@ controller_interface::CallbackReturn NmpcWbcController::on_init() {
     auto_declare<double>("joy_timeout_s", 0.30);
     auto_declare<double>("max_reference_lead_xy_m_s", 0.25);
     auto_declare<double>("max_reference_lead_yaw_rad_s", 0.40);
+    auto_declare<double>("lie_down_duration_s", 2.5);
+    auto_declare<double>("lie_down_kp", 100.);
+    auto_declare<double>("lie_down_kd", 2.2);
     auto_declare<double>("stand_up_duration_s", 2.50);
     auto_declare<double>("stand_up_settle_duration_s", 2.0);
+    auto_declare<double>("stand_up_ready_dwell_s", 0.0);
+    auto_declare<double>("stand_up_timeout_s", 0.0);
+    auto_declare<bool>("fault_on_effort_limit", true);
     auto_declare<double>("stand_up_hip_kp", 45.0);
     auto_declare<double>("stand_up_leg_kp", 45.0);
     auto_declare<double>("stand_up_calf_kp", 45.0);
@@ -99,7 +120,11 @@ controller_interface::CallbackReturn NmpcWbcController::on_init() {
     auto_declare<double>("wbc_calf_stiffness", -1.0);
     auto_declare<double>("wbc_joint_damping", 3.0);
     auto_declare<bool>("wbc_use_joint_acceleration_decision", false);
+    auto_declare<double>("wbc_support_torque_continuity_weight", 0.0);
+    auto_declare<double>("wbc_contact_normal_force_weight", -1.0);
+    auto_declare<bool>("wbc_swing_calf_brake", false);
     auto_declare<double>("wbc_joint_velocity_acceleration_limit", 0.0);
+    auto_declare<bool>("wbc_stance_reference_smoothing", false);
     auto_declare<bool>("wbc_nominal_joint_reference", false);
     auto_declare<double>("nmpc_cross_track_position_error_limit_m", 0.0);
     // Optional engineering delivery/hold window, not measured motor latency.
@@ -118,6 +143,11 @@ controller_interface::CallbackReturn NmpcWbcController::on_init() {
     auto_declare<double>("stance_reanchor_distance_m", 1.0);
     auto_declare<double>("trot_entry_dwell_s", 0.15);
     auto_declare<double>("trot_exit_dwell_s", 0.30);
+    const TrotCommandThresholds default_trot_thresholds;
+    auto_declare<double>("trot_entry_speed_m_s", default_trot_thresholds.entry_speed_m_s);
+    auto_declare<double>("trot_exit_speed_m_s", default_trot_thresholds.exit_speed_m_s);
+    auto_declare<double>("trot_entry_yaw_rate_rad_s", default_trot_thresholds.entry_yaw_rate_rad_s);
+    auto_declare<double>("trot_exit_yaw_rate_rad_s", default_trot_thresholds.exit_yaw_rate_rad_s);
     auto_declare<int>("max_consecutive_wbc_failures", 1);
     auto_declare<double>("nominal_height_m", kDefaultNominalHeightM);
     auto_declare<double>("safe_damping", 1.0);
@@ -126,10 +156,15 @@ controller_interface::CallbackReturn NmpcWbcController::on_init() {
     auto_declare<double>("simulation_passive_leg_kp", 60.0);
     auto_declare<double>("simulation_passive_kd", 3.0);
     auto_declare<double>("velocity_limit_x", 2.0);
+    auto_declare<double>("joystick_min_forward_m_s", 0.0);
+    auto_declare<double>("velocity_limit_x_reverse", 0.10);
     auto_declare<double>("velocity_limit_y", 1.2);
     auto_declare<double>("velocity_limit_yaw", 2.0);
     auto_declare<double>("acceleration_limit_xy", 1.0);
+    auto_declare<double>("acceleration_limit_x_reverse", 0.12);
     auto_declare<double>("acceleration_limit_yaw", 1.5);
+    auto_declare<double>("joystick_deceleration_xy", 0.4);
+    auto_declare<double>("joystick_deceleration_yaw", 1.5);
     auto_declare<double>("joint_limit_tolerance_rad", 0.005);
     const auto& defaults = kDefaultNominalJointPositions;
     auto_declare<std::vector<double>>(
@@ -191,9 +226,20 @@ controller_interface::CallbackReturn NmpcWbcController::on_configure(
         node->get_parameter("max_reference_lead_xy_m_s").as_double();
     max_reference_lead_yaw_rad_s_ =
         node->get_parameter("max_reference_lead_yaw_rad_s").as_double();
+    lie_down_duration_s_ = node->get_parameter("lie_down_duration_s").as_double();
+    lie_down_kp_ = node->get_parameter("lie_down_kp").as_double();
+    lie_down_kd_ = node->get_parameter("lie_down_kd").as_double();
+    if (!std::isfinite(lie_down_duration_s_) || lie_down_duration_s_ < 1. ||
+        !(lie_down_kp_ > 0. && lie_down_kp_ <= 200.) ||
+        !(lie_down_kd_ > 0. && lie_down_kd_ <= 10.)) {
+      throw std::invalid_argument("invalid lie-down duration or joint PD gains");
+    }
     stand_up_duration_s_ = node->get_parameter("stand_up_duration_s").as_double();
     stand_up_settle_duration_s_ =
         node->get_parameter("stand_up_settle_duration_s").as_double();
+    stand_up_ready_dwell_s_ = node->get_parameter("stand_up_ready_dwell_s").as_double();
+    stand_up_timeout_s_ = node->get_parameter("stand_up_timeout_s").as_double();
+    fault_on_effort_limit_ = node->get_parameter("fault_on_effort_limit").as_bool();
     stand_up_hip_kp_ = node->get_parameter("stand_up_hip_kp").as_double();
     stand_up_leg_kp_ = node->get_parameter("stand_up_leg_kp").as_double();
     stand_up_calf_kp_ = node->get_parameter("stand_up_calf_kp").as_double();
@@ -232,6 +278,14 @@ controller_interface::CallbackReturn NmpcWbcController::on_configure(
         node->get_parameter("trot_entry_dwell_s").as_double();
     trot_exit_dwell_s_ =
         node->get_parameter("trot_exit_dwell_s").as_double();
+    trot_command_thresholds_ = {
+        node->get_parameter("trot_entry_speed_m_s").as_double(),
+        node->get_parameter("trot_exit_speed_m_s").as_double(),
+        node->get_parameter("trot_entry_yaw_rate_rad_s").as_double(),
+        node->get_parameter("trot_exit_yaw_rate_rad_s").as_double()};
+    if (!trot_command_thresholds_.valid()) {
+      throw std::invalid_argument("Trot thresholds must satisfy 0 < exit < entry for speed and yaw rate");
+    }
     max_consecutive_wbc_failures_ =
         static_cast<int>(node->get_parameter("max_consecutive_wbc_failures").as_int());
     nominal_height_m_ = node->get_parameter("nominal_height_m").as_double();
@@ -248,10 +302,17 @@ controller_interface::CallbackReturn NmpcWbcController::on_configure(
         node->get_parameter("simulation_command_delay_cycles").as_int();
     simulation_effort_delay_.Configure(command_delay_cycles);
     simulation_command_delay_cycles_ = static_cast<int>(command_delay_cycles);
+    if (!std::isfinite(stand_up_duration_s_) || stand_up_duration_s_ <= 0.0 ||
+        !std::isfinite(stand_up_settle_duration_s_) || stand_up_settle_duration_s_ < 0.0 ||
+        !std::isfinite(stand_up_ready_dwell_s_) || stand_up_ready_dwell_s_ < 0.0 ||
+        !std::isfinite(stand_up_timeout_s_) || stand_up_timeout_s_ < 0.0 ||
+        (stand_up_timeout_s_ > 0.0 && stand_up_timeout_s_ <=
+            std::max(0.1, stand_up_duration_s_) + stand_up_settle_duration_s_ + stand_up_ready_dwell_s_)) {
+      throw std::invalid_argument("stand-up timing is invalid");
+    }
     if (ground_truth_timeout_s_ <= 0.0 ||
         max_reference_lead_xy_m_s_ <= 0.0 ||
         max_reference_lead_yaw_rad_s_ <= 0.0 ||
-        stand_up_duration_s_ <= 0.0 || stand_up_settle_duration_s_ < 0.0 ||
         stand_up_hip_kp_ < 0.0 || stand_up_leg_kp_ < 0.0 ||
         stand_up_calf_kp_ < 0.0 ||
         stand_up_kd_ < 0.0 || stand_up_settle_hip_kp_ < 0.0 ||
@@ -271,12 +332,32 @@ controller_interface::CallbackReturn NmpcWbcController::on_configure(
       throw std::invalid_argument("stand-up timing and position gains are invalid");
     }
     velocity_limits_.vx = node->get_parameter("velocity_limit_x").as_double();
+    joystick_min_forward_m_s_ = node->get_parameter("joystick_min_forward_m_s").as_double();
+    if (!std::isfinite(velocity_limits_.vx) || !std::isfinite(joystick_min_forward_m_s_) ||
+        joystick_min_forward_m_s_ < 0.0 || joystick_min_forward_m_s_ > velocity_limits_.vx) {
+      throw std::invalid_argument("Require finite 0 <= joystick_min_forward_m_s <= velocity_limit_x");
+    }
+    const double reverse_speed = node->get_parameter("velocity_limit_x_reverse").as_double();
+    const double reverse_acceleration =
+        node->get_parameter("acceleration_limit_x_reverse").as_double();
+    if (!std::isfinite(reverse_speed) || reverse_speed < 0.0 ||
+        !std::isfinite(reverse_acceleration) || reverse_acceleration <= 0.0) {
+      throw std::invalid_argument("Reverse speed must be finite and nonnegative and reverse acceleration positive");
+    }
+    velocity_limits_.vx_reverse = reverse_speed;
+    velocity_limits_.acceleration_x_reverse = reverse_acceleration;
     velocity_limits_.vy = node->get_parameter("velocity_limit_y").as_double();
     velocity_limits_.yaw = node->get_parameter("velocity_limit_yaw").as_double();
     velocity_limits_.acceleration_xy =
         node->get_parameter("acceleration_limit_xy").as_double();
     velocity_limits_.acceleration_yaw =
         node->get_parameter("acceleration_limit_yaw").as_double();
+    joystick_deceleration_xy_ = node->get_parameter("joystick_deceleration_xy").as_double();
+    joystick_deceleration_yaw_ = node->get_parameter("joystick_deceleration_yaw").as_double();
+    if (!std::isfinite(joystick_deceleration_xy_) || joystick_deceleration_xy_ < 0.0 ||
+        !std::isfinite(joystick_deceleration_yaw_) || joystick_deceleration_yaw_ < 0.0) {
+      throw std::invalid_argument("Joystick deceleration must be finite and nonnegative");
+    }
 
     const auto nominal = node->get_parameter("nominal_joint_positions").as_double_array();
     if (nominal.size() != kJointCount) {
@@ -347,15 +428,42 @@ controller_interface::CallbackReturn NmpcWbcController::on_configure(
     backend_config.frequency_hz =
         node->get_parameter("mpc_frequency_hz").as_double();
     backend_config.solver_threads = node->get_parameter("mpc_solver_threads").as_int();
+    backend_config.use_friction_cone_cost = node->get_parameter("mpc_use_friction_cone_cost").as_bool();
     backend_config.trot_period_s = node->get_parameter("trot_period_s").as_double();
     backend_config.trot_double_support_s =
         node->get_parameter("trot_double_support_s").as_double();
+    backend_config.trot_feedforward_transition_s =
+        node->get_parameter("trot_feedforward_transition_s").as_double();
     backend_config.contact_force_ramp_s =
         node->get_parameter("wbc_contact_force_ramp_s").as_double();
+    backend_config.redistribute_trot_load = node->get_parameter("wbc_redistribute_trot_load").as_bool();
+    backend_config.smooth_static_force = node->get_parameter("wbc_smooth_static_force").as_bool();
+    posture_recovery_ = node->get_parameter("posture_recovery").as_bool();
+    guarded_rearm_ = node->get_parameter("reverse_neutral_rearm").as_bool();
+    const double rate = node->get_parameter("imu_innovation_limit_deg_s").as_double();
+    if (!std::isfinite(rate) || rate < 0. || rate > 180.) throw std::invalid_argument("invalid AHRS correction rate");
+    attitude_rate_rad_s_ = rate * std::acos(-1.) / 180.;
+    backend_config.limit_trot_contact_reference =
+        node->get_parameter("wbc_limit_trot_contact_reference").as_bool();
+    anticipate_trot_height_ = node->get_parameter("wbc_anticipate_trot_height").as_bool();
+    backend_config.max_contact_force_feedback_az_mps2 =
+        node->get_parameter("wbc_max_contact_force_feedback_az_mps2").as_double();
+    stop_contact_transfer_enabled_ = node->get_parameter("stop_contact_transfer").as_bool();
+    stop_height_recovery_enabled_ = node->get_parameter("stop_height_recovery").as_bool();
+    stance_fore_aft_hold_enabled_ = node->get_parameter("wbc_stance_fore_aft_hold").as_bool();
     backend_config.use_joint_acceleration_decision =
         node->get_parameter("wbc_use_joint_acceleration_decision").as_bool();
+    backend_config.support_torque_continuity_weight =
+        node->get_parameter("wbc_support_torque_continuity_weight").as_double();
+    backend_config.contact_normal_force_weight =
+        node->get_parameter("wbc_contact_normal_force_weight").as_double();
+    backend_config.swing_calf_brake = node->get_parameter("wbc_swing_calf_brake").as_bool();
     backend_config.joint_velocity_acceleration_limit =
         node->get_parameter("wbc_joint_velocity_acceleration_limit").as_double();
+    stance_recenter_ = node->get_parameter("stance_recenter").as_bool();
+    backend_config.smooth_swing_xy = node->get_parameter("smooth_swing_xy").as_bool();
+    backend_config.stance_reference_smoothing =
+        node->get_parameter("wbc_stance_reference_smoothing").as_bool();
     backend_config.nominal_joint_reference =
         node->get_parameter("wbc_nominal_joint_reference").as_bool();
     backend_config.max_cross_track_error_m =
@@ -420,6 +528,7 @@ controller_interface::CallbackReturn NmpcWbcController::on_configure(
         node->get_parameter("estimator_rolling_foot_radius_m").as_double();
     estimator_ = std::make_unique<KinematicStateEstimator>(
         backend_->pinocchioInterface(), backend_->modelInfo(), estimator_noise);
+    nominal_support_offset_m_ = estimator_->NominalSupportOffset(nominal_joint_positions_);
     estimator_->Reset(nominal_height_m_);
 
     SafetyLimits safety_limits;
@@ -550,6 +659,9 @@ controller_interface::CallbackReturn NmpcWbcController::on_activate(
   reset_calibration_pending_ = false;
   calibration_gate_.Reset();
   startup_calibration_input_gate_.Reset();
+  prone_return_.Reset();
+  passive_button_held_ = false;
+  require_stand_release_ = false;
   estimator_->Reset(nominal_height_m_);
   backend_->InvalidateObservation();
   policy_buffer_.writeFromNonRT(PolicySample{});
@@ -558,13 +670,38 @@ controller_interface::CallbackReturn NmpcWbcController::on_activate(
   last_target_update_seconds_ = -1.0;
   target_command_was_moving_ = false;
   state_entered_seconds_ = get_node()->get_clock()->now().seconds();
+  stand_up_ready_since_s_ = -1.0;
   limited_command_ = {};
+  selected_velocity_intent_ = {};
+  governed_command_ = {};
+  last_submitted_velocity_ = {};
+  reverse_motion_guard_.Reset();
+  attitude_innovation_.Reset();
+  motion_height_guard_.Reset();
+  trot_height_reference_.Reset();
+  motion_height_recovery_.Reset();
+  recovery_velocity_ = {};
+  rear_calf_torque_request_ratio_ = 0.0;
+  velocity_command_selector_.Reset();
   consecutive_wbc_failures_ = 0;
   last_timed_policy_sequence_ = 0;
   gait_request_policy_sequence_ = 0;
   trot_enabled_ = false;
   gait_transition_ = GaitTransition::NONE;
+  last_wbc_trot_diagonal_ = kStanceMode;
+  stop_contact_transfer_.Reset();
+  stop_ground_plane_.Reset();
+  stop_ground_stamp_s_ = -1.0;
+  stance_height_recovery_.Reset();
+  stance_fore_aft_hold_.Reset();
+  qualified_ground_slope_.reset();
   gait_condition_since_seconds_ = -1.0;
+  last_gait_dwell_started_ros_s_ = -1.0;
+  last_gait_request_ros_s_ = -1.0;
+  last_start_cancel_ros_s_ = -1.0;
+  last_gait_confirmation_ros_s_ = -1.0;
+  joy_publish_to_callback_s_ = std::numeric_limits<double>::quiet_NaN();
+  joy_callback_to_update_s_ = std::numeric_limits<double>::quiet_NaN();
   control_timing_.Reset();
   io_timing_.Reset();
   mpc_timing_.Reset();

@@ -145,6 +145,28 @@ class KinematicStateEstimatorTest : public testing::Test {
   }
 };
 
+TEST_F(KinematicStateEstimatorTest, NominalSupportOffsetFollowsConfiguredPose) {
+  KinematicStateEstimator estimator(robot_.pin, robot_.info);
+  EXPECT_NEAR(estimator.NominalSupportOffset(kDefaultNominalJointPositions), -.010135575127, 1e-8);
+  // A custom pose with the feet 50 mm behind the axes still needs its own COM offset.
+  EXPECT_NEAR(estimator.NominalSupportOffset(Pose(.859621514974, -1.425973755064).position),
+              -.038850179185, 1e-8);
+}
+
+TEST_F(KinematicStateEstimatorTest, SupportGeometryUsesRelativeMassCenterAndRearKneeAxes) {
+  KinematicStateEstimator estimator(robot_.pin, robot_.info);
+  estimator.Reset(.34);
+  auto state = estimator.Update(Pose(), RestingImu(), ContactFlags(kStanceMode), kPeriod);
+  ASSERT_TRUE(state.valid);
+  auto& feet = state.foot_vertical;
+  estimator.PopulateSupportGeometry(feet);
+  ASSERT_TRUE(feet.com_xy);
+  EXPECT_LT(std::abs((*feet.com_xy)[0]), .04);
+  EXPECT_LT(std::abs((*feet.com_xy)[1]), .01);
+  EXPECT_GT(feet.rear_knee_clearance_m, .10);
+  EXPECT_LT(feet.rear_knee_clearance_m, .22);
+}
+
 TEST_F(KinematicStateEstimatorTest, StaticStandingRemainsFiniteForOneMinute) {
   CheckMinuteOfStaticSupport(false);
 }
@@ -422,6 +444,21 @@ TEST_F(KinematicStateEstimatorTest, PlannedTrustStartsStandingFullyTrustedAndRes
   for (double trust : estimator.plannedContactTrust()) EXPECT_DOUBLE_EQ(trust, 0.0);
   ASSERT_TRUE(FiniteEstimate(estimator.Update(joints, imu, ContactFlags(kStanceMode), 0.002)));
   for (double trust : estimator.plannedContactTrust()) EXPECT_DOUBLE_EQ(trust, 1.0);
+}
+
+TEST_F(KinematicStateEstimatorTest, StoppingContactTrustIsRetainedWhenOrdinaryTimingResumes) {
+  EstimatorNoise noise;
+  noise.planned_contact_delay_s = 0.050;
+  noise.planned_contact_ramp_s = 0.060;
+  KinematicStateEstimator estimator(robot_.pin, robot_.info, noise);
+  const auto joints = Pose();
+  const auto imu = RestingImu();
+  ASSERT_TRUE(FiniteEstimate(estimator.Update(joints, imu, ContactFlags(kTrotFrRlMode), .004)));
+  const std::array<double, kLegCount> trust{1., .75, .50, 1.};
+  ASSERT_TRUE(FiniteEstimate(estimator.Update(joints, imu, ContactFlags(kStanceMode), .004, 0., &trust)));
+  EXPECT_EQ(estimator.plannedContactTrust(), trust);
+  ASSERT_TRUE(FiniteEstimate(estimator.Update(joints, imu, ContactFlags(kStanceMode), .004)));
+  EXPECT_EQ(estimator.plannedContactTrust(), trust);
 }
 
 TEST_F(KinematicStateEstimatorTest, PlannedTouchdownWaitsThenRampsAndLiftoffRestartsSchedule) {

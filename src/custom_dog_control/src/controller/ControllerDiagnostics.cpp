@@ -91,7 +91,7 @@ void NmpcWbcController::PublishDiagnostics(
   // 10 Hz diagnostic throttling. Default off; never publishes on real hardware.
   if (simulation_trace_publisher_) {
     std_msgs::msg::Float64MultiArray trace;
-    trace.data.reserve(297);
+    trace.data.reserve(318);
     trace.data = {stamp.seconds(), static_cast<double>(mode_),
                   static_cast<double>(policy.mode), static_cast<double>(policy.sequence),
                   static_cast<double>(estimator_contact_mode), policy.observation_time,
@@ -141,8 +141,21 @@ void NmpcWbcController::PublishDiagnostics(
     append(host_total_torque_budget_.sent_total_nm);
     append(host_total_torque_budget_.scale);
     trace.data.push_back(host_total_torque_budget_.active ? 1.0 : 0.0);
+    append(policy.nominalContactNormalForces());
+    append(wbc.qp_fz_n);
+    append(wbc.desired_fz_n);
+    trace.data.push_back(wbc.contact_feedback_scale);
+    const auto& stop_contact = stop_contact_transfer_.output();
+    trace.data.push_back(stop_contact.active ? 1.0 : 0.0);
+    append(stop_contact.load_fraction);
+    trace.data.push_back(wbc.valid ? static_cast<double>(wbc.support_mode)
+                                   : std::numeric_limits<double>::quiet_NaN());
+    trace.data.push_back(wbc.stance_height_reference ? wbc.stance_height_reference->position_m
+                                                    : std::numeric_limits<double>::quiet_NaN());
+    trace.data.push_back(wbc.stance_height_reference ? wbc.stance_height_reference->velocity_mps
+                                                    : std::numeric_limits<double>::quiet_NaN());
     trace.layout.dim.resize(1);
-    trace.layout.dim[0].label = "custom_dog_sim_control_trace_v4";
+    trace.layout.dim[0].label = "custom_dog_sim_control_trace_v6";
     trace.layout.dim[0].size = trace.data.size();
     trace.layout.dim[0].stride = trace.data.size();
     simulation_trace_publisher_->publish(trace);
@@ -240,6 +253,16 @@ void NmpcWbcController::PublishDiagnostics(
   // snapshot. It reports the received request, not a latched/accepted mode.
   const JoyInput diagnostic_joy = *joy_buffer_.readFromRT();
   const double diagnostic_joy_age = stamp.seconds() - diagnostic_joy.stamp_seconds;
+  const auto& stop_contact = stop_contact_transfer_.output();
+  std::array<double, kLegCount> landing_height, landing_velocity;
+  landing_height.fill(std::numeric_limits<double>::quiet_NaN());
+  landing_velocity.fill(std::numeric_limits<double>::quiet_NaN());
+  for (std::size_t leg = 0; leg < kLegCount; ++leg) {
+    if (const auto& landing = stop_contact.landing_vertical_reference[leg]) {
+      landing_height[leg] = landing->first;
+      landing_velocity[leg] = landing->second;
+    }
+  }
   status.values = {
       KeyValue("mode", std::string(ToString(mode_))),
       KeyValue("mode_elapsed_s", Number(stamp.seconds() - state_entered_seconds_)),
@@ -249,6 +272,7 @@ void NmpcWbcController::PublishDiagnostics(
       KeyValue("joint_velocity_rad_s", JsonNumberArray(joints_state_.velocity)),
       KeyValue("joint_feedback_valid", JsonNumberArray(joints_state_.valid)),
       KeyValue("joint_effort_feedback", JsonNumberArray(joints_state_.effort)),
+      KeyValue("effort_feedback_fault_enabled", fault_on_effort_limit_ ? "true" : "false"),
       KeyValue(
           "joint_effort_feedback_semantics",
           IsRealHardware()
@@ -281,7 +305,14 @@ void NmpcWbcController::PublishDiagnostics(
       KeyValue("joy_requested_mode", JoystickRequestName(diagnostic_joy.requested_mode)),
       KeyValue("joy_age_s", Number(diagnostic_joy_age)),
       KeyValue("joy_request_snapshot", "latest buffered Joy at diagnostic sampling; may postdate the control update snapshot; not an accepted mode"),
-      KeyValue("limited_command_exceeds_trot_entry_threshold", ExceedsTrotEntryThreshold(limited_command_) ? "true" : "false"),
+      KeyValue("limited_command_exceeds_trot_entry_threshold", ExceedsTrotEntryThreshold(
+          limited_command_, trot_command_thresholds_) ? "true" : "false"),
+      KeyValue("joy_publish_to_callback_s", NumberOrNull(joy_publish_to_callback_s_)),
+      KeyValue("joy_callback_to_update_s", NumberOrNull(joy_callback_to_update_s_)),
+      KeyValue("trot_entry_speed_m_s", Number(trot_command_thresholds_.entry_speed_m_s)),
+      KeyValue("trot_exit_speed_m_s", Number(trot_command_thresholds_.exit_speed_m_s)),
+      KeyValue("trot_entry_yaw_rate_rad_s", Number(trot_command_thresholds_.entry_yaw_rate_rad_s)),
+      KeyValue("trot_exit_yaw_rate_rad_s", Number(trot_command_thresholds_.exit_yaw_rate_rad_s)),
       KeyValue("controller_fault_reason", controller_fault_reason_),
       KeyValue("calibrated", calibrated_ ? "true" : "false"),
       KeyValue("startup_alignment", Number(startup_alignment_status_)),
@@ -292,6 +323,44 @@ void NmpcWbcController::PublishDiagnostics(
       KeyValue("imu_age_s", Number(stamp.seconds() - imu_sample_.stamp_seconds)),
       KeyValue("imu_orientation_prediction_s", Number(imu_orientation_prediction_s_)),
       KeyValue("trot_enabled", trot_enabled_ ? "true" : "false"),
+      KeyValue("reverse_block_reason", reverse_motion_guard_.braking() ? "braking" :
+          reverse_motion_guard_.waitingNeutral() ? "wait_neutral" :
+          !reverse_motion_guard_.reverseInhibited() ? "none" :
+          stop_contact.active ? "contact_transfer" :
+          estimate_.position.z() < reverse_motion_guard_.recoveryThreshold().value_or(0.) ? "height" :
+          !(rear_calf_torque_request_ratio_ < .90) ? "rear_torque" : "quiet_stance"),
+      KeyValue("reverse_wait_neutral", reverse_motion_guard_.waitingNeutral() ? "true" : "false"),
+      KeyValue("reverse_recovery_target_m", Number(reverse_motion_guard_.recoveryThreshold().value_or(0.))),
+      KeyValue("reverse_blocked_s", Number(reverse_motion_guard_.reverseBlocked() ? stamp.seconds()-reverse_block_start_ : 0.)),
+      KeyValue("wbc_lift_status", wbc.lift_status),
+      KeyValue("shaped_swing_legs", std::to_string(wbc.shaped_swing_legs)),
+      KeyValue("stance_com_target_m", Number(nominal_support_offset_m_)),
+      KeyValue("stance_com_error_m", Number(stance_height_recovery_.centerError())),
+      KeyValue("park_forward_shift_m", Number(wbc.stance_height_reference ?
+          wbc.stance_height_reference->forward_shift_m : 0.)),
+      KeyValue("turn_sag_limited", motion_height_guard_.turnLimited() ? "true" : "false"),
+      KeyValue("rear_knee_clearance_est_m", Number(estimate.foot_vertical.rear_knee_clearance_m)),
+      KeyValue("stop_priority_leg", stop_contact.priority_leg ?
+          std::to_string(*stop_contact.priority_leg) : "none"),
+      KeyValue("stop_posture_recovery", posture_recovery_ ? "true" : "false"),
+      KeyValue("stop_descent_envelope_m", Number(stop_contact.descent.depth_m)),
+      KeyValue("stop_attitude_ok", stop_contact.attitude_ok ? "true" : "false"),
+      KeyValue("stop_qp_min_return_ratio", Number(stop_contact.min_return_ratio)),
+      KeyValue("stop_redistribute", stop_contact.redistribute ? "true" : "false"),
+      KeyValue("stop_qp_load_ratio", Number(stop_contact.qp_load_ratio)),
+      KeyValue("stop_qp_supported_s", Number(stop_contact.supported_s)),
+      KeyValue("stop_weak_tripod_s", Number(stop_contact.weak_tripod_s)),
+      KeyValue("wbc_parked_load_balanced", wbc.parked_load_balanced ? "true" : "false"),
+      KeyValue("wbc_unallocated_load_n", Number(wbc.missing_load_n)),
+      KeyValue("wbc_transfer_compute_us", Number(wbc.transfer_compute_us)),
+      KeyValue("imu_innovation_rad", Number(attitude_innovation_.residual_rad)),
+      KeyValue("reverse_recovery_active", reverse_motion_guard_.reverseInhibited() ? "true" : "false"),
+      KeyValue("reverse_braking_active", reverse_motion_guard_.braking() ? "true" : "false"),
+      KeyValue("motion_height_recovery_active", motion_height_guard_.active() ? "true" : "false"),
+      KeyValue("motion_height_stop_requested", motion_height_guard_.stopping() ? "true" : "false"),
+      KeyValue("motion_height_stance_baseline_m", motion_height_guard_.referenceHeight()
+          ? Number(*motion_height_guard_.referenceHeight()) : "null"),
+      KeyValue("rear_calf_torque_request_ratio", NumberOrNull(rear_calf_torque_request_ratio_)),
       KeyValue(
           "gait_transition",
           gait_transition_ == GaitTransition::STARTING_TROT
@@ -300,6 +369,20 @@ void NmpcWbcController::PublishDiagnostics(
                      ? "STOPPING_TROT"
                      : "NONE")),
       KeyValue("policy_mode", std::to_string(policy.mode)),
+      KeyValue("gait_last_start_cancel_ros_s", last_start_cancel_ros_s_ >= 0.0
+          ? std::to_string(last_start_cancel_ros_s_) : "null"),
+      KeyValue("gait_pending_dwell_started_ros_s", gait_condition_since_seconds_ >= 0.0
+          ? std::to_string(gait_condition_since_seconds_) : "null"),
+      KeyValue("gait_last_request", last_gait_request_ros_s_ >= 0.0
+          ? (last_gait_request_trot_ ? "TROT" : "STANCE") : "NONE"),
+      KeyValue("gait_last_dwell_started_ros_s", last_gait_dwell_started_ros_s_ >= 0.0
+          ? std::to_string(last_gait_dwell_started_ros_s_) : "null"),
+      KeyValue("gait_last_request_ros_s", last_gait_request_ros_s_ >= 0.0
+          ? std::to_string(last_gait_request_ros_s_) : "null"),
+      KeyValue("gait_last_confirmation_ros_s", last_gait_confirmation_ros_s_ >= 0.0
+          ? std::to_string(last_gait_confirmation_ros_s_) : "null"),
+      KeyValue("gait_last_request_to_confirmation_s", last_gait_confirmation_ros_s_ >= last_gait_request_ros_s_ &&
+          last_gait_request_ros_s_ >= 0.0 ? Number(last_gait_confirmation_ros_s_ - last_gait_request_ros_s_) : "null"),
       KeyValue("nmpc_backend", "legged::LeggedInterface"),
       KeyValue("wbc_backend", "legged::WeightedWbc"),
       KeyValue(
@@ -359,6 +442,11 @@ void NmpcWbcController::PublishDiagnostics(
       KeyValue("governed_vx_mps", Number(governed_command_.vx)),
       KeyValue("governed_vy_mps", Number(governed_command_.vy)),
       KeyValue("governed_yaw_rad_s", Number(governed_command_.yaw)),
+      KeyValue("submitted_vx_mps", Number(last_submitted_velocity_.vx)),
+      KeyValue("submitted_vy_mps", Number(last_submitted_velocity_.vy)),
+      KeyValue("submitted_yaw_rad_s", Number(last_submitted_velocity_.yaw)),
+      KeyValue("velocity_reference_last_submission_ros_s", last_target_update_seconds_ >= 0.0
+          ? std::to_string(last_target_update_seconds_) : "null"),
       KeyValue("fr_hip_position_rad", Number(joints_state_.position[0])),
       KeyValue("fr_thigh_position_rad", Number(joints_state_.position[1])),
       KeyValue("fr_calf_position_rad", Number(joints_state_.position[2])),
@@ -395,7 +483,31 @@ void NmpcWbcController::PublishDiagnostics(
       KeyValue("policy_fz_fr", Number(policy.input[2])),
       KeyValue("policy_fz_fl", Number(policy.input[5])),
       KeyValue("policy_fz_rr", Number(policy.input[8])),
-      KeyValue("policy_fz_rl", Number(policy.input[11]))};
+      KeyValue("policy_fz_rl", Number(policy.input[11])),
+      KeyValue("policy_nominal_fz_n", JsonNumberArray(policy.nominalContactNormalForces())),
+      KeyValue("wbc_reference_fz_n", JsonNumberArray(wbc.desired_fz_n)),
+      KeyValue("wbc_qp_fz_n", JsonNumberArray(wbc.qp_fz_n)),
+      KeyValue("contact_feedback_scale", NumberOrNull(wbc.contact_feedback_scale)),
+      KeyValue("stop_contact_transfer_active", stop_contact.active ? "true" : "false"),
+      KeyValue("quiet_stance_plane_slope_xy", qualified_ground_slope_
+          ? JsonNumberArray(*qualified_ground_slope_) : "null"),
+      KeyValue("stop_contact_gap_m", JsonNumberArray(stop_contact.gap_m)),
+      KeyValue("stop_contact_speed_error_mps", JsonNumberArray(stop_contact.speed_error_mps)),
+      KeyValue("stop_contact_qualification", JsonNumberArray(stop_contact.qualification)),
+      KeyValue("stop_contact_load_fraction", JsonNumberArray(stop_contact.load_fraction)),
+      KeyValue("stop_contact_probe_fraction", JsonNumberArray(stop_contact.probe_fraction)),
+      KeyValue("stop_landing_relative_height_m", JsonNumberArray(landing_height)),
+      KeyValue("stop_landing_relative_velocity_mps", JsonNumberArray(landing_velocity)),
+      KeyValue("wbc_support_mode", wbc.valid ? std::to_string(wbc.support_mode) : "null"),
+      KeyValue("wbc_stance_anchor_active", wbc.valid && wbc.stance_anchor_active ? "true" : "false"),
+      KeyValue("wbc_stance_forward_correction_mps2", Number(wbc.stance_forward_correction_mps2)),
+      KeyValue("wbc_anticipatory_height_active", wbc.valid && trot_height_reference_.active() ? "true" : "false"),
+      KeyValue("wbc_motion_height_extra_limit_mps2", wbc.stance_height_reference
+          ? Number(wbc.stance_height_reference->extra_acceleration_limit_mps2) : "null"),
+      KeyValue("wbc_stop_height_reference_m",
+               wbc.stance_height_reference ? Number(wbc.stance_height_reference->position_m) : "null"),
+      KeyValue("wbc_stop_height_velocity_mps",
+               wbc.stance_height_reference ? Number(wbc.stance_height_reference->velocity_mps) : "null")};
   diagnostics.status.push_back(std::move(status));
   diagnostics_publisher_->publish(diagnostics);
 

@@ -1,0 +1,81 @@
+#!/usr/bin/python3 -IS
+"""RK3588 controller-only prefix. Install as a regular root-owned file, never a symlink."""
+import os
+import sys
+
+PREFIX = '/usr/local/sbin/qr-controller-rt'
+MANAGER = '/opt/ros/humble/lib/controller_manager/ros2_control_node'
+UID = GID = 1000
+
+
+def enter():
+    # The only privileged operation on cgroups is a self move. No PID, path,
+    # command, or environment from the launch payload is read while privileged.
+    if (len(sys.argv) != 1 or os.getenv('SUDO_UID') != str(UID) or
+            os.getenv('SUDO_GID') != str(GID) or os.getenv('SUDO_USER') != 'orangepi'):
+        raise SystemExit('Expected sudo from orangepi and no arguments')
+    with open('/sys/fs/cgroup/cgroup.procs', 'w', encoding='ascii') as stream:
+        stream.write('0\n')
+    os.execve('/usr/bin/prlimit', [
+        'prlimit', '--rtprio=50:50', '--', '/usr/bin/setpriv',
+        '--reuid=1000', '--regid=1000', '--init-groups', '--no-new-privs',
+        '--inh-caps=-all', '--ambient-caps=-all', '--bounding-set=-all', '--',
+        '/usr/bin/python3', '-IS', PREFIX, '--dropped'],
+        {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
+
+
+def run_unprivileged():
+    if os.getresuid() != (UID,) * 3 or os.getresgid() != (GID,) * 3:
+        raise SystemExit('Failed to drop privileges')
+    import json
+    import resource
+    pid, args, env, affinity = json.load(sys.stdin)
+    # Launch owns this exact PID. A sudo monitor could swallow its SIGINT,
+    # leaving the manager running after the rest of the graph exits.
+    if pid != os.getpid():
+        raise SystemExit('Expected direct execution without an intermediate sudo process')
+    with open('/dev/null', 'rb') as null:
+        os.dup2(null.fileno(), 0)
+    os.sched_setaffinity(0, affinity)
+    if os.sched_getaffinity(0) != set(affinity):
+        raise SystemExit('CPU affinity mismatch')
+    # A short permission check only. ROS and OCS2 set their own thread policies.
+    previous = os.sched_getscheduler(0)
+    param = os.sched_getparam(0)
+    try:
+        os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(50))
+        fifo = os.sched_getparam(0).sched_priority
+    finally:
+        os.sched_setscheduler(0, previous, param)
+    with open('/proc/self/cgroup', encoding='ascii') as stream:
+        cgroup = stream.read().strip()
+    print(f'[control RT] UID={os.getuid()} cgroup={cgroup} FIFO={fifo} '
+          f'RTPRIO={resource.getrlimit(resource.RLIMIT_RTPRIO)} CPUs={sorted(affinity)}', flush=True)
+    if args == ['--check']:
+        return
+    if not args or args[0] != MANAGER or not isinstance(env, dict):
+        raise SystemExit('Expected the Humble controller manager')
+    os.execve(MANAGER, args, env)
+
+
+def forward(args):
+    import json
+    if os.getuid() != UID or (args != ['--check'] and (not args or args[0] != MANAGER)):
+        raise SystemExit('Expected --check or the Humble controller manager')
+    # Preserve ROS, library paths, logging, and launch arguments without
+    # passing them through sudo's environment or putting them on its CLI.
+    fd = os.memfd_create('qr-control-launch')
+    with os.fdopen(fd, 'w+', encoding='utf-8') as data:
+        json.dump([os.getpid(), args, dict(os.environ), sorted(os.sched_getaffinity(0))], data)
+        data.seek(0)
+        os.dup2(fd, 0, inheritable=True)
+        os.execv('/usr/bin/sudo', ['sudo', '-n', '--', PREFIX])
+
+
+if __name__ == '__main__':
+    if os.geteuid() == 0:
+        enter()
+    elif sys.argv[1:] == ['--dropped']:
+        run_unprivileged()
+    else:
+        forward(sys.argv[1:])

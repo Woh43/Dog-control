@@ -48,6 +48,7 @@ struct SafetyInput {
   bool solver_valid = true;
   bool dynamic_mode = false;
   bool check_joint_limits = true;
+  bool check_effort_limit = true;
 };
 
 // 故障锁存器，由控制线程串行使用。Evaluate 只判定并记录首个故障，

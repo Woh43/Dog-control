@@ -44,9 +44,68 @@ class SchemaTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup); self.root=Path(self.temp.name)
     def test_sizes_and_clean_empty_rotation_segment(self):
-        self.assertEqual(M.CONTROLLER_DTYPE.itemsize,3240); self.assertEqual(M.HARDWARE_DTYPE.itemsize,6432)
+        self.assertEqual(M.LEGACY_CONTROLLER_DTYPE.itemsize,3240)
+        self.assertEqual(M.CONTROLLER_DTYPE.itemsize,3376); self.assertEqual(M.HARDWARE_DTYPE.itemsize,6432)
         path=self.root/'controller.00000.bin'; write_trace(path,controller(0),flags=7)
         records,q=M.parse_file(path); self.assertEqual(len(records),0); self.assertTrue(q['cleanly_closed'])
+
+    def test_solver_snapshot_history_requires_contiguous_accepted_diagonal(self):
+        import sys
+        sys.path.insert(0, str(SCRIPT.parent))
+        try:
+            from replay_wbc import replay_records
+        finally:
+            sys.path.pop(0)
+        old = np.zeros(5, dtype=M.LEGACY_WBC_REPLAY_DTYPE)
+        old['sequence'] = [10, 11, 13, 14, 15]
+        old['mode'] = [6, 6, 6, 9, 9]
+        old['flags'] = [9, 9, 9, 1, 9]
+        old['normal_bounds'] = np.inf
+        old['solution'][0, 30:] = np.arange(12)
+        path=self.root/'wbc_replay.00000.bin'
+        write_trace(path, old, type_id=3)
+        extended, = replay_records([path])
+        self.assertEqual(extended['flags'].tolist(), [9,25,9,1,9])
+        np.testing.assert_array_equal(extended['previous_ff'][1], np.arange(12))
+        np.testing.assert_array_equal(extended['contact_motion_weights'], np.ones((5, 4)))
+        diagonal = np.zeros(1, dtype=M.DIAGONAL_WBC_REPLAY_DTYPE)
+        diagonal['mode'] = 9
+        diagonal['previous_ff'] = 2.5
+        write_trace(path, diagonal, type_id=3)
+        converted, = replay_records([path])
+        np.testing.assert_array_equal(converted['previous_ff'], diagonal['previous_ff'])
+        np.testing.assert_array_equal(converted['contact_motion_weights'][0], np.ones(4))
+        overlap = np.zeros(1, dtype=M.OVERLAP_WBC_REPLAY_DTYPE)
+        overlap['mode'] = 15
+        overlap['contact_motion_weights'] = [[0.2, 1., 1., 0.2]]
+        write_trace(path, overlap, type_id=3)
+        decoded, = replay_records([path])
+        np.testing.assert_array_equal(decoded['contact_motion_weights'], overlap['contact_motion_weights'])
+        self.assertEqual(decoded['normal_force_weight'][0], -1.)
+        decoded['normal_force_weight'] = 0.1
+        write_trace(path, decoded, type_id=3)
+        current, = replay_records([path])
+        np.testing.assert_array_equal(current, decoded)
+        self.assertEqual(M.analyze(self.root)['records'], {'controller': 0, 'hardware': 0})
+    def test_legacy_controller_uprates_without_inventing_contact_samples(self):
+        old = np.zeros(1, dtype=M.LEGACY_CONTROLLER_DTYPE)
+        old['mode'] = 4
+        old['policy_mode'] = 6
+        new = controller(1)
+        new['mode'] = 4
+        new['policy_mode'] = 6
+        new['evaluated_fz_n'] = [[0., -10., 200., 0.]]
+        new['wbc_reference_fz_n'] = [[0., 0., 140., 0.]]
+        write_trace(self.root/'controller.00000.bin', old)
+        write_trace(self.root/'controller.00001.bin', new)
+        forces = M.analyze(self.root)['controller']['by_mode']['MPC_TROT']['planned_support_force_stats']
+        self.assertEqual(forces['evaluated_fz_n']['samples'], 2)
+        self.assertEqual(forces['evaluated_fz_n']['min'], -10.)
+        self.assertEqual(forces['wbc_reference_fz_n']['min'], 0.)
+        legs = M.analyze(self.root)['controller']['by_mode']['MPC_TROT']['planned_normal_force_by_leg']
+        self.assertEqual([legs[leg]['samples'] for leg in ('FR','FL','RR','RL')], [0,1,1,0])
+        self.assertEqual(legs['FL']['below_minus_1N']['evaluated_fz_n'], 1)
+        self.assertEqual(legs['FL']['below_minus_1N']['wbc_qp_fz_n'], 0)
     def test_reject_version_size_type_endian_and_alignment(self):
         for changes in ({'version':2},{'record_size':8},{'type_id':8},{'endian':0x04030201},{'alignment':4}):
             with self.subTest(changes=changes):

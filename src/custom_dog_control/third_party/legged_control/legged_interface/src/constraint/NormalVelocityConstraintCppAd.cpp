@@ -39,9 +39,14 @@ namespace legged_robot {
 NormalVelocityConstraintCppAd::NormalVelocityConstraintCppAd(const SwitchedModelReferenceManager& referenceManager,
                                                              const EndEffectorKinematics<scalar_t>& endEffectorKinematics,
                                                              size_t contactPointIndex)
+    : NormalVelocityConstraintCppAd(referenceManager, &endEffectorKinematics, contactPointIndex) {}
+
+NormalVelocityConstraintCppAd::NormalVelocityConstraintCppAd(const SwitchedModelReferenceManager& referenceManager,
+                                                             const EndEffectorKinematics<scalar_t>* endEffectorKinematics,
+                                                             size_t contactPointIndex)
     : StateInputConstraint(ConstraintOrder::Linear),
       referenceManagerPtr_(&referenceManager),
-      eeLinearConstraintPtr_(new EndEffectorLinearConstraint(endEffectorKinematics, 1)),
+      eeLinearConstraintPtr_(new EndEffectorLinearConstraint(endEffectorKinematics, contactPointIndex, 1)),
       contactPointIndex_(contactPointIndex) {}
 
 /******************************************************************************************************/

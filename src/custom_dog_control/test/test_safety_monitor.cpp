@@ -131,6 +131,28 @@ TEST(SafetyMonitor, DefaultInfiniteSpeedLimitsPreserveExistingEnvelope) {
   EXPECT_TRUE(monitor.Evaluate(input));
 }
 
+TEST(SafetyMonitor, EffortThresholdCanBeSkippedAndThenReenabled) {
+  auto input = ValidInput();
+  input.joints.effort[4] = 60.0;
+  input.check_effort_limit = false;
+  SafetyMonitor monitor(Limits());
+  EXPECT_TRUE(monitor.Evaluate(input));
+
+  input.check_effort_limit = true;
+  input.dynamic_mode = true;
+  EXPECT_FALSE(monitor.Evaluate(input));
+  EXPECT_EQ(monitor.reason().find("joint effort limit: index=4"), 0U);
+}
+
+TEST(SafetyMonitor, SkippingEffortThresholdStillChecksFeedbackValidity) {
+  auto input = ValidInput();
+  input.check_effort_limit = false;
+  input.joints.effort[4] = std::numeric_limits<double>::quiet_NaN();
+  SafetyMonitor monitor(Limits());
+  EXPECT_FALSE(monitor.Evaluate(input));
+  EXPECT_EQ(monitor.reason(), "non-finite joint state");
+}
+
 TEST(SafetyMonitor, SustainedJointOverspeedTripsAndLatchesAfterDwell) {
   auto limits = Limits();
   limits.velocity_limit.fill(8.0);

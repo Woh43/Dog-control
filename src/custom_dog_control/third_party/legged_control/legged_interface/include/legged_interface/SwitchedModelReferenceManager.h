@@ -56,6 +56,9 @@ class SwitchedModelReferenceManager : public ReferenceManager {
 
   const std::shared_ptr<GaitSchedule>& getGaitSchedule() { return gaitSchedulePtr_; }
 
+  // Solver thread only, after preSolverRun updates the tiled gait.
+  const ModeSchedule& getGaitTimingSchedule() const { return gaitTimingSchedule_; }
+
   const std::shared_ptr<SwingTrajectoryPlanner>& getSwingTrajectoryPlanner() { return swingTrajectoryPtr_; }
   scalar_t getFlatGroundFootCenterHeight() const { return flatGroundFootCenterHeight_; }
 
@@ -67,6 +70,9 @@ class SwitchedModelReferenceManager : public ReferenceManager {
   std::shared_ptr<SwingTrajectoryPlanner> swingTrajectoryPtr_;
   // Configured flat-plane world z of the foot frame. This is not a terrain/contact measurement.
   const scalar_t flatGroundFootCenterHeight_;
+
+ private:
+  ModeSchedule gaitTimingSchedule_;
 };
 
 }  // namespace legged_robot

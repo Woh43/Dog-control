@@ -5,6 +5,8 @@
 #include <limits>
 
 #include "custom_dog_control/control/JointVelocityReferenceLimiter.hpp"
+#include "custom_dog_control/control/StanceJointReference.hpp"
+#include "custom_dog_control/control/SwingCalfBrake.hpp"
 
 namespace custom_dog_control {
 namespace {
@@ -15,6 +17,36 @@ JointArray Filled(double value) {
   JointArray result;
   result.fill(value);
   return result;
+}
+
+TEST(SwingCalfBrake, NearLimitBrakesTheSharedPositionVelocityPair) {
+  SwingCalfBrake brake;
+  const double dt = .004;
+  StanceJointReference previous{-1.83, 13.};
+  const auto result = brake.Advance(previous, {-1.76, 13.}, -1.79, 14.,
+                                    -2.727, -.938, -2.677, -.988, 15., 400., dt);
+  ASSERT_TRUE(result);
+  EXPECT_LT(result->velocity, 13.);
+  EXPECT_GE(result->velocity, previous.velocity - 400.*dt);
+  EXPECT_DOUBLE_EQ(result->position, previous.position + .5 * (previous.velocity + result->velocity) * dt);
+  const auto inward = brake.Advance(*result, {-1.90, -9.}, -1.76, 11.,
+                                    -2.727, -.938, -2.677, -.988, 15., 400., dt);
+  ASSERT_TRUE(inward);
+  EXPECT_LT(inward->velocity, result->velocity);
+  brake.Reset();
+  EXPECT_FALSE(brake.Advance(*inward, {-1.90, -3.}, -1.75, 3.,
+                             -2.727, -.938, -2.677, -.988, 15., 400., dt));
+}
+
+TEST(SwingCalfBrake, PassesUsualSwingAndBrakesBothDirectionalLimits) {
+  SwingCalfBrake brake;
+  EXPECT_FALSE(brake.Advance({-1.70, 2.}, {-1.692, 2.}, -1.7, 1.5,
+                             -2.727, -.938, -2.677, -.988, 15., 400., .004));
+  const auto result = brake.Advance({-2.42, -8.}, {-2.45, -8.}, -2.40, -10.,
+                                    -2.727, -.938, -2.677, -.988, 15., 400., .004);
+  ASSERT_TRUE(result);
+  EXPECT_GT(result->velocity, -8.);
+  EXPECT_GT(result->position, -2.677);
 }
 
 TEST(JointVelocityReferenceLimiter, FirstNonzeroFrameSeedsExactly) {
@@ -122,6 +154,38 @@ TEST(JointVelocityReferenceLimiter, InvalidLimitCannotDisableProtectionSilently)
     ASSERT_TRUE(resumed);
     EXPECT_EQ(*resumed, Filled(2.0));
   }
+}
+
+TEST(StanceJointReference, PositionAndVelocityStayPairedAcrossPolicyReplacement) {
+  constexpr double period = .004;
+  StanceJointReference reference{0.10, 0.0};
+  for (int step = 0; step < 500; ++step) {
+    const double goal = step < 20 ? .23 : -.15;
+    const auto next = AdvanceStanceJointReference(reference, goal, -.5, .5, period);
+    EXPECT_NEAR(next.position - reference.position,
+                0.5 * (reference.velocity + next.velocity) * period, 1e-12);
+    EXPECT_LE(std::abs(next.velocity - reference.velocity), .16 + 1e-12);
+    EXPECT_LE(std::abs(next.velocity), 2.0);
+    reference = next;
+  }
+  EXPECT_NEAR(reference.position, -.15, 1e-6);
+  EXPECT_NEAR(reference.velocity, 0.0, 1e-6);
+}
+
+TEST(StanceJointReference, KeepsThePreviousTrotVelocityAsTheStartingPoint) {
+  const StanceJointReference previous{.1, 2.5};
+  const auto next = AdvanceStanceJointReference(previous, -.1, -.5, .5, .004);
+  EXPECT_NEAR(next.velocity, 2.34, 1e-12);
+  EXPECT_NEAR(next.position, .10968, 1e-12);
+}
+
+TEST(StanceJointReference, AJointLimitOverridesInheritedMotion) {
+  const auto at_upper = AdvanceStanceJointReference({.49, 3.0}, .50, -.5, .5, .004);
+  EXPECT_DOUBLE_EQ(at_upper.position, .50);
+  EXPECT_DOUBLE_EQ(at_upper.velocity, 0.0);
+  const auto at_lower = AdvanceStanceJointReference({-.49, -3.0}, -.50, -.5, .5, .004);
+  EXPECT_DOUBLE_EQ(at_lower.position, -.50);
+  EXPECT_DOUBLE_EQ(at_lower.velocity, 0.0);
 }
 
 }  // namespace

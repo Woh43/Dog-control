@@ -20,7 +20,7 @@ import numpy as np
 HEADER = struct.Struct('<8sHHIIIQQQIIII')
 FOOTER = struct.Struct('<8sIIQQQQQQ')
 NAMES = [f'{leg}_{joint}_joint' for leg in ('FR', 'FL', 'RR', 'RL') for joint in ('hip', 'thigh', 'calf')]
-MODES = {0: 'PASSIVE', 1: 'CALIBRATION', 2: 'STAND_UP', 3: 'MPC_STANCE', 4: 'MPC_TROT', 5: 'FAULT'}
+MODES = {0: 'PASSIVE', 1: 'CALIBRATION', 2: 'STAND_UP', 3: 'MPC_STANCE', 4: 'MPC_TROT', 5: 'FAULT', 6: 'LIE_DOWN'}
 COMMAND = np.dtype([(n, '<f8', (12,)) for n in ('position', 'velocity', 'effort', 'kp', 'kd')], align=True)
 FEEDBACK = np.dtype([(n, '<f8', (12,)) for n in ('position', 'velocity', 'effort', 'valid')], align=True)
 MOTOR = np.dtype([(n, '<u8') for n in ('sdk_start_ns', 'sdk_return_ns', 'parsed_ns', 'flags')] +
@@ -29,21 +29,55 @@ MOTOR = np.dtype([(n, '<u8') for n in ('sdk_start_ns', 'sdk_return_ns', 'parsed_
                  [('tx', 'u1', (17,)), ('rx', 'u1', (16,)), ('reserved', 'u1', (7,))], align=True)
 ROUND = np.dtype([(n, '<u8') for n in ('kind', 'start_ns', 'end_ns')] + [('motors', MOTOR, (12,))], align=True)
 SDK = np.dtype([('round_count', '<u8'), ('omitted_rounds', '<u8'), ('rounds', ROUND, (2,))], align=True)
-CONTROLLER_DTYPE = np.dtype(
+LEGACY_CONTROLLER_DTYPE = np.dtype(
     [(n, '<u8') for n in ('cycle', 'manager_time_ns', 'start_ns', 'end_ns', 'policy_sequence', 'mode', 'policy_mode', 'flags')] +
     [(n, '<f8') for n in ('period_s', 'query_time_s', 'policy_age_s', 'source_observation_s', 'policy_first_time_s', 'policy_last_time_s', 'node_left_time_s', 'node_right_time_s', 'handoff_alpha', 'imu_stamp_s', 'imu_use_ros_s', 'wbc_solve_ms', 'equality_residual', 'inequality_violation', 'motor_pd_horizon_s', 'reserved')] +
     [('feedback', FEEDBACK), ('wbc_command', COMMAND), ('output_command', COMMAND)] +
     [(n, '<f8', (12,)) for n in ('policy_position', 'policy_velocity', 'nominal_position', 'nominal_velocity', 'previous_nominal_position', 'previous_nominal_velocity', 'node_left_position', 'node_right_position', 'node_left_velocity', 'node_right_velocity', 'qp_torque', 'qp_pd_nominal', 'qp_pd_lower', 'qp_pd_upper', 'output_p', 'output_d', 'output_total')] +
     [(n, '<f8', (3,)) for n in ('base_position', 'base_velocity', 'base_euler_zyx')], align=True)
+CONTACT_FORCE_FIELDS = ('nominal_fz_n', 'evaluated_fz_n', 'wbc_reference_fz_n', 'wbc_qp_fz_n')
+CONTROLLER_DTYPE = np.dtype(LEGACY_CONTROLLER_DTYPE.descr +
+    [(n, '<f8', (4,)) for n in CONTACT_FORCE_FIELDS] +
+    [('contact_feedback_scale', '<f8')], align=True)
 HARDWARE_DTYPE = np.dtype(
     [(n, '<u8') for n in ('read_sequence', 'manager_time_ns', 'source_write_sequence', 'source_write_time_ns', 'source_write_steady_ns', 'read_start_ns', 'read_end_ns', 'flags')] +
     [(n, '<f8') for n in ('calibration_request', 'emergency_stop_request', 'motion_request', 'motion_enabled', 'calibrated_before', 'calibrated_after', 'alignment_before', 'alignment_after')] +
     [(n, COMMAND) for n in ('requested_command', 'staged_command', 'sdk_command')] +
     [(n, FEEDBACK) for n in ('before_feedback', 'after_feedback')] +
     [(n, '<f8', (12,)) for n in ('staged_mode', 'sdk_mode')] + [('sdk', SDK)], align=True)
+LEGACY_WBC_REPLAY_DTYPE = np.dtype(
+    [(n, '<u8') for n in ('sequence', 'policy_sequence', 'mode', 'flags')] +
+    [(n, '<f8') for n in ('time', 'period', 'nominal_height', 'height_limit',
+                            'reference_height', 'reference_vz', 'motion_height_limit')] +
+    [(n, '<f8', (size,)) for n, size in (
+        ('state', 24), ('input', 24), ('measured', 36), ('previous_dq', 12),
+        ('torque_bounds', 12), ('pd_nominal', 12), ('pd_lower', 12), ('pd_upper', 12),
+        ('normal_bounds', 4), ('solution', 42))], align=True)
+DIAGONAL_WBC_REPLAY_DTYPE = np.dtype(LEGACY_WBC_REPLAY_DTYPE.descr +
+    [('previous_ff', '<f8', (12,)), ('continuity_weight', '<f8')], align=True)
+OVERLAP_WBC_REPLAY_DTYPE = np.dtype(DIAGONAL_WBC_REPLAY_DTYPE.descr +
+    [('contact_motion_weights', '<f8', (4,))], align=True)
+NORMAL_WBC_REPLAY_DTYPE = np.dtype(OVERLAP_WBC_REPLAY_DTYPE.descr +
+    [('normal_force_weight', '<f8')], align=True)
+WBC_REPLAY_DTYPE = np.dtype(NORMAL_WBC_REPLAY_DTYPE.descr + [
+    ('next_mode','<u8'), ('probe_plus_one','<u8'), ('landing_mask','<u8'),
+    ('time_to_change','<f8'), ('forward_correction','<f8'), ('weight_n','<f8'), ('correction_n','<f8'),
+    *[(k,'<f8',(12,)) for k in ('nominal','evaluated','previous_force','feet','feasible')],
+    ('landing','<f8',(24,)), ('missing_n','<f8'), ('allocation_us','<f8')], align=True)
+assert WBC_REPLAY_DTYPE.itemsize == 2496
+assert (LEGACY_WBC_REPLAY_DTYPE.itemsize, DIAGONAL_WBC_REPLAY_DTYPE.itemsize,
+        OVERLAP_WBC_REPLAY_DTYPE.itemsize, NORMAL_WBC_REPLAY_DTYPE.itemsize) == (1608, 1712, 1744, 1752)
 assert (HEADER.size, FOOTER.size, COMMAND.itemsize, FEEDBACK.itemsize, MOTOR.itemsize, ROUND.itemsize,
-        CONTROLLER_DTYPE.itemsize, HARDWARE_DTYPE.itemsize) == (64, 64, 480, 384, 160, 1944, 3240, 6432)
-DTYPES = {1: CONTROLLER_DTYPE, 2: HARDWARE_DTYPE}
+        LEGACY_CONTROLLER_DTYPE.itemsize, CONTROLLER_DTYPE.itemsize, HARDWARE_DTYPE.itemsize
+        ) == (64, 64, 480, 384, 160, 1944, 3240, 3376, 6432)
+DTYPES = {(1, LEGACY_CONTROLLER_DTYPE.itemsize): LEGACY_CONTROLLER_DTYPE,
+          (1, CONTROLLER_DTYPE.itemsize): CONTROLLER_DTYPE,
+          (2, HARDWARE_DTYPE.itemsize): HARDWARE_DTYPE,
+          (3, LEGACY_WBC_REPLAY_DTYPE.itemsize): LEGACY_WBC_REPLAY_DTYPE,
+          (3, DIAGONAL_WBC_REPLAY_DTYPE.itemsize): DIAGONAL_WBC_REPLAY_DTYPE,
+          (3, OVERLAP_WBC_REPLAY_DTYPE.itemsize): OVERLAP_WBC_REPLAY_DTYPE,
+          (3, NORMAL_WBC_REPLAY_DTYPE.itemsize): NORMAL_WBC_REPLAY_DTYPE,
+          (3, WBC_REPLAY_DTYPE.itemsize): WBC_REPLAY_DTYPE}
 
 
 def finite_json(obj):
@@ -95,9 +129,8 @@ def parse_file(path):
         header = dict(zip(keys, fields))
         if header['magic'] != b'DGCYCL01': raise ValueError(f'{path}: bad header magic')
         if header['version'] != 1 or header['header_size'] != 64: raise ValueError(f'{path}: unsupported version/header size')
-        if header['type_id'] not in DTYPES: raise ValueError(f'{path}: unsupported type_id')
-        dtype = DTYPES[header['type_id']]
-        if header['record_size'] != dtype.itemsize: raise ValueError(f'{path}: record size/schema mismatch')
+        dtype = DTYPES.get((header['type_id'], header['record_size']))
+        if dtype is None: raise ValueError(f'{path}: record size/type schema mismatch')
         if header['endian'] != 0x01020304 or header['alignment'] != 8 or header['clock_id'] != 1:
             raise ValueError(f'{path}: unsupported endian/alignment/clock')
         footer = None
@@ -188,6 +221,23 @@ def controller_analysis(c, deadline_ms=4.):
             'controller_period_ms': stats(a['period_s']*1000), 'controller_period_over_deadline_count': int(np.count_nonzero(a['period_s']*1000 > deadline_ms)),
             'deadline_ms': deadline_ms, 'compute_before_diagnostics_ms': stats((a['end_ns'].astype(float)-a['start_ns'])/1e6),
             'policy_age_ms': stats(a['policy_age_s']*1000), 'wbc_solve_ms': stats(a['wbc_solve_ms'])}
+        if 'wbc_qp_fz_n' in a.dtype.names:
+            support = (a['policy_mode'][:, None] & np.array([8, 4, 2, 1], dtype=np.uint64)) != 0
+            modes[MODES.get(int(mode), str(int(mode)))]['planned_support_force_stats'] = {
+                field: stats(a[field][support]) for field in CONTACT_FORCE_FIELDS}
+            modes[MODES.get(int(mode), str(int(mode)))]['contact_feedback_scale'] = stats(a['contact_feedback_scale'])
+            # Compare the same planned leg through all four force stages. Only
+            # count cycles with a fresh policy, state, IO, WBC and active output.
+            active = (a['flags'] & 63) == 63
+            normal = {}
+            for i, leg in enumerate(('FR', 'FL', 'RR', 'RL')):
+                mask = support[:, i] & active
+                for field in CONTACT_FORCE_FIELDS:
+                    mask &= np.isfinite(a[field][:, i])
+                normal[leg] = {'samples': int(mask.sum()), 'below_minus_1N': {
+                    field: int(np.count_nonzero(a[field][mask, i] < -1.0))
+                    for field in CONTACT_FORCE_FIELDS}}
+            modes[MODES.get(int(mode), str(int(mode)))]['planned_normal_force_by_leg'] = normal
     jumps, velocities, excluded = [], [], Counter()
     for prev, cur in zip(c[:-1], c[1:]):
         seq_change = cur['policy_sequence'] != prev['policy_sequence']
@@ -382,7 +432,17 @@ def analyze(trace_dir, csv_dir=None, deadline_ms=4.):
     if not files: raise ValueError('no binary trace files found')
     groups = defaultdict(list); qualities = []
     for path in files:
-        records, quality = parse_file(path); qualities.append(quality); groups[quality['header']['type_id']].append(records)
+        records, quality = parse_file(path)
+        qualities.append(quality)
+        if records.dtype == LEGACY_CONTROLLER_DTYPE:
+            promoted = np.empty(len(records), dtype=CONTROLLER_DTYPE)
+            for field in records.dtype.names:
+                promoted[field] = records[field]
+            for field in (*CONTACT_FORCE_FIELDS, 'contact_feedback_scale'):
+                promoted[field] = np.nan
+            records = promoted
+        if quality['header']['type_id'] in (1, 2):
+            groups[quality['header']['type_id']].append(records)
     c = np.concatenate(groups[1]) if groups[1] else np.empty(0, dtype=CONTROLLER_DTYPE)
     h = np.concatenate(groups[2]) if groups[2] else np.empty(0, dtype=HARDWARE_DTYPE)
     c = c[np.argsort(c['cycle'], kind='stable')]; h = h[np.argsort(h['read_sequence'], kind='stable')]

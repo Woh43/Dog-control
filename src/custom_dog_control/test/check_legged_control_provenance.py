@@ -42,7 +42,7 @@ def check(package_root):
     required = (
         '#include <legged_interface/LeggedInterface.h>',
         'class ModelCachedLeggedInterface final : public legged::LeggedInterface',
-        'legged::LeggedInterface(task_file, urdf_file, reference_file, true)',
+        'legged::LeggedInterface(task_file, urdf_file, reference_file, !use_friction_cone_cost)',
         'std::make_unique<ModelCachedLeggedInterface>',
         'std::make_unique<legged::WeightedWbc>',
     )

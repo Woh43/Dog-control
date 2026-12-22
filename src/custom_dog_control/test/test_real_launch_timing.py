@@ -2,6 +2,10 @@
 """Validate real launch parameter merging without launching nodes or opening IO."""
 
 import importlib.util
+import logging
+import re
+import runpy
+import numpy as np
 from pathlib import Path
 import shutil
 import tempfile
@@ -53,17 +57,101 @@ class RealLaunchTimingTest(unittest.TestCase):
         return (config['controller_manager']['ros__parameters'],
                 config['nmpc_wbc_controller']['ros__parameters'])
 
+    def test_opt_in_profiles(self):
+        self.context.launch_configurations['trot_stop_recovery'] = 'true'
+        for name in ('baseline', 'load_transfer', 'wbc_smooth', 'compliant', 'optimized'):
+            self.context.launch_configurations['control_profile'] = name
+            _, cfg = self.configure()
+            overlap = name in ('load_transfer', 'wbc_smooth', 'compliant')
+            self.assertEqual(cfg['trot_period_s'], .4)
+            self.assertEqual(cfg['trot_feedforward_transition_s'], .012)
+            self.assertEqual(cfg['trot_double_support_s'], .060 if overlap else 0.)
+            self.assertEqual(cfg['wbc_contact_force_ramp_s'], .048 if overlap else 0.)
+            self.assertEqual(cfg['stand_up_hip_kp'], 200.)
+            self.assertEqual(cfg['hardware_mode'], 'real')
+            self.assertFalse(cfg['use_sim_ground_truth'])
+            self.assertEqual(cfg.get('reverse_neutral_rearm', False), name == 'optimized')
+            self.assertTrue(cfg['posture_recovery'])
+            if name == 'baseline':
+                baseline = cfg
+            if name == 'optimized':
+                self.assertEqual(cfg, dict(baseline, reverse_neutral_rearm=True, posture_recovery=True))
+            self.assertEqual(cfg['wbc_joint_damping'], 2.2)
+            if name != 'optimized':
+                self.assertEqual(cfg.get('wbc_redistribute_trot_load', False), name != 'baseline')
+                self.assertEqual(cfg['wbc_use_joint_acceleration_decision'], name in ('wbc_smooth','compliant'))
+            self.assertEqual(cfg['wbc_hip_stiffness'], 34.56 if name == 'compliant' else 38.4)
+        self.context.launch_configurations['control_profile'] = 'unknown'
+        with self.assertRaises(ValueError):
+            self.configure()
+
     def test_default_inherits_frequency_and_failure_count(self):
         manager, controller = self.configure()
         self.assertEqual(manager['update_rate'], 250)
         self.assertEqual(controller['max_consecutive_wbc_failures'], 1)
         self.assertEqual(controller['mpc_frequency_hz'], 50.0)
+        self.assertEqual(controller['mpc_solver_threads'], 3)
+        self.assertIs(controller['mpc_use_friction_cone_cost'], True)
         self.assertNotIn('candidate', self.message)
         self.assertFalse(manager['use_sim_time'])
         self.assertEqual(controller['hardware_mode'], 'real')
+        self.assertFalse(controller['fault_on_effort_limit'])
         self.assertTrue(controller['legacy_joy_layout'])
+        self.assertEqual(controller['joystick_min_forward_m_s'], .30)
+        self.assertEqual(controller['velocity_limit_x'], 1.)
+        self.assertEqual(controller['velocity_limit_x_reverse'], .10)
+        self.assertEqual(controller['trot_entry_speed_m_s'], 0.020)
+        self.assertEqual(controller['trot_exit_speed_m_s'], 0.015)
+        self.assertEqual(controller['trot_exit_dwell_s'], 0.30)
         self.assertEqual([controller[f'velocity_limit_{axis}'] for axis in ('x', 'y', 'yaw')],
                          [1.0, 0.6, 3.0])
+
+    def test_custom_controller_yaml_can_disable_soft_friction_cone_and_select_private_task(self):
+        common = yaml.safe_load((PACKAGE / 'config/controllers.yaml').read_text())
+        common['nmpc_wbc_controller']['ros__parameters']['mpc_use_friction_cone_cost'] = False
+        profile = self.log_dir / 'friction-cone.yaml'
+        profile.write_text(yaml.safe_dump(common))
+        private_task = self.log_dir / 'task.info'
+        shutil.copyfile(PACKAGE / 'config/nmpc/task.info', private_task)
+        self.context.launch_configurations['task_file'] = str(private_task)
+        _, controller = self.configure(common_file=profile)
+        self.assertIs(controller['mpc_use_friction_cone_cost'], False)
+        self.assertEqual(Path(controller['task_file']), private_task)
+
+    def test_real_stand_up_uses_configured_timing_and_bounded_pd(self):
+        _, controller = self.configure()
+        for key, expected in {
+            'stand_up_duration_s': 1.0, 'stand_up_settle_duration_s': 0.0,
+            'lie_down_duration_s': 2.5, 'lie_down_kp': 100., 'lie_down_kd': 2.2,
+            'stand_up_ready_dwell_s': 0.30, 'stand_up_timeout_s': 8.0,
+            'stand_up_position_tolerance_rad': 0.15,
+            'stand_up_velocity_tolerance_rad_s': 0.5,
+            'stand_up_base_velocity_tolerance_m_s': 0.05,
+        }.items():
+            self.assertEqual(controller[key], expected)
+        for prefix in ('stand_up', 'stand_up_settle'):
+            self.assertEqual([controller[f'{prefix}_{joint}_kp']
+                              for joint in ('hip', 'leg', 'calf')], [200.0] * 3)
+            self.assertEqual(controller[f'{prefix}_kd'], 1.2)
+        self.assertEqual(controller['stand_up_joint_positions'],
+                         controller['nominal_joint_positions'])
+
+    def test_stand_and_nmpc_share_rearward_stance(self):
+        _, controller = self.configure()
+        nominal = [0., .777080571972, -1.449935570827] * 4
+        self.assertEqual(controller['nominal_height_m'], .34)
+        self.assertEqual(controller['nominal_joint_positions'], nominal)
+        self.assertIs(controller['stance_recenter'], True)
+        self.assertIs(controller['smooth_swing_xy'], True)
+        for filename, key, offset in [('reference.info', 'defaultJointState', 0),
+                                      ('task.info', 'initialState', 12)]:
+            settings = (PACKAGE / 'config/nmpc' / filename).read_text()
+            block = re.search(rf'^{key}\s*\{{([^}}]+)\}}', settings, re.M).group(1)
+            values = {int(i): float(v) for i, v in
+                      re.findall(r'\((\d+),0\)\s+([^\s;]+)', block)}
+            self.assertEqual([values[offset + i] for i in range(12)], nominal)
+            if offset:
+                self.assertEqual(values[8], controller['nominal_height_m'])
 
     def test_lowering_a_custom_rate_tightens_failure_budget_and_preserves_gains(self):
         config = yaml.safe_load((PACKAGE / 'config/controllers.yaml').read_text())
@@ -91,6 +179,56 @@ class RealLaunchTimingTest(unittest.TestCase):
 
     def test_desktop_rate_matches_direct_launch(self):
         self.assertEqual(self.configure('250'), self.configure())
+
+    def test_control_prefix_is_optional_and_requires_a_trusted_file(self):
+        with patch.object(REAL.os, 'getuid', return_value=1000), \
+             patch.dict(REAL.os.environ, {'DOG_CONTROLLER_RT': 'auto'}), \
+             patch.object(REAL.Path, 'exists') as exists, \
+             patch.object(REAL.Path, 'lstat') as lstat, \
+             patch.object(REAL.os, 'access', return_value=True):
+            exists.return_value = False
+            self.assertIsNone(REAL._controller_prefix())
+            self.assertEqual(REAL._io_first_enabled(REAL._controller_prefix()), '0')
+            exists.return_value = True
+            for uid, mode in [(1000, 0o100755), (0, 0o100775), (0, 0o120755)]:
+                lstat.return_value = SimpleNamespace(st_uid=uid, st_mode=mode)
+                with self.assertRaisesRegex(RuntimeError, 'Unsafe'):
+                    REAL._controller_prefix()
+            lstat.return_value = SimpleNamespace(st_uid=0, st_mode=0o100755)
+            self.assertEqual(REAL._controller_prefix(), '/usr/local/sbin/qr-controller-rt')
+            self.assertEqual(REAL._io_first_enabled(REAL._controller_prefix()), '1')
+            with patch.dict(REAL.os.environ, {'DOG_CONTROLLER_RT': 'legacy'}):
+                self.assertEqual(REAL._controller_prefix(), '/usr/local/sbin/qr-controller-rt')
+                self.assertEqual(REAL._io_first_enabled(REAL._controller_prefix()), '0')
+            with patch.dict(REAL.os.environ, {'DOG_CONTROLLER_RT': 'off'}):
+                self.assertIsNone(REAL._controller_prefix())
+                self.assertEqual(REAL._io_first_enabled(REAL._controller_prefix()), '0')
+
+    def test_compact_terminal_keeps_faults_and_operator_messages(self):
+        with patch.object(REAL.launch_config, 'get_screen_handler', create=True) as screen:
+            self.context.launch_configurations['compact_terminal'] = 'true'
+            REAL._configure_terminal(self.context)
+            screen.return_value.addFilter.assert_called_once_with(REAL._desktop_console_message)
+        for message, visible in (
+            ('[state] [INFO] got segment FR_calf', False),
+            ('[bag] [INFO] [rosbag2_recorder]: Subscribed to topic /imu', False),
+            ('[controller] [ERROR] WBC failure', True),
+            ('[control RT] UID=1000 cgroup=0::/ FIFO=50', True),
+            ('[controller] [INFO] Control mode STAND_UP -> MPC_STANCE', True),
+            ('[bag] [运行录包] 录包失败：无法写入', True),
+        ):
+            with self.subTest(message=message):
+                record = logging.LogRecord('process-stderr', logging.INFO, '', 0, message, (), None)
+                self.assertEqual(REAL._desktop_console_message(record), visible)
+
+    def test_stop_recovery_profile_is_opt_in_and_preserves_other_parameters(self):
+        manager, baseline = self.configure()
+        self.assertFalse(baseline['stop_contact_transfer'])
+        self.assertFalse(baseline.get('posture_recovery', False))
+        self.context.launch_configurations['trot_stop_recovery'] = 'true'
+        expected = dict(baseline, stop_contact_transfer=True, stop_height_recovery=True, posture_recovery=True,
+                        wbc_limit_trot_contact_reference=True, wbc_max_contact_force_feedback_az_mps2=2.0)
+        self.assertEqual(self.configure(), (manager, expected))
 
     def test_invalid_or_too_low_rates_are_rejected(self):
         for value in ('0', '-250', 'nan', 'inf', '250.5', '250.0', 'abc', '249', '200', '1'):
@@ -124,6 +262,69 @@ class RealLaunchTimingTest(unittest.TestCase):
         self.context.launch_configurations['cycle_trace'] = 'maybe'
         with self.assertRaises(ValueError):
             REAL._configure_cycle_trace(self.context)
+
+
+class MeasurementReplayTest(unittest.TestCase):
+    def test_imu_sampling_on_one_millisecond_world(self):
+        from sensor_msgs.msg import Imu
+        bridge = runpy.run_path(str(PACKAGE/'scripts/simulation_imu_replay.py'))['ImuReplay']
+        sent = []
+        stub = SimpleNamespace(start=None, previous=None, slot=None, last_index=None, jump=False,
+                               pub=SimpleNamespace(publish=sent.append), residual=np.zeros((400,9)))
+        stub.residual[:,0] = np.arange(400)
+        for tick in range(1000):
+            msg = Imu()
+            msg.header.stamp.nanosec = tick * 1000000
+            msg.orientation.w = 1.
+            bridge.receive(stub, msg)
+        self.assertEqual(len(sent), 400)
+        self.assertEqual([m.angular_velocity.x for m in sent], list(range(400)))
+        self.assertEqual([m.header.stamp.nanosec for m in sent], [i//2*5000000 for i in range(400)])
+        # Rewind must reset both sample indices and the attitude cache.
+        msg = Imu()
+        msg.orientation.w = 1.
+        bridge.receive(stub, msg)
+        self.assertEqual(sent[-1].header.stamp.nanosec, 0)
+        self.assertEqual(sent[-1].angular_velocity.x, 0.)
+
+    def test_reproducible_correlated_samples(self):
+        prepare = runpy.run_path(str(PACKAGE/'launch/simulation_measurements.py'))['prepare']
+        names = [f'{leg}_{joint}_joint' for leg in ('FR','FL','RR','RL')
+                 for joint in ('hip','thigh','calf')]
+        rows = np.arange(1., 257.)[:, None]
+        data = dict(joint_order=names, motor_window=np.arange(256)//128,
+                    q_rad=np.tile(rows, (1,12)), dq_rad_s=np.tile(-rows, (1,12)),
+                    trot_bout=np.arange(256)//128,
+                    previous_parse_to_sdk_ms=np.tile(np.linspace(1., 6., 12), (256,1)),
+                    gyro_rad_s=np.tile(rows, (1,3)), accel_mps2=np.tile(rows, (1,3)),
+                    ahrs_body_rotvec_rad=np.tile((rows-1)//2, (1,3)),
+                    ahrs_update=np.arange(256)%2 == 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            source = tmp/'data.npz'
+            np.savez(source, **data)
+
+            def sample(scenario):
+                prepare(source, tmp, scenario, 4, 256)
+                return np.fromfile(tmp/'motors.bin').reshape(-1,25), np.load(tmp/'imu.npy')
+
+            motor, imu = sample('combined')
+            self.assertTrue(np.all(motor[:,0] == 6.))
+            np.testing.assert_array_equal(motor[:,1:13], -motor[:,13:])
+            np.testing.assert_array_equal(np.diff(motor[:,1].reshape(-1,64), axis=1), 1.)
+            np.testing.assert_array_equal(imu[::2,6:], imu[1::2,6:])
+            for scenario in ('clean', 'imu', 'joints', 'timing', 'jump', 'combined'):
+                m, i = sample(scenario)
+                np.testing.assert_array_equal(m[:,0], motor[:,0] if scenario in ('timing','combined') else 0.)
+                np.testing.assert_array_equal(m[:,1:], motor[:,1:] if scenario in ('joints','combined') else 0.)
+                np.testing.assert_array_equal(i, imu if scenario in ('imu','combined') else 0.)
+            data['previous_parse_to_sdk_ms'][0,0] = np.nan
+            np.savez(source, **data)
+            with self.assertRaises(ValueError):
+                sample('timing')
+            np.savez(source, **dict(data, joint_order=names[::-1]))
+            with self.assertRaises(ValueError):
+                sample('combined')
 
 
 if __name__ == '__main__':

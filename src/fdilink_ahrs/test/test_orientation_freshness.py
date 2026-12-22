@@ -17,6 +17,8 @@ import time
 
 import rclpy
 from sensor_msgs.msg import Imu
+from rclpy.qos import qos_profile_sensor_data
+from std_msgs.msg import Int64MultiArray
 
 
 def crc8(data):
@@ -57,12 +59,16 @@ def main():
     topic = '/fdilink_orientation_test_' + str(os.getpid()) + '/imu'
     received = []
     subscription = node.create_subscription(Imu, topic, lambda m: received.append((time.monotonic(), m)), 100)
+    timing = []
+    node.create_subscription(Int64MultiArray, topic + '/timing',
+                             lambda m: timing.append(list(m.data)), qos_profile_sensor_data)
     master, slave = pty.openpty()
     packets = Packets()
     timeout = .10
     with tempfile.TemporaryFile(mode='w+') as log:
         process = subprocess.Popen([args.driver, '--ros-args', '-p', 'serial_port_:=' + os.ttyname(slave),
                                     '-p', 'device_type_:=' + str(args.device_type), '-p', 'imu_topic:=' + topic,
+                                    '-r', '/imu/timing:=' + topic + '/timing',
                                     '-p', 'orientation_timeout_s:=' + str(timeout)],
                                    stdout=log, stderr=subprocess.STDOUT)
         def spin(duration):
@@ -96,6 +102,9 @@ def main():
             stream(.15, packets.ahrs)
             assert len(received) >= 5, 'Valid IMU/AHRS stream did not publish'
             assert abs(received[-1][1].orientation.w - 1.) < 1e-6
+            assert len(timing) >= 5 and all(len(v) == 5 and v[:2] == [1, 1] and
+                                             0 < v[3] <= v[2] <= v[4] for v in timing)
+            assert {v[3] for v in timing} & {stamp_ns(m) for _, m in received}
             initial_count = len(received)
             # New gyro frames must not refresh the cached AHRS receive stamp.
             # Drain DDS, then keep publishing gyro alone within the AHRS timeout.

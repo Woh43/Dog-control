@@ -1,6 +1,8 @@
 #include <array>
 #include <cmath>
 #include <deque>
+#include <cstdlib>
+#include <fstream>
 #include <map>
 #include <sstream>
 #include <string>
@@ -90,6 +92,17 @@ class FortressMotorSystem final : public gz_ros2_control::GazeboSimSystemInterfa
           "Invalid motor simulation parameters: delay must be 0..0.05 s; friction "
           "must contain 1, 3 or 12 finite nonnegative values; velocity scale must be positive");
       return false;
+    }
+    replay_.clear();
+    if (const char* path = std::getenv("CUSTOM_DOG_SIM_MEASUREMENTS"); path && *path) {
+      std::ifstream input(path, std::ios::binary);
+      replay_.resize(65536);
+      if (!input.read(reinterpret_cast<char*>(replay_.data()), replay_.size()*sizeof(Measurement)) ||
+          input.peek() != std::char_traits<char>::eof()) return false;
+      for (const auto& row : replay_) {
+        if (row[0] < 0 || row[0] > 50 ||
+            !std::all_of(row.begin(),row.end(),[](double x){ return std::isfinite(x); })) return false;
+      }
     }
     command_delay_nanoseconds_ = static_cast<std::int64_t>(std::llround(delay[0] * 1e9));
     diagnostic_window_model_.horizon_seconds = budget_horizon[0];
@@ -188,7 +201,15 @@ class FortressMotorSystem final : public gz_ros2_control::GazeboSimSystemInterfa
         Reset();
         RCLCPP_ERROR(nh_->get_logger(), "Motor simulation delay queue overflow; commands cleared");
       } else {
-        delayed_.push_back({time.nanoseconds() + command_delay_nanoseconds_,
+        std::int64_t due = time.nanoseconds() + command_delay_nanoseconds_;
+        if (!replay_.empty() && replay_[read_epoch_ % replay_.size()][0] > 0.) {
+          // The previous write is already one outer cycle old. Only add
+          // the remaining delay. Commands cannot overtake queued packets.
+          const auto lag = static_cast<std::int64_t>(std::llround(replay_[read_epoch_ % replay_.size()][0]*1e6));
+          due = std::max(due, pending_created_nanoseconds_ + lag);
+          if (!delayed_.empty()) due = std::max(due, delayed_.back().due_nanoseconds);
+        }
+        delayed_.push_back({due,
                             pending_created_nanoseconds_, pending_, pending_budget_});
       }
     }
@@ -196,6 +217,13 @@ class FortressMotorSystem final : public gz_ros2_control::GazeboSimSystemInterfa
     ++read_epoch_;
     last_read_seconds_ = time.seconds();
     Sample(state_);
+    if (!replay_.empty()) {
+      const auto& row = replay_[(read_epoch_-1) % replay_.size()];
+      for (std::size_t i=0; i<kJointCount; ++i) {
+        state_.position[i] += row[1+i];
+        state_.velocity[i] += row[13+i];
+      }
+    }
     return hardware_interface::return_type::OK;
   }
 
@@ -406,6 +434,8 @@ class FortressMotorSystem final : public gz_ros2_control::GazeboSimSystemInterfa
     command_mode_ = 0.0;
     staged_mode_ = 0.0;
   }
+  using Measurement = std::array<double,25>;
+  std::vector<Measurement> replay_;
   sim::EntityComponentManager* ecm_ = nullptr;
   std::array<sim::Entity, kJointCount> entities_{};
   std::array<double, kJointCount> limits_{};

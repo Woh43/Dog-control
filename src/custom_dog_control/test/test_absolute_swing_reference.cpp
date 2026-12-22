@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +12,7 @@
 #include <unistd.h>
 
 #include <ocs2_core/PreComputation.h>
+#include <ocs2_oc/oc_data/TimeDiscretization.h>
 
 #include <legged_interface/SwingReferenceSettings.h>
 #include <legged_interface/SwitchedModelReferenceManager.h>
@@ -113,6 +115,54 @@ TEST(AbsoluteSwingReference, InvalidConfigurationIsRejectedInsteadOfDisablingRes
   EXPECT_ANY_THROW(loadSwingReferenceSettings(badHeight.path(), "swing_reference", false));
 }
 
+TEST(AbsoluteSwingReference, EasedDescentIsMonotoneAndVelocityMatchesPosition) {
+  auto config = loadSwingTrajectorySettings(CUSTOM_DOG_CONTROL_NMPC_TASK_FILE, "swing_trajectory_config", false);
+  SwingTrajectoryPlanner eased(config, 4);
+  config.descentEasing = 0.;
+  SwingTrajectoryPlanner original(config, 4);
+  for (auto* planner : {&eased, &original}) planner->update(TrotSchedule(), .026);
+  const double h = 1e-6;
+  for (int i = 1; i < 200; ++i) {
+    const double t = .4 + .001 * i;
+    const double z = eased.getZpositionConstraint(0, t);
+    const double vz = eased.getZvelocityConstraint(0, t);
+    if (i <= 100) EXPECT_NEAR(z, original.getZpositionConstraint(0, t), 1e-12);
+    if (i > 100) {
+      EXPECT_GT(z, .026 - 1e-12);
+      EXPECT_LT(vz, 0.);
+      EXPECT_NEAR(vz, (eased.getZpositionConstraint(0, t + h) -
+                       eased.getZpositionConstraint(0, t - h)) / (2 * h), 1e-7);
+    }
+  }
+  EXPECT_LT(std::abs(eased.getZvelocityConstraint(0, .58)),
+            .85 * std::abs(original.getZvelocityConstraint(0, .58)));
+  for (double invalid : {-0.01, 1.01, std::numeric_limits<double>::quiet_NaN()}) {
+    config.descentEasing = invalid;
+    EXPECT_THROW(SwingTrajectoryPlanner(config, 4), std::invalid_argument);
+  }
+  config.descentEasing = .5;
+  config.touchDownVelocity = -.1;
+  EXPECT_THROW(SwingTrajectoryPlanner(config, 4), std::invalid_argument);
+}
+
+TEST(AbsoluteSwingReference, DefaultTrotClearsTwelveCentimetersAndMeetsStanceAtZeroVerticalSpeed) {
+  const auto config = loadSwingTrajectorySettings(
+      CUSTOM_DOG_CONTROL_NMPC_TASK_FILE, "swing_trajectory_config", false);
+  const auto settings = loadSwingReferenceSettings(CUSTOM_DOG_CONTROL_NMPC_TASK_FILE, "swing_reference", false);
+  const double plane = settings.flatGroundFootCenterHeight;
+  SwingTrajectoryPlanner planner(config, 4);
+  planner.update(TrotSchedule(), plane);
+  for (size_t leg = 0; leg < 4; ++leg) {
+    const double start = (leg == 0 || leg == 3) ? .4 : .2;
+    EXPECT_NEAR(planner.getZpositionConstraint(leg, start + .10) - plane, .12, 1e-10);
+    EXPECT_NEAR(planner.getZvelocityConstraint(leg, start + .10), 0., 1e-10);
+    EXPECT_LT(planner.getZvelocityConstraint(leg, start + .18), 0.);
+    // Sample inside the swing. Evaluating only the stance side would always return zero.
+    EXPECT_NEAR(planner.getZvelocityConstraint(leg, start + .20 - 1e-9), 0., 1e-6);
+    EXPECT_NEAR(planner.getZpositionConstraint(leg, start + .20), plane, 1e-10);
+  }
+}
+
 TEST(AbsoluteSwingReference, SphereCenterPlaneMakesTenCentimeterClearancePeakAtPointOneTwoSixMeters) {
   SwingTrajectoryPlanner planner(SwingConfig(), 4);
   planner.update(TrotSchedule(), .026);
@@ -137,6 +187,85 @@ TEST(AbsoluteSwingReference, ReplanningFromDifferentObservedHeightsKeepsTheAbsol
     EXPECT_DOUBLE_EQ(manager.getFlatGroundFootCenterHeight(), .026);
     EXPECT_NEAR(planner->getZpositionConstraint(1, .3), .126, 1e-12);
   }
+}
+
+TEST(AbsoluteSwingReference, RepeatedStanceExportsNoSolverEventsAcrossRollingHorizons) {
+  const ModeSequenceTemplate stance({0., .4}, {15});
+  auto gait = std::make_shared<GaitSchedule>(ModeSchedule({.4}, {15, 15}), stance, 0.);
+  auto planner = std::make_shared<SwingTrajectoryPlanner>(SwingConfig(), 4);
+  SwitchedModelReferenceManager manager(gait, planner, .026);
+  for (const double start : {0., .64, 1.55, 3.41}) {
+    manager.preSolverRun(start, start + 1.0, vector_t::Zero(24));
+    const auto& schedule = manager.getModeSchedule();
+    ASSERT_EQ(schedule.modeSequence, (size_array_t{15}));
+    EXPECT_TRUE(schedule.eventTimes.empty());
+    const auto& timing = manager.getGaitTimingSchedule();
+    const auto next = std::upper_bound(timing.eventTimes.begin(), timing.eventTimes.end(), start + 1e-6);
+    ASSERT_NE(next, timing.eventTimes.end());
+    EXPECT_NEAR(*next, .4 * (std::floor(start / .4) + 1.), 1e-12);
+    EXPECT_TRUE(std::all_of(timing.modeSequence.begin(), timing.modeSequence.end(),
+                           [](size_t mode) { return mode == 15; }));
+    const auto grid = timeDiscretizationWithEvents(start, start + 1.0, .015, schedule.eventTimes);
+    EXPECT_TRUE(toPostEventIndices(grid).empty());
+    for (size_t leg = 0; leg < 4; ++leg) {
+      EXPECT_NEAR(planner->getZpositionConstraint(leg, start + .4), .026, 1e-12);
+      EXPECT_NEAR(planner->getZvelocityConstraint(leg, start + .4), 0., 1e-12);
+    }
+  }
+}
+
+TEST(AbsoluteSwingReference, TrotInsertionUsesTheStandingCadenceWithoutPublishingItsDummyEvents) {
+  const ModeSequenceTemplate stance({0., .4}, {15});
+  auto gait = std::make_shared<GaitSchedule>(ModeSchedule({.4}, {15, 15}), stance, 0.);
+  auto planner = std::make_shared<SwingTrajectoryPlanner>(SwingConfig(), 4);
+  SwitchedModelReferenceManager manager(gait, planner, .026);
+  constexpr double start = .47;
+  constexpr double final = 1.47;
+  manager.preSolverRun(start, final, vector_t::Zero(24));
+  ASSERT_TRUE(manager.getModeSchedule().eventTimes.empty());
+  const auto& timing = manager.getGaitTimingSchedule();
+  const auto next = std::upper_bound(timing.eventTimes.begin(), timing.eventTimes.end(), start + 1e-6);
+  ASSERT_NE(next, timing.eventTimes.end());
+  EXPECT_NEAR(*next, .8, 1e-12);
+
+  const ModeSequenceTemplate trot({0., .14, .20, .34, .40}, {9, 15, 6, 15});
+  gait->insertModeSequenceTemplate(trot, *next, final);
+  manager.preSolverRun(.48, 1.48, vector_t::Zero(24));
+  const auto& schedule = manager.getModeSchedule();
+  ASSERT_GE(schedule.eventTimes.size(), 4u);
+  EXPECT_NEAR(schedule.eventTimes[0], .80, 1e-12);
+  EXPECT_NEAR(schedule.eventTimes[1], .94, 1e-12);
+  EXPECT_NEAR(schedule.eventTimes[2], 1.00, 1e-12);
+  EXPECT_NEAR(schedule.eventTimes[3], 1.14, 1e-12);
+  EXPECT_EQ(schedule.modeAtTime(.7), 15);
+  EXPECT_EQ(schedule.modeAtTime(.85), 9);
+  EXPECT_EQ(schedule.modeAtTime(.97), 15);
+  EXPECT_EQ(schedule.modeAtTime(1.05), 6);
+  EXPECT_NEAR(planner->getZpositionConstraint(1, .7), .026, 1e-12);
+  EXPECT_GT(planner->getZpositionConstraint(1, .87), .026);
+}
+
+TEST(AbsoluteSwingReference, OnlyRealTrotBoundariesReachTheSolverAndSwingPlanner) {
+  ModeSchedule seeded({.1, .2, .34, .4, .54, .60, .75, .8},
+                      {15, 15, 9, 15, 6, 15, 15, 15, 15});
+  auto gait = std::make_shared<GaitSchedule>(
+      seeded, ModeSequenceTemplate({0., .4}, {15}), 0.);
+  auto planner = std::make_shared<SwingTrajectoryPlanner>(SwingConfig(), 4);
+  SwitchedModelReferenceManager manager(gait, planner, .026);
+  manager.preSolverRun(.1, .65, vector_t::Zero(24));
+  const auto& schedule = manager.getModeSchedule();
+  ASSERT_EQ(schedule.eventTimes, (scalar_array_t{.2, .34, .4, .54}));
+  ASSERT_EQ(schedule.modeSequence, (size_array_t{15, 9, 15, 6, 15}));
+  const auto grid = timeDiscretizationWithEvents(.1, .65, .015, schedule.eventTimes);
+  const auto postEvents = toPostEventIndices(grid);
+  ASSERT_EQ(postEvents.size(), schedule.eventTimes.size());
+  for (size_t event = 0; event < postEvents.size(); ++event) {
+    EXPECT_DOUBLE_EQ(grid[postEvents[event]].time, schedule.eventTimes[event]);
+  }
+  EXPECT_EQ(schedule.modeAtTime(.37), 15);
+  EXPECT_GT(planner->getZpositionConstraint(1, .27), .026);
+  EXPECT_GT(planner->getZpositionConstraint(0, .47), .026);
+  EXPECT_NEAR(planner->getZpositionConstraint(1, .37), .026, 1e-12);
 }
 
 TEST(AbsoluteSwingReference, ShortSwingRetainsUpstreamHeightScalingInsteadOfPromisingAnUnreachableFixedApex) {

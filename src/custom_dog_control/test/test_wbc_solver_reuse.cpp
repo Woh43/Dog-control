@@ -21,6 +21,7 @@ class ReuseProbe final : public legged::WeightedWbc {
   enum class Injection { kNone, kImpossible, kNaN };
   Injection injection{Injection::kNone};
   ocs2::matrix_t last_h, last_a;
+  ocs2::vector_t last_g;
 
  protected:
   legged::Task formulateConstraints() override {
@@ -43,6 +44,7 @@ class ReuseProbe final : public legged::WeightedWbc {
                                       ocs2::scalar_t period) override {
     auto task = WeightedWbc::formulateWeightedTasks(state, input, period);
     last_h = task.a_.transpose() * task.a_;
+    last_g = -task.a_.transpose() * task.b_;
     if (injection == Injection::kNaN) {
       task.a_(0, 0) = std::numeric_limits<double>::quiet_NaN();
     }
@@ -148,6 +150,92 @@ TEST_F(WbcSolverReuse, DefaultIsColdAndIdenticalInputUsesHotStarts) {
     EXPECT_EQ(reused.lastSolverMetrics().cold_start, i == 0);
     EXPECT_FALSE(reused.lastSolverMetrics().cold_retry);
   }
+}
+
+TEST_F(WbcSolverReuse, ParkingProbeAddsOnlyNormalTrackingAndKeepsHardConstraints) {
+  SetForces(7);
+  input(2) = 5.;
+  input(8) -= input(2);
+  auto bounds = ocs2::vector_t::Constant(4, std::numeric_limits<double>::infinity()).eval();
+  bounds(0) = input(2);
+  for (auto* solver : {&cold, &reused}) {
+    solver->setContactNormalForceUpperBounds(bounds);
+    solver->setContactMotionWeights({.05, 1., 1., 1.});
+  }
+  reused.setStopProbeLeg(0);
+  const auto baseline = cold.update(state, input, measured, 15, .004);
+  const auto retested = reused.update(state, input, measured, 15, .004);
+  ASSERT_TRUE(cold.lastSolverSucceeded());
+  ASSERT_TRUE(reused.lastSolverSucceeded());
+  EXPECT_EQ((cold.last_a - reused.last_a).norm(), 0.);
+  auto costDelta = (reused.last_h - cold.last_h).eval();
+  const auto normal = robot.info.generalizedCoordinatesNum + 2;
+  EXPECT_GT(costDelta(normal, normal), .99);
+  costDelta(normal, normal) = 0.;
+  EXPECT_LE(costDelta.norm(), 1e-10);
+  EXPECT_GE(retested(normal), baseline(normal) - 1e-8);
+  EXPECT_LE(retested(normal), bounds(0) + 1e-6);
+  EXPECT_GE(retested(normal), 0.);
+  EXPECT_THROW(reused.setStopProbeLeg(4), std::invalid_argument);
+  reused.setStopProbeLeg(std::nullopt);
+  EXPECT_TRUE(Compare(15));
+}
+
+TEST_F(WbcSolverReuse, NormalWeightChangesOnlySupportZAndPreservesProbeAndCap) {
+  SetForces(6);  // FL and RR support. The RR parking probe already has weight 1.
+  auto bounds = ocs2::vector_t::Constant(4, std::numeric_limits<double>::infinity()).eval();
+  bounds(1) = input(5) * .75;
+  cold.setContactNormalForceUpperBounds(bounds);
+  cold.setContactMotionWeights({1., 1., .05, 1.});
+  cold.setStopProbeLeg(2);
+  const auto baseline = cold.update(state, input, measured, 6, .004);
+  ASSERT_TRUE(cold.lastSolverSucceeded());
+  const auto constraints = cold.last_a;
+  const auto h = cold.last_h;
+  const auto g = cold.last_g;
+  cold.setContactNormalForceWeight(.1);
+  const auto candidate = cold.update(state, input, measured, 6, .004);
+  ASSERT_TRUE(cold.lastSolverSucceeded());
+  const Eigen::Index z = robot.info.generalizedCoordinatesNum + 5;
+  EXPECT_GE(candidate(z), -1e-6);
+  EXPECT_LE(candidate(z), bounds(1) + 1e-6);
+  EXPECT_EQ((cold.last_a - constraints).norm(), 0.);
+  auto dh = (cold.last_h - h).eval();
+  auto dg = (cold.last_g - g).eval();
+  EXPECT_NEAR(dh(z, z), .1 * .1 - .01 * .01, 1e-10);
+  EXPECT_NEAR(dg(z), -dh(z, z) * input(5), 1e-10);
+  dh(z, z) = dg(z) = 0.;
+  EXPECT_LT(dh.norm(), 1e-10);
+  EXPECT_LT(dg.norm(), 1e-10);
+  EXPECT_THROW(cold.setContactNormalForceWeight(-.5), std::invalid_argument);
+  EXPECT_THROW(cold.setContactNormalForceWeight(std::numeric_limits<double>::infinity()), std::invalid_argument);
+  cold.setContactNormalForceWeight(-1.);
+  EXPECT_LT((cold.update(state, input, measured, 6, .004) - baseline).norm(), 1e-5);
+}
+
+TEST_F(WbcSolverReuse, SupportTorqueContinuityChangesOnlySelectedSoftRows) {
+  SetForces(6);
+  std::array<bool, 12> support{};
+  std::array<double, 12> previous{};
+  support[11] = true;
+  previous[11] = 5.;
+  const auto reference = cold.update(state, input, measured, 6, .004);
+  const auto constraints = cold.last_a;
+  const auto cost = cold.last_h;
+  cold.setSupportTorqueContinuity(support, previous, 2.);
+  const auto candidate = cold.update(state, input, measured, 6, .004);
+  ASSERT_TRUE(cold.lastSolverSucceeded());
+  EXPECT_LT(cold.lastEqualityResidual(), 1e-3);
+  EXPECT_LT(cold.lastInequalityViolation(), 1e-4);
+  EXPECT_EQ((cold.last_a - constraints).norm(), 0.);
+  auto delta = (cold.last_h - cost).eval();
+  const auto index = reference.size() - 1;
+  EXPECT_NEAR(delta(index, index), 4., 1e-10);
+  delta(index, index) = 0.;
+  EXPECT_LT(delta.norm(), 1e-10);
+  EXPECT_LE(std::abs(candidate[index] - previous[11]), std::abs(reference[index] - previous[11]) + 1e-6);
+  cold.setSupportTorqueContinuity(support, previous, 0.);
+  EXPECT_LT((cold.update(state, input, measured, 6, .004) - reference).norm(), 1e-5);
 }
 
 TEST_F(WbcSolverReuse, ChangingPoseVelocityAndDesiredInputUpdatesBothMatrices) {

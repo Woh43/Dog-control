@@ -1,5 +1,6 @@
 # Sensors may publish BEST_EFFORT; this subscriber QoS also accepts RELIABLE.
 /imu: {history: keep_last, depth: 50, reliability: best_effort, durability: volatile}
+/imu/timing: {history: keep_last, depth: 50, reliability: best_effort, durability: volatile}
 /joint_states: {history: keep_last, depth: 50, reliability: best_effort, durability: volatile}
 /joy: {history: keep_last, depth: 50, reliability: best_effort, durability: volatile}
 /cmd_vel: {history: keep_last, depth: 10, reliability: best_effort, durability: volatile}

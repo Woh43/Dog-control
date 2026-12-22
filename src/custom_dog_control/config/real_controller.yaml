@@ -1,5 +1,5 @@
 # 真机差异覆盖层；real.launch.py 先读取 controllers.yaml，再按节点的参数键覆盖本文件。
-# 本文件只维护 IO/启动差异：NMPC/WBC、步态、起身增益、控制频率和速度限制均继承公共配置。
+# 本文件维护真机专用覆盖。控制频率、速度限制和步态继承公共配置。
 # 串口、电机方向、标定角及急停确认由 real.launch.py 参数传给硬件 xacro，不在这里重复配置。
 controller_manager:
   ros__parameters:
@@ -10,14 +10,53 @@ nmpc_wbc_controller:
   ros__parameters:
     # 控制器使用系统时钟；后台 NMPC 和策略年龄检查使用相应单调墙钟节拍。
     use_sim_time: false
+    # Orange Pi 真机零输出对照采用一个求解调用线程和两个 SQP 辅助线程。
+    mpc_solver_threads: 3
     # 选择真机混合命令接口：关节目标 q/dq、FF、Kp/Kd；启动文件也会强制此模式。
     hardware_mode: real
     # 真机无仿真位姿真值，只能使用 IMU＋关节反馈估计；不得把规划接触当成实测足底力。
     use_sim_ground_truth: false
+    # SDK effort 的物理含义尚未标定，真机只记录反馈幅值。WBC 和发包各自约束命令力矩。
+    fault_on_effort_limit: false
     # 使用旧 event2joy 的整套轴映射与 LT 组合键；与公共文件的 legacy_joy_y_right 单轴符号开关不同。
     # 此布局中 vx=-LY、vy=-RX、yaw=-LX，已反射到 REP-103；需 START 标定后显式请求站立/Trot。
     legacy_joy_layout: true
+    # 微小倒车请求进入停车等待，起步和停车仍有独立门槛。
+    trot_exit_speed_m_s: 0.015
     # 禁用仿真趴姿保持；真机常规 PASSIVE/CALIBRATION/FAULT 禁止运动输出，发送停止包。
     simulation_passive_hold: false
     # 实测关节角超过 URDF 边界的保护容差，单位 rad；真机不需要仿真接触穿透的宽松容差。
     joint_limit_tolerance_rad: 0.005
+    # 真机以固定 PD 跟踪起身曲线，到达站姿后需连续确认到位。
+    stand_up_duration_s: 1.0
+    # 手动 LT+B 回到本次 START 采样的趴姿。独立关节侧增益，另有交接、到位确认和卸力。
+    lie_down_duration_s: 2.5
+    lie_down_kp: 100.0
+    lie_down_kd: 2.2
+    stand_up_settle_duration_s: 0.0
+    stand_up_ready_dwell_s: 0.30
+    stand_up_timeout_s: 8.0
+    stand_up_position_tolerance_rad: 0.15
+    stand_up_velocity_tolerance_rad_s: 0.5
+    # 关节侧 Kp 取现有上限，再经逐关节力矩预算缩放。
+    # 起身仿真中较高 Kd 触发了髋关节力矩保护，使用已验证的 1.2。
+    stand_up_hip_kp: 200.0
+    stand_up_leg_kp: 200.0
+    stand_up_calf_kp: 200.0
+    stand_up_kd: 1.2
+    stand_up_settle_hip_kp: 200.0
+    stand_up_settle_leg_kp: 200.0
+    stand_up_settle_calf_kp: 200.0
+    stand_up_settle_kd: 1.2
+    # 真机 MPC_STANCE/TROT 的关节侧 Kp（N·m/rad）。
+    wbc_hip_stiffness: 38.4
+    wbc_joint_stiffness: 38.4
+    wbc_calf_stiffness: 57.6
+    # WBC 单脚竖向力跟踪的残差乘数。切向力仍使用任务文件的接触力权重。
+    wbc_contact_normal_force_weight: 0.20
+    # 策略高度低于名义值时，允许 WBC 高度任务请求更大的向上加速度修正。
+    wbc_nominal_height_correction_limit_mps2: 2.5
+    # 仅在四足稳定站立时同时平滑 WBC 与电机的关节位置和速度参考。
+    wbc_stance_reference_smoothing: true
+    # 仅在首次四足静站时，用多腿共同位移核对机身前后偏移。
+    wbc_stance_fore_aft_hold: true

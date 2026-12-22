@@ -31,7 +31,7 @@ using namespace legged_robot;
 class LeggedInterface : public RobotInterface {
  public:
   LeggedInterface(const std::string& taskFile, const std::string& urdfFile, const std::string& referenceFile,
-                  bool useHardFrictionConeConstraint = false);
+                  bool useHardFrictionConeConstraint = false, bool useSharedFootKinematics = true);
 
   ~LeggedInterface() override = default;
 
@@ -76,7 +76,7 @@ class LeggedInterface : public RobotInterface {
                                                                 const RelaxedBarrierPenalty::Config& barrierPenaltyConfig);
   std::unique_ptr<EndEffectorKinematics<scalar_t>> getEeKinematicsPtr(const std::vector<std::string>& footNames,
                                                                       const std::string& modelName);
-  std::unique_ptr<StateInputConstraint> getZeroVelocityConstraint(const EndEffectorKinematics<scalar_t>& eeKinematics,
+  std::unique_ptr<StateInputConstraint> getZeroVelocityConstraint(const EndEffectorKinematics<scalar_t>* eeKinematics,
                                                                   size_t contactPointIndex);
   std::unique_ptr<StateCost> getSelfCollisionConstraint(const PinocchioInterface& pinocchioInterface, const std::string& taskFile,
                                                         const std::string& prefix, bool verbose);
@@ -88,6 +88,7 @@ class LeggedInterface : public RobotInterface {
   sqp::Settings sqpSettings_;
   ipm::Settings ipmSettings_;
   const bool useHardFrictionConeConstraint_;
+  const bool useSharedFootKinematics_;
 
   std::unique_ptr<PinocchioInterface> pinocchioInterfacePtr_;
   CentroidalModelInfo centroidalModelInfo_;

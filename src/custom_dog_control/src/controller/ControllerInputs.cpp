@@ -66,9 +66,13 @@ void NmpcWbcController::GroundTruthCallback(
 
 void NmpcWbcController::JoyCallback(
     const sensor_msgs::msg::Joy::SharedPtr message) {
-  const JoyInput input = MapJoystickInput(
+  JoyInput input = MapJoystickInput(
       message->axes, message->buttons, velocity_limits_, legacy_joy_layout_,
-      legacy_joy_y_right_, get_node()->get_clock()->now().seconds());
+      legacy_joy_y_right_, get_node()->get_clock()->now().seconds(), joystick_min_forward_m_s_);
+  const auto& source_stamp = message->header.stamp;
+  if (source_stamp.sec >= 0 && source_stamp.nanosec < 1000000000U) {
+    input.source_stamp_seconds = source_stamp.sec + 1e-9 * source_stamp.nanosec;
+  }
   joy_buffer_.writeFromNonRT(input);
 }
 
@@ -79,29 +83,84 @@ void NmpcWbcController::CmdVelCallback(
   command.vy = message->linear.y;
   command.yaw = message->angular.z;
   command.stamp_seconds = get_node()->get_clock()->now().seconds();
-  command.active = true;
+  command.active = std::isfinite(command.vx) && std::isfinite(command.vy) &&
+      std::isfinite(command.yaw);
+  if (!command.active) command = {};
   cmd_vel_buffer_.writeFromNonRT(ClampVelocity(command, velocity_limits_));
 }
 
 VelocityCommand NmpcWbcController::SelectVelocityCommand(
-    double now_seconds, double dt) {
-  const JoyInput joy = *joy_buffer_.readFromRT();
-  const VelocityCommand cmd_vel = *cmd_vel_buffer_.readFromRT();
-  VelocityCommand target;
-  // 新鲜且有偏转的摇杆优先，其次是新鲜的 /cmd_vel；均失效则目标归零。
-  if (joy.active && now_seconds - joy.stamp_seconds <= joy_timeout_s_) {
-    target = joy.velocity;
-  } else if (cmd_vel.active &&
-             now_seconds - cmd_vel.stamp_seconds <= command_timeout_s_) {
-    target = cmd_vel;
+    const JoyInput& joy, const VelocityCommand& cmd_vel, double now_seconds, double dt) {
+  selected_velocity_intent_ = ClampVelocity(velocity_command_selector_.Select(
+      joy, cmd_vel, now_seconds, joy_timeout_s_, command_timeout_s_), velocity_limits_);
+  if (prone_return_.pending() || mode_ == OperatingMode::LIE_DOWN) {
+    // Neither the stick nor /cmd_vel may restart a gait during manual parking.
+    selected_velocity_intent_ = {};
   }
-  target = ClampVelocity(target, velocity_limits_);
-  limited_command_ = SlewVelocity(limited_command_, target, velocity_limits_, dt);
+  auto target = selected_velocity_intent_;
+  if (guarded_rearm_ && reverse_motion_guard_.waitingNeutral()) {
+    const auto& input = reverse_from_joy_ ? joy.velocity : cmd_vel;
+    const double stamp = reverse_from_joy_ ? joy.stamp_seconds : cmd_vel.stamp_seconds;
+    const double age = now_seconds - stamp;
+    if (reverse_motion_guard_.ObserveNeutral(stamp,
+            input.active && age >= 0 && age <= (reverse_from_joy_ ? joy_timeout_s_ : command_timeout_s_)
+            && target.vx >= 0. && input.vy == 0. && input.yaw == 0., input.vx)) {
+      limited_command_.vx = std::max(0., limited_command_.vx);
+      RCLCPP_INFO(get_node()->get_logger(), "Reverse ready after neutral");
+    }
+  }
+  if (reverse_motion_guard_.reverseBlocked()) target.vx = std::max(0.0, target.vx);
+  // Bound the combined demand at a foot, using v + omega x r. Pure
+  // translation and pure rotation retain their independently configured limits.
+  const double translation = std::hypot(target.vx, target.vy);
+  if (translation > 0.0 && target.yaw != 0.0) {
+    double radius = 0.30;
+    if (estimate_.foot_vertical.horizontal_valid) {
+      for (const auto& foot : estimate_.foot_vertical.horizontal_m) {
+        radius = std::max(radius, std::hypot(foot[0], foot[1]));
+      }
+    }
+    const double foot_speed = translation + radius * std::abs(target.yaw);
+    const double budget = std::max({translation, velocity_limits_.vx, velocity_limits_.vy,
+                                   radius * velocity_limits_.yaw});
+    const double scale = std::min(1.0, budget / foot_speed);
+    target.vx *= scale;
+    target.vy *= scale;
+    target.yaw *= scale;
+  }
+  const double previous_vx = limited_command_.vx;
+  const double reverse_acceleration = velocity_limits_.acceleration_x_reverse.value_or(
+      velocity_limits_.acceleration_xy);
+  const bool use_reverse_braking = velocity_limits_.acceleration_xy == 0.0 && previous_vx < 0.0 &&
+      target.vx >= previous_vx;
+  // A profile can disable forward acceleration and still allow reverse.
+  // Its reverse rate must also be able to return the longitudinal command to zero.
+  const double target_vx = use_reverse_braking ? std::min(0.0, target.vx) : target.vx;
+  const double longitudinal_acceleration = use_reverse_braking
+      ? reverse_acceleration : velocity_limits_.acceleration_xy;
+  if (velocity_command_selector_.last_source_was_joystick()) {
+    // During stance the backend holds a zero reference while the gait gate
+    // uses the joystick ramp. Rebase braking only once locomotion is active.
+    const auto& submitted = mode_ == OperatingMode::MPC_TROT
+                                ? last_submitted_velocity_ : limited_command_;
+    limited_command_.vx = SlewJoystickAxis(previous_vx, target_vx, submitted.vx,
+        longitudinal_acceleration, joystick_deceleration_xy_, dt,
+        velocity_limits_.acceleration_x_reverse, joystick_min_forward_m_s_);
+    limited_command_.vy = SlewJoystickAxis(limited_command_.vy, target.vy, submitted.vy,
+        velocity_limits_.acceleration_xy, joystick_deceleration_xy_, dt);
+    limited_command_.yaw = SlewJoystickAxis(limited_command_.yaw, target.yaw, submitted.yaw,
+        velocity_limits_.acceleration_yaw, joystick_deceleration_yaw_, dt);
+  } else {
+    limited_command_ = SlewVelocity(limited_command_, target, velocity_limits_, dt);
+    if (use_reverse_braking) {
+      limited_command_.vx = Slew(previous_vx, target_vx, longitudinal_acceleration, dt);
+    }
+  }
   limited_command_.stamp_seconds = now_seconds;
   // 输入超时先按加速度限制减速。斜坡输出仍在运动时保持 active，
   // 避免步态监督器在速度尚未降下来时就插入全支撑。
   limited_command_.active =
-      target.active || !IsBelowTrotExitThreshold(limited_command_);
+      target.active || !IsBelowTrotExitThreshold(limited_command_, trot_command_thresholds_);
   return limited_command_;
 }
 

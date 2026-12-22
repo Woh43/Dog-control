@@ -59,6 +59,31 @@ def cpu_times() -> dict[str, list[int]]:
             if (parts := line.split()) and parts[0].startswith("cpu")}
 
 
+def scheduler_context() -> dict:
+    # A process RT priority limit alone does not establish permission to enter
+    # SCHED_FIFO. Record the kernel policy and IRQ routing without changing it.
+    config = read_text(Path('/boot') / ('config-' + os.uname().release)) or ''
+    switches = ('CONFIG_RT_GROUP_SCHED', 'CONFIG_PREEMPT', 'CONFIG_PREEMPT_RT',
+                'CONFIG_PREEMPT_VOLUNTARY', 'CONFIG_CGROUP_SCHED')
+    table = (read_text(Path('/proc/interrupts')) or '').splitlines()
+    uarts = {}
+    for port in ('ttyS3', 'ttyS4', 'ttyS7', 'ttyS8'):
+        endpoint = Path('/sys/class/tty') / port / 'device'
+        if not endpoint.exists():
+            continue
+        device = endpoint.resolve().name
+        entries = {}
+        for row in table:
+            number = row.partition(':')[0].strip()
+            if number.isdigit() and (device in row.split() or port in row.split()):
+                irq = Path('/proc/irq') / number
+                entries[number] = dict(counters=row.strip(), affinity=read_text(irq / 'smp_affinity_list'),
+                                       effective=read_text(irq / 'effective_affinity_list'))
+        uarts[port] = dict(device=device, visible_irqs=entries)
+    return dict(kernel=[v for v in config.splitlines() if v.split('=')[0] in switches
+                        or any(v == f'# {k} is not set' for k in switches)], uarts=uarts)
+
+
 def snapshot() -> dict:
     policies = {}
     for policy in sorted((CPU_ROOT / "cpufreq").glob("policy*")):
@@ -82,6 +107,7 @@ def snapshot() -> dict:
         "uid": os.getuid(), "kernel": os.uname().release,
         "allowed_cpus": sorted(os.sched_getaffinity(0)),
         "scheduler": os.sched_getscheduler(0),
+        "scheduler_context": scheduler_context(),
         "rtprio_limit": resource.getrlimit(resource.RLIMIT_RTPRIO),
         "memlock_limit": resource.getrlimit(resource.RLIMIT_MEMLOCK),
         "process_status": [line for line in status.splitlines()

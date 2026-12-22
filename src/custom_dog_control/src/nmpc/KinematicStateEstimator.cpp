@@ -58,6 +58,7 @@ KinematicStateEstimator::KinematicStateEstimator(
   const auto& model = pinocchio_interface_.getModel();
   for (std::size_t i = 0; i < kJointCount; ++i) {
     const auto joint_id = model.getJointId(std::string(kJointNames[i]));
+    if (i == 8 || i == 11) rear_knee_ids_[i / kJointsPerLeg - 2] = joint_id;
     model_joint_slots_[i] = model.joints[joint_id].idx_q() - 6;
   }
   for (std::size_t leg = 0; leg < kLegCount; ++leg) {
@@ -66,6 +67,45 @@ KinematicStateEstimator::KinematicStateEstimator(
     observation_model_.block<3, 3>(12 + 3 * leg, 3) = Eigen::Matrix3d::Identity();
     observation_model_(24 + leg, 6 + 3 * leg + 2) = 1.0;
   }
+}
+
+double KinematicStateEstimator::NominalSupportOffset(
+    const std::array<double, kJointCount>& joints) const {
+  const auto& model = pinocchio_interface_.getModel();
+  pinocchio::Data data(model);
+  Eigen::VectorXd q = Eigen::VectorXd::Zero(model.nq);
+  for (std::size_t i = 0; i < kJointCount; ++i) q(6 + model_joint_slots_[i]) = joints[i];
+  pinocchio::framesForwardKinematics(model, data, q);
+  double feet_x = 0., moment = 0.;
+  for (const auto& name : kFootFrameNames) {
+    const auto frame = model.getFrameId(std::string(name));
+    feet_x += data.oMf.at(frame).translation().x() / kLegCount;
+  }
+  for (std::size_t i = 1; i < model.inertias.size(); ++i) {
+    const auto& inertia = model.inertias[i];
+    moment += inertia.mass() * data.oMi[i].act(inertia.lever()).x();
+  }
+  const double offset = feet_x - moment / info_.robotMass;
+  if (!std::isfinite(offset)) throw std::invalid_argument("invalid nominal support geometry");
+  return offset;
+}
+
+void KinematicStateEstimator::PopulateSupportGeometry(FootVerticalKinematics& feet) const {
+  if (!feet.valid || !feet.horizontal_valid) return;
+  const auto& model = pinocchio_interface_.getModel();
+  const auto& data = pinocchio_interface_.getData();
+  Eigen::Vector3d weighted = Eigen::Vector3d::Zero();
+  for (std::size_t i = 1; i < model.inertias.size(); ++i) {
+    const auto& inertia = model.inertias[i];
+    weighted += inertia.mass() * data.oMi[i].act(inertia.lever());
+  }
+  feet.com_xy = GroundSlope{weighted.x() / info_.robotMass, weighted.y() / info_.robotMass};
+  // Approximate the lower knee housing from the calf axis. The lowest
+  // spherical sole defines a local flat floor, not an observed collision.
+  const double floor = *std::min_element(feet.height_m.begin(), feet.height_m.end()) -
+      flat_ground_foot_center_height_m_;
+  feet.rear_knee_clearance_m = std::min(data.oMi[rear_knee_ids_[0]].translation().z(),
+      data.oMi[rear_knee_ids_[1]].translation().z()) - .022 - floor;
 }
 
 void KinematicStateEstimator::Reset(double nominal_height_m) {
@@ -100,6 +140,8 @@ void KinematicStateEstimator::AdvancePlannedContactTrust(
       planned_contact_age_s_[leg] = 0.0;
       planned_contact_trust_[leg] = 0.0;
     } else {
+      const double retained_trust =
+          previous_planned_contacts_[leg] ? planned_contact_trust_[leg] : 0.0;
       // The transition sample starts at age zero; its dt belongs to the
       // preceding interval, which was still planned swing.
       planned_contact_age_s_[leg] = previous_planned_contacts_[leg]
@@ -114,6 +156,8 @@ void KinematicStateEstimator::AdvancePlannedContactTrust(
                 noise_.planned_contact_ramp_s, 0.0, 1.0);
         planned_contact_trust_[leg] = alpha * alpha * (3.0 - 2.0 * alpha);
       }
+      // A stop transfer may have already admitted the same planned contact.
+      planned_contact_trust_[leg] = std::max(retained_trust, planned_contact_trust_[leg]);
     }
   }
   previous_planned_contacts_ = planned_contacts;
@@ -124,13 +168,14 @@ EstimatedState KinematicStateEstimator::Update(
     const ImuSample& imu,
     const std::array<bool, kLegCount>& planned_contacts,
     double dt,
-    double prediction_seconds) {
+    double prediction_seconds,
+    const std::array<double, kLegCount>* transfer_trust) {
   // Compatibility path: the legacy velocity controller explicitly assumes flat ground.
   ContactSupport support;
   support.contact = planned_contacts;
   support.height_valid = planned_contacts;
   support.foot_center_height.fill(flat_ground_foot_center_height_m_);
-  return UpdateImpl(joints, imu, support, dt, prediction_seconds, true);
+  return UpdateImpl(joints, imu, support, dt, prediction_seconds, true, transfer_trust);
 }
 
 EstimatedState KinematicStateEstimator::Update(
@@ -142,9 +187,13 @@ EstimatedState KinematicStateEstimator::Update(
 EstimatedState KinematicStateEstimator::UpdateImpl(
     const JointSample& joints, const ImuSample& imu,
     const ContactSupport& support, double dt, double prediction_seconds,
-    bool use_planned_trust) {
+    bool use_planned_trust, const std::array<double, kLegCount>* transfer_trust) {
   const auto& planned_contacts = support.contact;
   EstimatedState output;
+  if (transfer_trust && std::any_of(transfer_trust->begin(), transfer_trust->end(),
+      [](double trust) { return !std::isfinite(trust) || trust < 0.0 || trust > 1.0; })) {
+    return output;
+  }
   const double quaternion_norm = Eigen::Vector4d(imu.orientation_wxyz.data()).norm();
   if (!std::isfinite(quaternion_norm) || quaternion_norm < 1e-6) return output;
   for (size_t i=0;i<kJointCount;++i)
@@ -202,6 +251,12 @@ EstimatedState KinematicStateEstimator::UpdateImpl(
     const auto foot_motion = pinocchio::getFrameVelocity(
         model, data, frame_id, pinocchio::LOCAL_WORLD_ALIGNED);
     foot_velocity_at_origin[leg] = foot_motion.linear();
+    output.foot_vertical.height_m[leg] = foot_in_world_at_origin[leg].z();
+    output.foot_vertical.velocity_mps[leg] = foot_velocity_at_origin[leg].z();
+    output.foot_vertical.horizontal_m[leg] = {
+        foot_in_world_at_origin[leg].x(), foot_in_world_at_origin[leg].y()};
+    output.foot_vertical.horizontal_velocity_mps[leg] = {
+        foot_velocity_at_origin[leg].x(), foot_velocity_at_origin[leg].y()};
     if (use_planned_trust && planned_contacts[leg] && noise_.rolling_foot_radius_m > 0.0) {
       // With world-frame center-to-contact r=(0,0,-radius), a stationary
       // no-slip contact requires v_center + omega_foot x r = 0. The angular
@@ -224,6 +279,12 @@ EstimatedState KinematicStateEstimator::UpdateImpl(
       contact_trust[leg] = planned_contacts[leg] ? 1.0 : 0.0;
     }
     if (use_planned_trust) planned_contact_trust_ = contact_trust;
+  }
+  if (transfer_trust) {
+    for (std::size_t leg = 0; leg < kLegCount; ++leg) {
+      contact_trust[leg] = planned_contacts[leg] ? (*transfer_trust)[leg] : 0.0;
+    }
+    planned_contact_trust_ = contact_trust;
   }
 
   // 仅使用可信支撑面的足心高度初始化；未知时保留 Reset 的初始高度。
@@ -347,6 +408,8 @@ EstimatedState KinematicStateEstimator::UpdateImpl(
     output.foot_position_world[leg] = state_.segment<3>(6 + 3 * leg);
   }
   output.valid = state_.allFinite() && covariance_.allFinite();
+  output.foot_vertical.valid = output.valid;
+  output.foot_vertical.horizontal_valid = output.valid;
   return output;
 }
 

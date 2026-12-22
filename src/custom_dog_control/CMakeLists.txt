@@ -158,6 +158,7 @@ add_library(custom_dog_control_core STATIC
   src/nmpc/KinematicStateEstimator.cpp
   src/nmpc/ModelCache.cpp
   src/nmpc/NmpcBackend.cpp
+  src/nmpc/StopLandingReference.cpp
   src/safety/SafetyMonitor.cpp
 )
 set_target_properties(custom_dog_control_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -185,6 +186,11 @@ target_link_libraries(custom_dog_control_core coal::coal
   custom_dog_control_wbc
   Eigen3::Eigen
   yaml-cpp)
+
+# Offline comparison; the target never links into either hardware plugin.
+add_executable(replay_wbc EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/replay_wbc.cpp)
+target_include_directories(replay_wbc PRIVATE include)
+target_link_libraries(replay_wbc PRIVATE custom_dog_control_core)
 
 add_library(custom_dog_control_nmpc_wbc_controller SHARED
   src/controller/NmpcWbcController.cpp
@@ -312,6 +318,8 @@ install(FILES
 install(FILES README.md DESTINATION share/${PROJECT_NAME})
 install(FILES
   launch/gazebo.launch.py
+  launch/simulation_measurements.py
+  launch/control_profiles.py
   launch/fortress.launch.py
   launch/real.launch.py
   DESTINATION share/${PROJECT_NAME}/launch
@@ -347,6 +355,7 @@ install(PROGRAMS
   scripts/keyboard_teleop.py
   scripts/profile_runtime.py
   scripts/prepare_simulation_model.py
+  scripts/simulation_imu_replay.py
   scripts/simulation_command_matrix_test.py
   scripts/simulation_envelope_test.py
   scripts/simulation_motion_test.py
@@ -425,6 +434,8 @@ if(BUILD_TESTING AND CUSTOM_DOG_CONTROL_BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}
   )
   ament_add_gtest(test_control_contract test/test_control_contract.cpp)
+  ament_add_gtest(test_parking_transition test/test_parking_transition.cpp)
+  target_link_libraries(test_parking_transition custom_dog_control_nmpc_wbc_controller)
   target_include_directories(test_control_contract PRIVATE include)
   target_link_libraries(test_control_contract Eigen3::Eigen)
 
@@ -448,6 +459,8 @@ if(BUILD_TESTING AND CUSTOM_DOG_CONTROL_BUILD_TESTING)
 
   ament_add_gtest(test_absolute_swing_reference test/test_absolute_swing_reference.cpp)
   target_link_libraries(test_absolute_swing_reference custom_dog_control_legged_interface)
+  target_compile_definitions(test_absolute_swing_reference PRIVATE
+    CUSTOM_DOG_CONTROL_NMPC_TASK_FILE="${CMAKE_CURRENT_SOURCE_DIR}/config/nmpc/task.info")
 
   ament_add_gtest(test_nominal_joint_reference test/test_nominal_joint_reference.cpp)
   target_include_directories(test_nominal_joint_reference PRIVATE include)
@@ -526,6 +539,13 @@ if(BUILD_TESTING AND CUSTOM_DOG_CONTROL_BUILD_TESTING)
       test_model_validator PRIVATE
       CUSTOM_DOG_CONTROL_CANONICAL_URDF="${CUSTOM_DOG_CONTROL_CANONICAL_URDF}")
     target_link_libraries(test_model_validator custom_dog_control_core)
+    ament_add_gtest(test_shared_foot_kinematics test/test_shared_foot_kinematics.cpp)
+    target_include_directories(test_shared_foot_kinematics PRIVATE include)
+    target_compile_definitions(test_shared_foot_kinematics PRIVATE
+      CUSTOM_DOG_CONTROL_CANONICAL_URDF="${CUSTOM_DOG_CONTROL_CANONICAL_URDF}"
+      CUSTOM_DOG_CONTROL_NMPC_TASK_FILE="${CMAKE_CURRENT_SOURCE_DIR}/config/nmpc/task.info"
+      CUSTOM_DOG_CONTROL_NMPC_REFERENCE_FILE="${CMAKE_CURRENT_SOURCE_DIR}/config/nmpc/reference.info")
+    target_link_libraries(test_shared_foot_kinematics custom_dog_control_core)
     ament_add_gtest(test_kinematic_state_estimator test/test_kinematic_state_estimator.cpp)
     target_include_directories(test_kinematic_state_estimator PRIVATE include)
     target_compile_definitions(test_kinematic_state_estimator PRIVATE

@@ -55,6 +55,9 @@ class ZeroVelocityConstraintCppAd final : public StateInputConstraint {
   ZeroVelocityConstraintCppAd(const SwitchedModelReferenceManager& referenceManager,
                               const EndEffectorKinematics<scalar_t>& endEffectorKinematics, size_t contactPointIndex,
                               EndEffectorLinearConstraint::Config config = EndEffectorLinearConstraint::Config());
+  ZeroVelocityConstraintCppAd(const SwitchedModelReferenceManager& referenceManager,
+                              const EndEffectorKinematics<scalar_t>* endEffectorKinematics, size_t contactPointIndex,
+                              EndEffectorLinearConstraint::Config config);
 
   ~ZeroVelocityConstraintCppAd() override = default;
   ZeroVelocityConstraintCppAd* clone() const override { return new ZeroVelocityConstraintCppAd(*this); }

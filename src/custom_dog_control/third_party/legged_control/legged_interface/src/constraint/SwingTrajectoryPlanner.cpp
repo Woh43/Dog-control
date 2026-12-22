@@ -32,6 +32,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "legged_interface/constraint/SwingTrajectoryPlanner.h"
 
+#include <cmath>
+#include <stdexcept>
+
 #include <ocs2_core/misc/Lookup.h>
 
 #include <ocs2_legged_robot/gait/MotionPhaseDefinition.h>
@@ -42,14 +45,32 @@ namespace legged_robot {
 /******************************************************************************************************/
 /******************************************************************************************************/
 /******************************************************************************************************/
-SwingTrajectoryPlanner::SwingTrajectoryPlanner(Config config, size_t numFeet) : config_(std::move(config)), numFeet_(numFeet) {}
+SwingTrajectoryPlanner::SwingTrajectoryPlanner(Config config, size_t numFeet) : config_(std::move(config)), numFeet_(numFeet) {
+  if (!std::isfinite(config_.descentEasing) || config_.descentEasing < 0.0 || config_.descentEasing > 1.0 ||
+      (config_.descentEasing > 0.0 && config_.touchDownVelocity != 0.0)) {
+    throw std::invalid_argument("descentEasing must be in [0,1] and requires zero touchdown velocity when enabled");
+  }
+}
+
+SwingTrajectoryPlanner::HeightTrajectory::HeightTrajectory(CubicSpline::Node start, scalar_t peak, CubicSpline::Node finish)
+    : spline(start, peak, finish), apexTime(0.5 * (start.time + finish.time)), descentDuration(0.5 * (finish.time - start.time)) {}
+
+std::pair<scalar_t, scalar_t> SwingTrajectoryPlanner::HeightTrajectory::sampleTime(scalar_t time, scalar_t easing) const {
+  if (easing == 0.0 || time <= apexTime || time >= apexTime + descentDuration) return {time, 1.0};
+  // Monotone time map g(x)=x+e*x^2*(1-x) on the descending half only.
+  // The spline starts slowing sooner. Apply g' to its velocity as well.
+  const scalar_t x = (time - apexTime) / descentDuration;
+  return {time + descentDuration * easing * x * x * (1.0 - x), 1.0 + easing * x * (2.0 - 3.0 * x)};
+}
 
 /******************************************************************************************************/
 /******************************************************************************************************/
 /******************************************************************************************************/
 scalar_t SwingTrajectoryPlanner::getZvelocityConstraint(size_t leg, scalar_t time) const {
   const auto index = lookup::findIndexInTimeArray(feetHeightTrajectoriesEvents_[leg], time);
-  return feetHeightTrajectories_[leg][index].velocity(time);
+  const auto& trajectory = feetHeightTrajectories_[leg][index];
+  const auto sample = trajectory.sampleTime(time, config_.descentEasing);
+  return trajectory.spline.velocity(sample.first) * sample.second;
 }
 
 /******************************************************************************************************/
@@ -57,7 +78,8 @@ scalar_t SwingTrajectoryPlanner::getZvelocityConstraint(size_t leg, scalar_t tim
 /******************************************************************************************************/
 scalar_t SwingTrajectoryPlanner::getZpositionConstraint(size_t leg, scalar_t time) const {
   const auto index = lookup::findIndexInTimeArray(feetHeightTrajectoriesEvents_[leg], time);
-  return feetHeightTrajectories_[leg][index].position(time);
+  const auto& trajectory = feetHeightTrajectories_[leg][index];
+  return trajectory.spline.position(trajectory.sampleTime(time, config_.descentEasing).first);
 }
 
 /******************************************************************************************************/
@@ -254,6 +276,9 @@ SwingTrajectoryPlanner::Config loadSwingTrajectorySettings(const std::string& fi
   loadData::loadPtreeValue(pt, config.touchDownVelocity, prefix + "touchDownVelocity", verbose);
   loadData::loadPtreeValue(pt, config.swingHeight, prefix + "swingHeight", verbose);
   loadData::loadPtreeValue(pt, config.swingTimeScale, prefix + "swingTimeScale", verbose);
+  if (pt.get_child_optional(prefix + "descentEasing")) {
+    config.descentEasing = pt.get<scalar_t>(prefix + "descentEasing");
+  }
 
   if (verbose) {
     std::cerr << " #### =============================================================================" << std::endl;

@@ -1,10 +1,15 @@
 #include <gtest/gtest.h>
+#include <future>
 #include <limits>
 
 #include "custom_dog_control/control/ControlTypes.hpp"
 #include "custom_dog_control/control/CalibrationGate.hpp"
 #include "custom_dog_control/control/JoystickMapping.hpp"
+#include "custom_dog_control/control/RealtimeScheduling.hpp"
+#include "custom_dog_control/control/ReverseMotionGuard.hpp"
+#include "custom_dog_control/control/MotionHeightGuard.hpp"
 #include "custom_dog_control/control/TimingStatistics.hpp"
+#include "custom_dog_control/control/TrotHeightReference.hpp"
 #include "custom_dog_control/hardware/ActuatorTypes.hpp"
 #include "custom_dog_control/hardware/Calibration.hpp"
 
@@ -97,12 +102,16 @@ TEST(ControlContract, JointAndFootOrderIsFixed) {
   EXPECT_EQ(kFootFrameNames[3], "RL_foot");
 }
 
-TEST(ControlContract, DiagonalTrotUsesFixedTwoHundredFiftyMillisecondCycle) {
+TEST(ControlContract, DefaultTrotAlternatesEqualDiagonalsEveryTwoHundredMilliseconds) {
+  EXPECT_DOUBLE_EQ(kTrotHalfPeriodSeconds, 0.20);
   EXPECT_EQ(TrotModeAtTime(0.00), kTrotFrRlMode);
-  EXPECT_EQ(TrotModeAtTime(0.124), kTrotFrRlMode);
-  EXPECT_EQ(TrotModeAtTime(0.125), kTrotFlRrMode);
-  EXPECT_EQ(TrotModeAtTime(0.249), kTrotFlRrMode);
-  EXPECT_EQ(TrotModeAtTime(0.250), kTrotFrRlMode);
+  EXPECT_EQ(TrotModeAtTime(0.199), kTrotFrRlMode);
+  EXPECT_EQ(TrotModeAtTime(0.200), kTrotFlRrMode);
+  EXPECT_EQ(TrotModeAtTime(0.399), kTrotFlRrMode);
+  EXPECT_EQ(TrotModeAtTime(0.400), kTrotFrRlMode);
+  const auto schedule = MakeTrotContactSchedule(kTrotPeriodSeconds, 0., kTrotFrRlMode);
+  EXPECT_EQ(schedule.times, (std::vector<double>{0., .2, .4}));
+  EXPECT_EQ(schedule.modes, (std::vector<std::size_t>{kTrotFrRlMode, kTrotFlRrMode}));
 
   EXPECT_EQ(ContactFlags(kTrotFrRlMode),
             (std::array<bool, 4>{true, false, false, true}));
@@ -144,13 +153,23 @@ TEST(ControlContract, TrotCommandThresholdsHaveHysteresis) {
   EXPECT_FALSE(ExceedsTrotEntryThreshold(command));
   EXPECT_TRUE(IsBelowTrotExitThreshold(command));
 
-  command.vx = 0.03;
+  command.vx = 0.015;
   EXPECT_FALSE(ExceedsTrotEntryThreshold(command));
   EXPECT_FALSE(IsBelowTrotExitThreshold(command));
 
-  command.vx = 0.05;
+  command.vx = 0.021;
   EXPECT_TRUE(ExceedsTrotEntryThreshold(command));
   EXPECT_FALSE(IsBelowTrotExitThreshold(command));
+
+  command = {};
+  command.vy = -0.021;
+  EXPECT_TRUE(ExceedsTrotEntryThreshold(command));
+  command = {};
+  command.yaw = 0.05;
+  EXPECT_FALSE(ExceedsTrotEntryThreshold(command));
+  EXPECT_FALSE(IsBelowTrotExitThreshold(command));
+  command.yaw = 0.051;
+  EXPECT_TRUE(ExceedsTrotEntryThreshold(command));
 }
 
 TEST(ControlContract, Rep103ConversionOccursOnce) {
@@ -198,11 +217,14 @@ TEST(ControlContract, LegacyFaceButtonsRequireTheOldLeftTriggerCombination) {
             JoystickModeRequest::NONE);
 }
 
-TEST(ControlContract, LegacyConflictingButtonsKeepTheOldStopAndModePriority) {
+TEST(ControlContract, LegacyEmergencyStopPrecedesPoweredReturnAndOtherModes) {
   std::vector<float> axes(6, 0.0F);
   std::vector<int> buttons(10, 0);
   axes[2] = 1.0F;
   buttons[0] = buttons[1] = buttons[2] = buttons[3] = buttons[7] = 1;
+  EXPECT_EQ(MapJoystickInput(axes, buttons, {}, true, true, 0.0).requested_mode,
+            JoystickModeRequest::ESTOP);
+  buttons[3] = 0;
   EXPECT_EQ(MapJoystickInput(axes, buttons, {}, true, true, 0.0).requested_mode,
             JoystickModeRequest::PASSIVE);
   buttons[1] = 0;
@@ -212,9 +234,6 @@ TEST(ControlContract, LegacyConflictingButtonsKeepTheOldStopAndModePriority) {
   EXPECT_EQ(MapJoystickInput(axes, buttons, {}, true, true, 0.0).requested_mode,
             JoystickModeRequest::TROT);
   buttons[2] = 0;
-  EXPECT_EQ(MapJoystickInput(axes, buttons, {}, true, true, 0.0).requested_mode,
-            JoystickModeRequest::ESTOP);
-  buttons[3] = 0;
   EXPECT_EQ(MapJoystickInput(axes, buttons, {}, true, true, 0.0).requested_mode,
             JoystickModeRequest::CALIBRATE);
 }
@@ -241,7 +260,7 @@ TEST(ControlContract, LegacyStickAxesPreservePhysicalMeaningAndReflectYawOnce) {
   }
 }
 
-TEST(ControlContract, LegacyDeadbandAppliesToEveryStickAxisWithoutRescaling) {
+TEST(ControlContract, LegacyDeadbandContinuousMappingAllowsLowSpeed) {
   const VelocityLimits limits;
   const std::vector<int> buttons(10, 0);
   for (const float sign : {-1.0F, 1.0F}) {
@@ -255,21 +274,56 @@ TEST(ControlContract, LegacyDeadbandAppliesToEveryStickAxisWithoutRescaling) {
       EXPECT_DOUBLE_EQ(input.velocity.vy, 0.0);
       EXPECT_DOUBLE_EQ(input.velocity.yaw, 0.0);
       EXPECT_FALSE(input.active);
-      axes[axis] = sign * 0.08F;  // Old killZeroOffset keeps the exact boundary.
+      axes[axis] = sign * 0.08F;
       input = MapJoystickInput(axes, buttons, limits, true, true, 0.0);
-      EXPECT_DOUBLE_EQ(input.velocity.vx, axis == 1 ? -axes[axis] * limits.vx : 0.0);
-      EXPECT_DOUBLE_EQ(input.velocity.vy, axis == 3 ? -axes[axis] * limits.vy : 0.0);
-      EXPECT_DOUBLE_EQ(input.velocity.yaw, axis == 0 ? -axes[axis] * limits.yaw : 0.0);
+      EXPECT_FALSE(input.active);
+      axes[axis] = sign * 0.126F;
+      input = MapJoystickInput(axes, buttons, limits, true, true, 0.0);
+      EXPECT_NEAR(input.velocity.vx, axis == 1 ? -sign * 0.05 * limits.vx : 0.0, 1e-8);
+      EXPECT_NEAR(input.velocity.vy, axis == 3 ? -sign * 0.05 * limits.vy : 0.0, 1e-8);
+      EXPECT_NEAR(input.velocity.yaw, axis == 0 ? -sign * 0.05 * limits.yaw : 0.0, 1e-8);
     }
   }
   std::vector<float> axes(6, 0.0F);
   axes[1] = 1.0F;
   axes[3] = -0.079F;
   axes[0] = 0.079F;
-  const auto input = MapJoystickInput(axes, buttons, limits, true, true, 0.0);
+  auto input = MapJoystickInput(axes, buttons, limits, true, true, 0.0);
   EXPECT_DOUBLE_EQ(input.velocity.vx, -limits.vx);
   EXPECT_DOUBLE_EQ(input.velocity.vy, 0.0);
   EXPECT_DOUBLE_EQ(input.velocity.yaw, 0.0);
+  auto full_range = limits;
+  full_range.vx = 1.0;
+  axes[1] = -0.126F;
+  input = MapJoystickInput(axes, buttons, full_range, true, true, 0.0);
+  EXPECT_NEAR(input.velocity.vx, 0.05, 1e-8);
+  EXPECT_TRUE(ExceedsTrotEntryThreshold(input.velocity));
+}
+
+TEST(ControlContract, CenteredJoystickRetainsCmdVelPriorityAndBrakesWithoutReplacement) {
+  VelocityCommandSelector selector;
+  JoystickInput joy;
+  joy.velocity.active = joy.active = true;
+  joy.velocity.vx = 0.3;
+  joy.stamp_seconds = 1.0;
+  VelocityCommand cmd_vel;
+  cmd_vel.active = true;
+  cmd_vel.stamp_seconds = 1.0;
+  cmd_vel.vx = 0.1;
+  EXPECT_DOUBLE_EQ(selector.Select(joy, cmd_vel, 1.0, 0.3, 0.3).vx, 0.3);
+  joy.velocity.vx = 0.0;
+  joy.active = false;
+  EXPECT_DOUBLE_EQ(selector.Select(joy, {}, 1.1, 0.3, 0.3).vx, 0.0);
+  EXPECT_TRUE(selector.last_source_was_joystick());
+  EXPECT_DOUBLE_EQ(selector.Select(joy, cmd_vel, 1.1, 0.3, 0.3).vx, 0.1);
+  EXPECT_FALSE(selector.last_source_was_joystick());
+}
+
+TEST(ControlContract, JoystickBrakingStartsAtSubmittedReferenceAndContinuesBetweenSubmissions) {
+  const double first = SlewJoystickAxis(0.4, 0.0, 0.2, 0.2, 0.4, 0.004);
+  EXPECT_NEAR(first, 0.1984, 1e-12);
+  EXPECT_NEAR(SlewJoystickAxis(first, 0.0, 0.2, 0.2, 0.4, 0.004), 0.1968, 1e-12);
+  EXPECT_NEAR(SlewJoystickAxis(0.3, -0.4, 0.0004, 0.2, 0.4, 0.004), -0.0006, 1e-12);
 }
 
 TEST(ControlContract, LegacyIncompleteJoyFramesCannotRequestModesOrVelocity) {
@@ -360,6 +414,309 @@ TEST(ControlContract, VelocityIsClampedAndSlewLimited) {
   EXPECT_NEAR(first.vx, 0.06, 1e-12);
   EXPECT_NEAR(first.vy, -0.06, 1e-12);
   EXPECT_NEAR(first.yaw, 0.08, 1e-12);
+}
+
+TEST(ControlContract, SolverKeepsInheritedCpuMaskAndYieldsToRealtimeIo) {
+  auto check = std::async(std::launch::async, [] {
+    cpu_set_t before, after;
+    ASSERT_EQ(sched_getaffinity(0, sizeof(before), &before), 0);
+    scheduling::ConfigureSolverThread("test-sqp");
+    ASSERT_EQ(sched_getaffinity(0, sizeof(after), &after), 0);
+    EXPECT_TRUE(CPU_EQUAL(&before, &after));
+    EXPECT_EQ(sched_getscheduler(0), SCHED_OTHER);
+  });
+  check.get();
+}
+
+TEST(ControlContract, SmallOverrunsDoNotAccumulateInTheSolverPeriod) {
+  using namespace std::chrono_literals;
+  using scheduling::BoundedSolverDeadline;
+  const std::chrono::steady_clock::time_point t{};
+  // A 22 ms solve starts the next one immediately. Its 16 ms successor
+  // finishes at 38 ms and waits for the original 40 ms release.
+  const auto first = BoundedSolverDeadline(t + 20ms, t, t + 22ms, 20ms);
+  EXPECT_EQ(first, t + 20ms);
+  EXPECT_EQ(BoundedSolverDeadline(first + 20ms, t + 22ms, t + 38ms, 20ms), t + 40ms);
+}
+
+TEST(ControlContract, SolverBoundsPhaseRecoveryAndDropsMissedPeriods) {
+  using namespace std::chrono_literals;
+  using scheduling::BoundedSolverDeadline;
+  const std::chrono::steady_clock::time_point t{};
+  const auto late = BoundedSolverDeadline(t + 20ms, t, t + 28ms, 20ms);
+  EXPECT_EQ(late, t + 24ms);
+  EXPECT_EQ(BoundedSolverDeadline(late + 20ms, t + 28ms, t + 34ms, 20ms), t + 44ms);
+  EXPECT_EQ(BoundedSolverDeadline(t + 20ms, t + 9ms, t + 15ms, 20ms), t + 25ms);
+  EXPECT_EQ(BoundedSolverDeadline(t + 20ms, t, t + 65ms, 20ms), t + 65ms);
+  EXPECT_EQ(BoundedSolverDeadline(t + 10ms, t, t + 14ms, 10ms), t + 12ms);
+  EXPECT_EQ(BoundedSolverDeadline(t + 50ms, t, t + 59ms, 50ms), t + 55ms);
+}
+
+TEST(ControlContract, ForwardStickHasADeadbandThenASeparateUsableSpeedRange) {
+  VelocityLimits limits;
+  limits.vx = 1.0;
+  limits.vx_reverse = .10;
+  std::array<double, 6> axes{};
+  const std::array<int, 8> buttons{};
+  for (const bool legacy : {false, true}) {
+    const auto forward = [&](double value) {
+      axes[1] = legacy ? -value : value;
+      return MapJoystickInput(axes, buttons, limits, legacy, false, 0., .30);
+    };
+    EXPECT_FALSE(forward(.08).active);
+    EXPECT_DOUBLE_EQ(forward(.08).velocity.vx, 0.);
+    EXPECT_NEAR(forward(.080001).velocity.vx, .30, 1e-6);
+    EXPECT_NEAR(forward(.54).velocity.vx, .65, 1e-12);
+    EXPECT_DOUBLE_EQ(forward(1.).velocity.vx, 1.);
+    EXPECT_DOUBLE_EQ(forward(-1.).velocity.vx, -.10);
+  }
+  VelocityCommand cmd_vel;
+  cmd_vel.vx = .025;
+  EXPECT_DOUBLE_EQ(ClampVelocity(cmd_vel, limits).vx, .025);
+}
+
+TEST(ControlContract, ForwardFloorStartsAfterNeutralAndDoesNotOverrideBrakingOrGuards) {
+  const auto step = [](double current, double target, double submitted) {
+    return SlewJoystickAxis(current, target, submitted, .20, .40, .004, .12, .30);
+  };
+  EXPECT_DOUBLE_EQ(step(0., 1., 0.), .30);
+  EXPECT_NEAR(step(.30, 1., .30), .3008, 1e-12);
+  EXPECT_NEAR(step(.8, 0., .30), .2984, 1e-12);
+  EXPECT_NEAR(step(.30, -.10, .30), .2984, 1e-12);
+  EXPECT_NEAR(step(-.1, .4, -.1), -.0984, 1e-12);
+  EXPECT_DOUBLE_EQ(step(-.001, .4, -.001), 0.);
+  EXPECT_DOUBLE_EQ(step(0., .22, 0.), .22);  // combined turn budget
+  EXPECT_DOUBLE_EQ(SlewJoystickAxis(0., .5, 0., 0., .4, .004, .12, .30), 0.);
+  EXPECT_DOUBLE_EQ(LimitAcceleratingReference(.30, -.05, .20, .30), .30);
+  EXPECT_DOUBLE_EQ(LimitAcceleratingReference(1., .05, .20, .30), .30);
+  EXPECT_DOUBLE_EQ(LimitAcceleratingReference(1., .4, .20, .30), .60);
+  EXPECT_DOUBLE_EQ(LimitAcceleratingReference(.15, .0, .20, .30), .15);
+  EXPECT_DOUBLE_EQ(LimitAcceleratingReference(0., .0, .20, .30), 0.);
+  EXPECT_DOUBLE_EQ(LimitAcceleratingReference(-.10, .0, .20, .30), -.10);
+  EXPECT_DOUBLE_EQ(LimitAcceleratingReference(1., .0, .20), .20);
+}
+
+TEST(ControlContract, ReverseSpeedUsesFullStickRangeAndAnIndependentCommandCap) {
+  VelocityLimits limits;
+  limits.vx = 1.0;
+  limits.vx_reverse = 0.10;
+  std::array<double, 6> axes{};
+  const std::array<int, 8> buttons{};
+  axes[1] = 0.54;
+  EXPECT_NEAR(MapJoystickInput(axes, buttons, limits, true, true, 0.0).velocity.vx,
+              -0.05, 1e-12);
+  axes[1] = 1.0;
+  EXPECT_DOUBLE_EQ(MapJoystickInput(axes, buttons, limits, true, true, 0.0).velocity.vx, -0.10);
+  EXPECT_DOUBLE_EQ(MapJoystickInput(axes, buttons, limits, false, false, 0.0).velocity.vx, 1.0);
+  axes[1] = -1.0;
+  EXPECT_DOUBLE_EQ(MapJoystickInput(axes, buttons, limits, true, true, 0.0).velocity.vx, 1.0);
+  EXPECT_DOUBLE_EQ(MapJoystickInput(axes, buttons, limits, false, false, 0.0).velocity.vx, -0.10);
+  VelocityCommand request;
+  request.vx = -2.0;
+  EXPECT_DOUBLE_EQ(ClampVelocity(request, limits).vx, -0.10);
+  request.vx = 2.0;
+  EXPECT_DOUBLE_EQ(ClampVelocity(request, limits).vx, 1.0);
+}
+
+TEST(ControlContract, ReverseAccelerationIsIndependentOfBrakingAndForwardAcceleration) {
+  VelocityLimits limits;
+  limits.acceleration_xy = 0.20;
+  limits.acceleration_x_reverse = 0.12;
+  VelocityCommand current;
+  VelocityCommand target;
+  target.vx = -0.10;
+  EXPECT_NEAR(SlewVelocity(current, target, limits, 0.1).vx, -0.012, 1e-12);
+  current.vx = 0.01;
+  EXPECT_NEAR(SlewVelocity(current, target, limits, 0.1).vx, -0.006, 1e-12);
+  current.vx = -0.08;
+  target.vx = 0.0;
+  EXPECT_NEAR(SlewVelocity(current, target, limits, 0.1).vx, -0.06, 1e-12);
+  target.vx = 1.0;
+  EXPECT_NEAR(SlewVelocity({}, target, limits, 0.1).vx, 0.02, 1e-12);
+
+  EXPECT_NEAR(SlewJoystickAxis(0.0, -0.1, 0.0, 0.2, 0.4, 0.1, 0.12), -0.012, 1e-12);
+  EXPECT_NEAR(SlewJoystickAxis(0.06, -0.1, 0.02, 0.2, 0.4, 0.1, 0.12), -0.006, 1e-12);
+  EXPECT_NEAR(SlewJoystickAxis(-0.1, 0.0, -0.08, 0.2, 0.4, 0.1, 0.12), -0.04, 1e-12);
+}
+
+TEST(ControlContract, ReverseGuardLatchesSagUntilTheCapturedStanceHeightRecovers) {
+  ReverseMotionGuard guard;
+  guard.ObserveStance(0.325, 0.0, true, 0.004);
+  for (int i = 0; i < 100; ++i) {
+    EXPECT_FALSE(guard.Update(0.313, true, -0.0045, -0.004, 0.50, 0.004));
+  }
+  for (int i = 0; i < 15; ++i) {
+    EXPECT_FALSE(guard.Update(0.314, true, -0.06, -0.04, 0.50, 0.004));
+  }
+  EXPECT_TRUE(guard.Update(0.314, true, -0.06, -0.04, 0.50, 0.004));
+  EXPECT_TRUE(guard.Update(0.320, false, 0.0, 0.0, 0.0, 0.004));
+  guard.FinishStop();
+  EXPECT_FALSE(guard.braking());
+  EXPECT_TRUE(guard.reverseInhibited());
+  EXPECT_FALSE(guard.AllowsOtherMotion());
+  for (int i = 0; i < 20; ++i) guard.ObserveStance(0.319, 0.0, true, 0.004);
+  EXPECT_TRUE(guard.AllowsOtherMotion());
+  EXPECT_TRUE(guard.reverseInhibited());
+  guard.ObserveStance(0.321, 0.0, true, 0.004);
+  EXPECT_FALSE(guard.reverseInhibited());
+}
+
+TEST(ControlContract, ReverseGuardRequiresConsecutiveHighTorqueSamples) {
+  ReverseMotionGuard guard;
+  for (int i = 0; i < 20; ++i) {
+    EXPECT_FALSE(guard.Update(0.325, true, -0.1, 0.0, 0.95, 0.004));
+  }
+  for (int i = 0; i < 16; ++i) {
+    EXPECT_FALSE(guard.Update(0.325, true, -0.10, -0.05, 0.20, 0.004));
+  }
+  EXPECT_FALSE(guard.Update(0.325, true, -0.015, -0.015, 0.95, 0.10));
+  EXPECT_FALSE(guard.Update(0.325, true, -0.015, -0.015, 0.89, 0.004));
+  for (int i = 0; i < 9; ++i) {
+    EXPECT_FALSE(guard.Update(0.325, true, -0.015, -0.015, 0.95, 0.004));
+  }
+  EXPECT_TRUE(guard.Update(0.325, true, -0.015, -0.015, 0.95, 0.004));
+  guard.Reset();
+  EXPECT_FALSE(guard.braking());
+  EXPECT_FALSE(guard.reverseInhibited());
+}
+
+TEST(ControlContract, TurnGuardUsesHeightRollOrRearKneeAndReleasesOnlyWhenAllRecover) {
+  for (int signal = 0; signal < 4; ++signal) {
+    MotionHeightGuard guard;
+    for (int i = 0; i < 6; ++i) {
+      guard.ObserveTurn(.9, signal == 0 ? .323 : .34,
+                        signal == 1 ? -.075 : signal == 2 ? .075 : 0.,
+                        signal == 3 ? .094 : .12, true, .004);
+    }
+    EXPECT_TRUE(guard.turnLimited());
+    EXPECT_LT(guard.LimitTurn(1., 1.5, .004), .9);
+    EXPECT_DOUBLE_EQ(guard.LimitTurn(-.12, 1.5, .004), -.12);
+    for (int i = 0; i < 60; ++i) guard.ObserveTurn(.3, .34, -.055, .12, true, .004);
+    EXPECT_TRUE(guard.turnLimited());
+    for (int i = 0; i < 50; ++i) guard.ObserveTurn(.3, .34, .0, .12, true, .004);
+    EXPECT_FALSE(guard.turnLimited());
+  }
+}
+
+TEST(ControlContract, TurnSagNeedsSustainedRiskAndDoesNotMaskNormalStop) {
+  MotionHeightGuard guard;
+  guard.ObserveStance(.33, true, .004);
+  for (int i = 0; i < 20; ++i) guard.ObserveTurn(.5, .31, 0., .075, true, .004);
+  EXPECT_FALSE(guard.turnLimited());
+  for (int i = 0; i < 5; ++i) guard.ObserveTurn(-.8, .314, 0., .10, true, .05);
+  EXPECT_FALSE(guard.turnLimited());
+  guard.ObserveTurn(-.8, .314, 0., .10, true, .004);
+  EXPECT_TRUE(guard.turnLimited());
+  EXPECT_FALSE(guard.active());
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_NEAR(guard.LimitTurn(-1.2, 1.5, .004), -.8 + .006 * (i + 1), 1e-12);
+  }
+  EXPECT_DOUBLE_EQ(guard.LimitTurn(0., 1.5, .004), 0.);
+  for (int i = 0; i < 70; ++i) {
+    guard.ObserveTurn(-.4, .30, 0., .08, true, .004);
+    guard.Update(.30, true, .004);
+  }
+  EXPECT_TRUE(guard.turnLimited());
+  EXPECT_TRUE(guard.stopping());
+  for (int i = 0; i < 49; ++i) guard.ObserveTurn(-.4, .33, 0., .11, true, .004);
+  EXPECT_TRUE(guard.turnLimited());
+  guard.ObserveTurn(-.4, .33, 0., .11, true, .004);
+  EXPECT_FALSE(guard.turnLimited());
+  for (int i = 0; i < 10; ++i) guard.ObserveTurn(.9, .33, 0., .078, true, .004);
+  EXPECT_TRUE(guard.turnLimited());
+  guard.ObserveTurn(.9, .31, 0., .07, false, .004);
+  EXPECT_FALSE(guard.turnLimited());
+}
+
+TEST(ControlContract, MotionHeightGuardSlowsFirstAndStopsAfterContinuedSag) {
+  MotionHeightGuard guard;
+  guard.ObserveStance(0.329, true, 0.004);
+  guard.Update(0.303, true, 0.10);
+  for (int i = 0; i < 18; ++i) guard.Update(0.303, true, 0.004);
+  EXPECT_FALSE(guard.active());
+  guard.Update(0.303, true, 0.004);
+  EXPECT_TRUE(guard.active());
+  EXPECT_FALSE(guard.stopping());
+  for (int i = 0; i < 50; ++i) guard.Update(0.303, true, 0.004);
+  EXPECT_TRUE(guard.stopping());
+  for (int i = 0; i < 100; ++i) guard.ObserveStance(0.32, false, 0.004);
+  EXPECT_TRUE(guard.stopping());
+  for (int i = 0; i < 100; ++i) guard.ObserveStance(0.316, true, 0.004);
+  EXPECT_TRUE(guard.stopping());
+  for (int i = 0; i < 50; ++i) guard.ObserveStance(0.321, true, 0.004);
+  EXPECT_FALSE(guard.active());
+  EXPECT_FALSE(guard.stopping());
+}
+
+TEST(ControlContract, MotionHeightGuardAllowsBriefShallowSagAndStopsIfItPersists) {
+  MotionHeightGuard guard;
+  guard.ObserveStance(0.34, true, 0.004);
+  // A 2.4 cm drop lies between the sustained and early trigger depths.
+  for (int i = 0; i < 69; ++i) guard.Update(0.316, true, 0.004);
+  EXPECT_FALSE(guard.active());
+  EXPECT_FALSE(guard.stopping());
+  guard.Update(0.316, true, 0.004);
+  EXPECT_TRUE(guard.active());
+  EXPECT_TRUE(guard.stopping());
+}
+
+TEST(ControlContract, MotionHeightGuardRequiresRecoveryWhenParkingLow) {
+  MotionHeightGuard guard;
+  guard.ObserveStance(0.34, true, 0.004);
+  guard.BeginStoppedRecovery(0.325);
+  EXPECT_FALSE(guard.stopping());
+  guard.BeginStoppedRecovery(0.316);
+  EXPECT_TRUE(guard.active());
+  EXPECT_TRUE(guard.stopping());
+  for (int i = 0; i < 50; ++i) guard.ObserveStance(0.332, true, 0.004);
+  EXPECT_FALSE(guard.stopping());
+}
+
+TEST(ControlContract, MotionHeightGuardRecoversFromBriefSagWithoutStopping) {
+  MotionHeightGuard guard;
+  guard.ObserveStance(0.34, true, 0.004);
+  for (int i = 0; i < 21; ++i) guard.Update(0.314, true, 0.004);
+  ASSERT_TRUE(guard.active());
+  for (int i = 0; i < 50; ++i) guard.Update(0.335, true, 0.004);
+  EXPECT_FALSE(guard.active());
+  EXPECT_FALSE(guard.stopping());
+}
+
+TEST(ControlContract, TrotHeightPreviewStartsBeforeUnloadingAndFollowsThroughOnTheNewDiagonal) {
+  TrotHeightReference reference;
+  auto update = [&](double z, double vz, std::optional<double> until_unload) {
+    return reference.Update(0.332, 0.34, z, vz, until_unload, true, false, 0.004);
+  };
+  EXPECT_FALSE(update(0.331, -0.20, std::nullopt));
+  EXPECT_FALSE(update(0.331, -0.20, 0.20));
+  EXPECT_FALSE(update(0.331, 0.15, 0.050));
+  auto preview = update(0.331, -0.20, 0.050);
+  ASSERT_TRUE(preview);
+  EXPECT_DOUBLE_EQ(preview->position_m, 0.332);
+  EXPECT_DOUBLE_EQ(preview->velocity_mps, 0.0);
+  EXPECT_NEAR(preview->extra_acceleration_limit_mps2, 0.1, 1e-12);
+  for (int i = 0; i < 15; ++i) preview = update(0.309, -0.20, std::nullopt);
+  ASSERT_TRUE(preview);
+  EXPECT_DOUBLE_EQ(preview->extra_acceleration_limit_mps2, TrotHeightReference::kMaxExtraAcceleration);
+  for (int i = 0; i < 12; ++i) preview = update(0.334, 0.02, std::nullopt);
+  EXPECT_FALSE(preview);
+  EXPECT_FALSE(update(0.314, 0.0, std::nullopt));
+}
+
+TEST(ControlContract, TrotHeightPreviewKeepsTheGuardBudgetAndResetsBetweenBouts) {
+  TrotHeightReference reference;
+  EXPECT_FALSE(reference.Update(0.35, 0.34, 0.32, -0.2, 0.05, true, true, 0.004));
+  EXPECT_FALSE(reference.Update(0.35, 0.34, 0.32, -0.2, 0.05, false, false, 0.004));
+  auto early = reference.Update(0.35, 0.34, 0.32, -0.2, 0.05, true, false, 0.020);
+  ASSERT_TRUE(early);
+  EXPECT_DOUBLE_EQ(early->position_m, 0.34);
+  EXPECT_NEAR(early->extra_acceleration_limit_mps2, 0.1, 1e-12);
+  early = reference.Update(0.35, 0.34, 0.31, -0.2, std::nullopt, false, true, 0.004);
+  ASSERT_TRUE(early);
+  EXPECT_NEAR(early->extra_acceleration_limit_mps2, 0.2, 1e-12);
+  reference.Reset();
+  EXPECT_FALSE(reference.Update(0.35, 0.34, 0.31, -0.2, std::nullopt, true, true, 0.004));
+  EXPECT_FALSE(reference.Update(std::nullopt, 0.34, 0.31, -0.2, 0.03, true, false, 0.004));
 }
 
 TEST(ControlContract, TimingWindowIsBounded) {

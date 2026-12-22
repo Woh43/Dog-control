@@ -14,6 +14,7 @@
 namespace timing_probe {
 struct BackendProbeOptions {
   bool wbc_reuse = false, wbc_compare = false;
+  bool shared_foot_kinematics = true;
   std::string nmpc_cpus;
 };
 inline BackendProbeOptions backend_options;

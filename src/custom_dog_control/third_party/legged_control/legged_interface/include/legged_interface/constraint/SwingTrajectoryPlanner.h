@@ -44,6 +44,7 @@ class SwingTrajectoryPlanner {
     scalar_t touchDownVelocity = 0.0;
     scalar_t swingHeight = 0.1;
     scalar_t swingTimeScale = 0.15;  // swing phases shorter than this time will be scaled down in height and velocity
+    scalar_t descentEasing = 0.0;  // [0,1], optional for zero-velocity touchdown
   };
 
   SwingTrajectoryPlanner(Config config, size_t numFeet);
@@ -106,7 +107,14 @@ class SwingTrajectoryPlanner {
   const Config config_;
   const size_t numFeet_;
 
-  feet_array_t<std::vector<SplineCpg>> feetHeightTrajectories_;
+  struct HeightTrajectory {
+    HeightTrajectory(CubicSpline::Node start, scalar_t peak, CubicSpline::Node finish);
+    std::pair<scalar_t, scalar_t> sampleTime(scalar_t time, scalar_t easing) const;
+    SplineCpg spline;
+    scalar_t apexTime;
+    scalar_t descentDuration;
+  };
+  feet_array_t<std::vector<HeightTrajectory>> feetHeightTrajectories_;
   feet_array_t<std::vector<scalar_t>> feetHeightTrajectoriesEvents_;
 };
 

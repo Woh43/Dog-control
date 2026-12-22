@@ -99,7 +99,7 @@ void WriteRows(const fs::path& output, const std::vector<Round>& rows, bool io) 
   std::ofstream rounds(output / "cycles.csv");
   rounds << "cycle,tick,scheduled_ns,start_ns,io_start_ns,io_end_ns,shadow_write_ns,previous_shadow_write_ns,end_ns,skipped_slots,failures,"
             "control_start_ns,estimator_start_ns,estimator_end_ns,observation_end_ns,policy_end_ns,wbc_end_ns,control_end_ns,"
-            "policy_sequence,policy_age_ms,mpc_solve_ms,wbc_solve_ms,estimate_valid,policy_valid,policy_fresh,wbc_executed,wbc_valid,solver_healthy,new_policy,"
+            "policy_sequence,policy_mode,policy_age_ms,mpc_solve_ms,wbc_solve_ms,estimate_valid,policy_valid,policy_fresh,wbc_executed,wbc_valid,solver_healthy,new_policy,"
             "imu_available,imu_frame,ahrs_frame,imu_device_us,ahrs_device_us,imu_read_ns,ahrs_read_ns,imu_parse_ns,ahrs_parse_ns\n";
   rounds << std::setprecision(15);
   std::ofstream wbc_file(output / "wbc.csv");
@@ -127,7 +127,8 @@ void WriteRows(const fs::path& output, const std::vector<Round>& rows, bool io) 
     rounds << r.index << ',' << r.tick << ',' << r.scheduled_ns << ',' << r.start_ns << ',' << r.io_start_ns << ',' << r.io_end_ns << ','
            << r.shadow_write_ns << ',' << r.previous_shadow_write_ns << ',' << r.end_ns << ',' << r.skipped_slots << ',' << r.failures << ','
            << c.start_ns << ',' << c.estimator_start_ns << ',' << c.estimator_end_ns << ',' << c.observation_end_ns << ',' << c.policy_end_ns << ','
-           << c.wbc_end_ns << ',' << c.end_ns << ',' << c.policy_sequence << ',' << c.policy_age_ms << ',' << c.mpc_solve_ms << ',' << c.wbc_solve_ms << ','
+           << c.wbc_end_ns << ',' << c.end_ns << ',' << c.policy_sequence << ',' << c.policy_mode << ','
+           << c.policy_age_ms << ',' << c.mpc_solve_ms << ',' << c.wbc_solve_ms << ','
            << c.estimate_valid << ',' << c.policy_valid << ',' << c.policy_fresh << ',' << c.wbc_executed << ',' << c.wbc_valid << ',' << c.solver_healthy << ',' << c.new_policy << ','
            << r.imu_available << ',' << r.imu.imu_frame << ',' << r.imu.ahrs_frame << ',' << r.imu.imu_device_us << ',' << r.imu.ahrs_device_us << ','
            << r.imu.imu_read_ns << ',' << r.imu.ahrs_read_ns << ',' << r.imu.imu_parse_ns << ',' << r.imu.ahrs_parse_ns << '\n';
@@ -177,9 +178,10 @@ int SelfTest() {
 
 int main(int argc, char** argv) {
   try {
-    std::string phase, workspace, output, snapshot, control_cpus, mpc_cpus;
+    std::string phase, workspace, output, snapshot, control_cpus, mpc_cpus, scenario = "stance";
     double duration = 30.0, hz = 250.0, mpc_hz_override = 0.0;
     bool override_mpc = false;
+    int mpc_threads_override = 0, replay_solves = 0;
     for (int i = 1; i < argc; ++i) {
       const std::string arg = argv[i];
       if (arg == "--self-test") return SelfTest();
@@ -192,8 +194,16 @@ int main(int argc, char** argv) {
       else if (arg == "--duration") duration = std::stod(value);
       else if (arg == "--hz") hz = std::stod(value);
       else if (arg == "--mpc-hz") { mpc_hz_override = std::stod(value); override_mpc = true; }
+      else if (arg == "--mpc-threads") mpc_threads_override = std::stoi(value);
+      else if (arg == "--workload") scenario = value;
+      else if (arg == "--replay-solves") replay_solves = std::stoi(value);
       else if (arg == "--control-cpus") control_cpus = value;
       else if (arg == "--mpc-cpus") mpc_cpus = value;
+      else if (arg == "--shared-foot-kinematics") {
+        if (value != "true" && value != "false")
+          throw std::invalid_argument("--shared-foot-kinematics requires true|false");
+        tp::backend_options.shared_foot_kinematics = value == "true";
+      }
       else if (arg == "--wbc-reuse" || arg == "--wbc-compare") {
         if (value != "true" && value != "false") throw std::invalid_argument("WBC switches require true|false");
         if (arg == "--wbc-reuse") tp::backend_options.wbc_reuse = value == "true";
@@ -206,7 +216,13 @@ int main(int argc, char** argv) {
       throw std::invalid_argument("use --phase io|control|imu|offline --workspace PATH --output NEW_DIR --duration 1..120 --hz 1..2000");
     if (override_mpc && (phase == "io" || !std::isfinite(mpc_hz_override) ||
                          mpc_hz_override < 1 || mpc_hz_override > 200))
-      throw std::invalid_argument("--mpc-hz requires phase control|imu and 1..200 Hz");
+      throw std::invalid_argument("--mpc-hz requires phase control|imu|offline and 1..200 Hz");
+    if (mpc_threads_override < 0 || mpc_threads_override > 8 || (phase == "io" && mpc_threads_override))
+      throw std::invalid_argument("--mpc-threads requires phase control|imu|offline and 0..8 threads");
+    if (scenario != "stance" && (scenario != "trot" || (phase != "offline" && phase != "control")))
+      throw std::invalid_argument("--workload trot requires offline or zero-output control phase");
+    if (replay_solves && (phase != "offline" || scenario != "trot" || replay_solves < 100 || replay_solves > 10000))
+      throw std::invalid_argument("--replay-solves requires offline Trot and 100..10000 solves");
     if (phase == "imu" && snapshot.empty()) throw std::invalid_argument("imu phase requires --snapshot");
     // Validate both masks before narrowing the control thread. Helpers created
     // in Configure and the NMPC worker then use the same prevalidated mask.
@@ -218,8 +234,18 @@ int main(int argc, char** argv) {
     if (!control_cpus.empty()) tp::ApplyCpuSet(tp::ParseCpuSet(control_cpus));
     prctl(PR_SET_NAME, "dog-timing-ctrl", 0, 0, 0);
     fs::create_directories(output);
-    if (fs::exists(fs::path(output) / "metadata.json") || fs::exists(fs::path(output) / "cycles.csv"))
+    if (fs::exists(fs::path(output) / "metadata.json") || fs::exists(fs::path(output) / "cycles.csv") ||
+        fs::exists(fs::path(output) / "policy_replay.csv"))
       throw std::invalid_argument("refusing to overwrite existing capture");
+    if (replay_solves) {
+      tp::ControlWorkload replay(workspace, mpc_hz_override, mpc_threads_override, true);
+      std::ofstream policy_file(fs::path(output) / "policy_replay.csv");
+      policy_file.exceptions(std::ios::failbit | std::ios::badbit);
+      policy_file << std::setprecision(std::numeric_limits<double>::max_digits10);
+      replay.Replay(replay_solves, policy_file);
+      std::cout << "Offline deterministic Trot replay: " << output << ", solves=" << replay_solves << '\n';
+      return 0;
+    }
     signal(SIGINT, Stop);
     signal(SIGTERM, Stop);
     std::unique_ptr<SnapshotReader> imu_reader;
@@ -233,7 +259,7 @@ int main(int argc, char** argv) {
     }
     std::unique_ptr<tp::ControlWorkload> workload;
     if (phase != "io") {
-      workload = std::make_unique<tp::ControlWorkload>(workspace, mpc_hz_override);
+      workload = std::make_unique<tp::ControlWorkload>(workspace, mpc_hz_override, mpc_threads_override);
       workload->Initialize(imu_reader ? &initial_imu : nullptr);  // finish codegen before opening UARTs
     }
     std::unique_ptr<dog::IOSDK> sdk;
@@ -254,6 +280,7 @@ int main(int argc, char** argv) {
       setenv("DOG_NMPC_PROFILE_OUTPUT", profile_output.c_str(), 1);
       dog_nmpc_profile_begin();
     }
+    if (scenario == "trot") workload->BeginTrot();
     const auto begin = tp::NowNs(), deadline = begin + std::int64_t(duration * 1e9);
     std::int64_t release = begin, previous_start = begin, previous_shadow = 0;
     std::uint64_t tick = 0;
@@ -334,16 +361,20 @@ int main(int argc, char** argv) {
          << ",\"solver_failed\":" << (solver_failed ? "true" : "false")
          << ",\"wbc_failed\":" << (wbc_failed ? "true" : "false")
          << ",\"comparison_failed\":" << (comparison_failed ? "true" : "false")
+         << ",\"workload\":\"" << scenario << "\""
          << ",\"all_hardware_commands_mode0_zero\":true,\"startup_alignment\":false,\"calibration\":false,\"ros_controller_started\":false,"
             "\"joint_observations\":\"synthetic nominal stance, zero velocity\",\"imu_observations\":\""
          << (phase == "imu" ? "receive-only device_type=1 conversion via locked shared memory" : "synthetic identity attitude and gravity")
          << "\",\"pipeline_marker\":\"shadow_write is compute completion metadata; next cycle sends identical zero bytes, no firmware command echo\""
          << ",\"mpc_hz\":" << (workload ? workload->config().frequency_hz : 0)
+         << ",\"mpc_use_friction_cone_cost\":" << (workload && workload->config().use_friction_cone_cost ? "true" : "false")
+         << ",\"wbc_contact_normal_force_weight\":" << (workload ? workload->config().contact_normal_force_weight : -1.0)
          << ",\"mpc_frequency_test_override\":" << (override_mpc ? "true" : "false")
          << ",\"policy_age_limit_ms\":" << (workload ? 2000.0 / workload->config().frequency_hz : 0)
          << ",\"motor_ports_opened\":" << (motor_io ? "true" : "false")
          << ",\"nmpc_cpu_affinity_request\":\"" << mpc_cpus << "\""
          << ",\"wbc_reuse\":" << (tp::backend_options.wbc_reuse ? "true" : "false")
+         << ",\"shared_foot_kinematics\":" << (tp::backend_options.shared_foot_kinematics ? "true" : "false")
          << ",\"wbc_paired_comparison\":" << (tp::backend_options.wbc_compare ? "true" : "false")
          << ",\"nmpc_node_profiling\":" << (dog_nmpc_profile_begin ? "true" : "false")
          << ",\"mpc_threads\":" << (workload ? workload->config().solver_threads : 0) << "}\n";

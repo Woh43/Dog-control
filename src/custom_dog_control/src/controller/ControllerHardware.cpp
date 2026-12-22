@@ -188,6 +188,7 @@ void NmpcWbcController::ReadHardwareState() {
 
 void NmpcWbcController::WriteHybridCommand(
     const HybridJointCommand& command, bool locomotion_output) {
+  rear_calf_torque_request_ratio_ = 0.0;
   motor_pd_window_budget_ = {};
   motor_pd_window_budget_.scale.fill(1.0);
   host_total_torque_budget_ = {};
@@ -232,6 +233,17 @@ void NmpcWbcController::WriteHybridCommand(
     selected = &bounded;
   }
   const auto& output = *selected;
+  if (locomotion) {
+    const auto& effort_limits = safety_monitor_->limits().effort_limit;
+    for (const std::size_t leg : {2u, 3u}) {
+      const std::size_t joint = (leg + 1) * kJointsPerLeg - 1;
+      const double total = EquivalentEffort(output, joints_state_, joint);
+      if (std::isfinite(total) && effort_limits[joint] > 0.0) {
+        rear_calf_torque_request_ratio_ = std::max(
+            rear_calf_torque_request_ratio_, std::abs(total) / effort_limits[joint]);
+      }
+    }
+  }
   if (IsRealHardware() || IsHybridSimulation()) {
     for (std::size_t i = 0; i < kJointCount; ++i) {
       command_interfaces_[command_interface_indices_[i][0]].set_value(output.position[i]);
@@ -257,7 +269,7 @@ void NmpcWbcController::WriteHybridCommand(
     command_interfaces_[system_command_interface_indices_[1]].set_value(
         mode_ == OperatingMode::FAULT ? 1.0 : 0.0);
     const bool motion_enabled =
-        mode_ == OperatingMode::STAND_UP ||
+        mode_ == OperatingMode::STAND_UP || mode_ == OperatingMode::LIE_DOWN ||
         mode_ == OperatingMode::MPC_STANCE ||
         mode_ == OperatingMode::MPC_TROT;
     command_interfaces_[system_command_interface_indices_[2]].set_value(
@@ -287,6 +299,7 @@ void NmpcWbcController::WriteSimulationEffort(
 }
 
 void NmpcWbcController::WriteSafeCommand(bool reset_calibration) {
+  rear_calf_torque_request_ratio_ = 0.0;
   host_total_torque_budget_ = {};
   motor_pd_window_budget_ = {};
   motor_pd_window_budget_.scale.fill(1.0);

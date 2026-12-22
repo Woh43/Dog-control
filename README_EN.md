@@ -14,21 +14,21 @@ The sources of truth are [controllers.yaml](src/custom_dog_control/config/contro
 | --- | --- |
 | Main control / WBC and NMPC on Fortress and hardware | 250 Hz / 50 Hz, with two NMPC solver threads |
 | Desktop Run Dog | 250 Hz main control / WBC, 50 Hz NMPC, RViz off; explicit arguments override these defaults |
-| Trot | Full cycle 0.40 s; each diagonal swing 0.20 s; four-foot support overlap defaults to 0 |
-| Planned swing clearance | 0.10 m; actual clearance requires measurement, and short swings scale the planned amplitude |
+| Trot | Default cycle of 0.40 s with 0.20 s of stance and 0.20 s of swing per leg during continuous Trot (50% duty factor) |
+| Planned swing clearance | 0.12 m with zero planned vertical speed at touchdown. Swings shorter than 0.15 s scale down. Actual clearance requires measurement. |
 | Nominal height | 0.34 m from ground to the `base` origin, not underside clearance |
-| PD stand-up / settling | Hip/thigh/calf Kp = 66/66/99 N·m/rad; Kd = 1.2 N·m·s/rad |
-| MPC_STANCE / TROT joint PD | Hip/thigh/calf Kp = 38.4/38.4/57.6 N·m/rad; Kd = 2.2 N·m·s/rad |
+| PD stand-up / settling | Hip/thigh/calf Kp is 200/200/200 N·m/rad on hardware and 66/66/99 N·m/rad in simulation. Kd is 1.2 N·m·s/rad. |
+| MPC_STANCE / TROT joint PD | Hip/thigh/calf Kp is 38.4/38.4/57.6 N·m/rad on hardware and in simulation. Kd is 2.2 N·m·s/rad. |
 | WBC task-space PD | Swing 500/45; base height 80/15; yaw/pitch/roll Kp = 150/100/100, Kd = 30/20/20 |
-| WBC task residual multipliers | Swing 100, base acceleration 1, contact force 0.01; their numerical ratio alone does not establish task priority |
+| WBC task residual multipliers | Swing 100, base acceleration 1. Hardware contact force uses 0.20 for the vertical component and 0.01 for the tangential components. Simulation uses 0.01 for all components. |
 | Main NMPC weights | Normalized forward linear momentum `Q(0,0)=100`, height `Q(8,8)=2000`; see the task file for full Q/R |
-| Shared velocity limits | Forward ±1.0 m/s, lateral ±0.6 m/s, yaw ±3.0 rad/s for hardware and default Fortress |
+| Shared velocity limits | Forward stick requests 0.30–1.0 m/s beyond the 8% deadband. Reverse is capped at 0.10 m/s, lateral at ±0.6 m/s and yaw at ±3.0 rad/s |
 | Model / transmission | 15.15 kg; internal motor ratio 6.33, total calf ratio 12.66; nominal joint torque limits 23.7/23.7/45 N·m |
 | Simulation stress defaults | 100 Hz IMU; 5 ms additional command delay; equal added calf Coulomb friction 0.45 N·m and viscous coefficient 0.0175 N·m·s/rad; zero added hip/thigh friction |
 
 The 250 Hz main loop has a 4 ms budget. Board timing tests still show occasional deadline misses. The simulation adds 5 ms on top of one outer-loop cycle and the physics-step phase. Neither delay nor friction has been identified on the robot. The default Fortress profile uses a 5 ms planned-contact confidence delay and a 10 ms ramp; a custom `controllers_file` preserves its values unless explicitly overridden. Attitude prediction defaults to disabled in simulation and hardware; optional rolling-foot estimation defaults to radius 0.
 
-Other retained defaults are a joint velocity-reference slew limit of 400 rad/s², nominal-height acceleration correction capped at 2 m/s², and a cross-track reference position error cap of 0.04 m. Windowed torque budgeting, fixed-total-torque execution, nominal joint references, and joint-acceleration coupling remain disabled experimental options.
+Other retained defaults are a joint velocity-reference slew limit of 400 rad/s², nominal-height acceleration correction capped at 2.5 m/s² on hardware and 2.0 m/s² in simulation, and a cross-track reference position error cap of 0.04 m. Windowed torque budgeting, fixed-total-torque execution, nominal joint references, and joint-acceleration coupling remain disabled experimental options.
 
 ## Algorithm and model
 
@@ -96,13 +96,14 @@ Optimization checks found equivalent WBC hot/cold results without a substantial 
 
 Two operator standing attempts on November 16 faulted on stale policies about 1.585/0.140 seconds after entering MPC_STANCE, before completing the initial handoff or entering Trot. The controller now retains the triggering timing snapshot. Hardware now defaults to 250/50 Hz. The policy age limit is 40 ms from adoption, and a single invalid WBC solve during MPC stance or Trot triggers FAULT. Sustained standing still needs validation. See the [standing fault procedure](docs/hardware.md#2026-11-16站立交接策略超时与处理入口).
 
-The desktop **Run Dog** entry invokes the controller package's `scripts/run_dog.sh`, using the shared 250/50 Hz defaults with RViz off and approximately 0.9 seconds of startup alignment. Explicit operator arguments override these defaults. Alignment can produce nonzero torque before START, so this entry is not a zero-output communication probe. Direct `run_real.sh` defaults to alignment and RViz disabled; confirmation-parameter differences are documented in the hardware guide.
+The desktop **Run Dog** entry invokes the controller package's `scripts/run_dog.sh`. It defaults to 250/50 Hz with Trot stop recovery enabled, RViz off, and approximately 0.9 seconds of startup alignment. Explicit arguments override these defaults. Alignment can produce nonzero torque before START. Use the dedicated probe for zero-output communication checks. Direct `run_real.sh` defaults to alignment, Trot stop recovery, and RViz disabled. The hardware guide describes the confirmation settings.
 
 | Existing gamepad operation | Behavior |
 | --- | --- |
 | START | Capture encoder offsets while passive; if alignment is enabled, wait for completion and press START anew; no automatic stand-up |
 | LT+A / LT+X | Request stand-up/stance after calibration; enable walking from stance, still requiring valid velocity input |
-| LT+B / LT+Y | Passive/fault acknowledgement; software emergency stop latching FAULT |
+| LT+B | On hardware, park, return to the START pose under PD, then release. In FAULT, acknowledge only. |
+| LT+Y | Immediate software emergency stop. Latches FAULT and takes priority over LT+B. |
 | Left stick vertical / right stick horizontal / left stick horizontal | Forward / lateral / yaw velocity; centered sticks retain stance |
 
 Hardware launches record approximately 10 Hz diagnostics to `control-diagnostics.jsonl` beside `launch.log` in the current ROS log directory. Each segment is capped at 16 MiB, retaining the initial segment and latest three subsequent segments. Set `record_diagnostics:=false` to disable. Logged controller requests may differ from final motor packets.

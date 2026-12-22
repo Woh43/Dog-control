@@ -1,8 +1,11 @@
 import atexit
+import logging
 import math
 import os
+import runpy
 from pathlib import Path
 import shutil
+import stat
 import tempfile
 
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
@@ -17,6 +20,55 @@ from launch.substitutions import Command, LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 import yaml
+
+
+def _controller_prefix():
+    # Only this board's manager needs to leave a zero-RT-budget cgroup.
+    # Never prefix ros2 launch, the joystick, IMU, loggers, or simulation.
+    helper = Path('/usr/local/sbin/qr-controller-rt')
+    if (os.getuid() != 1000 or os.environ.get('DOG_CONTROLLER_RT') == 'off'
+            or not helper.exists()):
+        return None
+    info = helper.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
+            or not os.access(helper, os.X_OK)):
+        raise RuntimeError(f'Unsafe controller RT prefix: {helper}')
+    return str(helper)
+
+
+def _io_first_enabled(prefix):
+    return '1' if prefix and os.environ.get('DOG_CONTROLLER_RT') != 'legacy' else '0'
+
+
+def _desktop_console_message(record):
+    if record.levelno >= logging.WARNING:
+        return True
+    message = record.getMessage()
+    # Child stdout/stderr is relayed at Python INFO even for a ROS error.
+    return any(token in message for token in (
+        '[WARN]', '[ERROR]', '[FATAL]', 'WARNING:', 'ERROR:', 'FATAL:',
+        'Traceback (most recent call last)', 'what():',
+        'All log files can be found below', 'Real control timing:', '[control RT]',
+        'Preparing NMPC model libraries', 'CppAD models ready',
+        'Configured and activated', '手柄接口已打开',
+        '启动小力矩预对位', '预对位完成', '校准完成',
+        'Control mode ', '已使能行走', '行走使能已取消',
+        'Reverse ready', 'Reverse recovered', 'Motion height recovery', 'Reverse recovery braking',
+        '[运行录包] 输出：', '[rosbag2_recorder]: Recording...',
+        '[运行录包] 已正常封存', '[运行录包] 录包失败', '[运行录包] 记录器退出',
+        '[运行录包] 无法', '[运行录包] 原生录包退出状态',
+        'Cycle trace disabled: cannot create',
+    ))
+
+
+def _configure_terminal(context):
+    compact = LaunchConfiguration('compact_terminal').perform(context).lower()
+    if compact not in ('true', 'false'):
+        raise ValueError('compact_terminal must be true or false')
+    if compact == 'true':
+        # The launch.log handler is separate and receives the full stream.
+        launch_config.get_screen_handler().addFilter(_desktop_console_message)
+    return []
 
 
 def _positive_integer(value, name):
@@ -63,6 +115,20 @@ def _configure_controllers(context, common_file, real_file, canonical_urdf):
     parameters['urdf_file'] = canonical_urdf
     parameters['hardware_mode'] = 'real'
     parameters['use_sim_ground_truth'] = False
+    stop_recovery = LaunchConfiguration('trot_stop_recovery', default='false').perform(context).lower()
+    if stop_recovery not in ('true', 'false'):
+        raise ValueError('trot_stop_recovery must be true or false')
+    if stop_recovery == 'true':
+        parameters.update({
+            'stop_contact_transfer': True,
+            'posture_recovery': True,
+            'stop_height_recovery': True,
+            'wbc_limit_trot_contact_reference': True,
+            'wbc_max_contact_force_feedback_az_mps2': 2.0,
+        })
+    profile = LaunchConfiguration('control_profile', default='baseline').perform(context)
+    profiles = runpy.run_path(str(Path(__file__).resolve().with_name('control_profiles.py')))
+    profiles['apply_profile'](parameters, profile, real=True)
     task_file = LaunchConfiguration('task_file').perform(context)
     if task_file:
         task = Path(task_file).expanduser().resolve(strict=True)
@@ -151,14 +217,18 @@ def generate_launch_description():
         value_type=str,
     )
 
+    controller_prefix = _controller_prefix()
     control_node = Node(
         package='controller_manager',
         executable='ros2_control_node',
+        prefix=controller_prefix,
         parameters=[
             LaunchConfiguration('real_controllers_file'),
             {'robot_description': robot_description},
         ],
-        additional_env={'CUSTOM_DOG_CYCLE_TRACE_DIR': LaunchConfiguration('cycle_trace_directory')},
+        additional_env={'CUSTOM_DOG_IO_FIRST': _io_first_enabled(controller_prefix),
+                        'CUSTOM_DOG_CYCLE_TRACE_DIR': LaunchConfiguration('cycle_trace_directory'),
+                        'CUSTOM_DOG_WBC_REPLAY': LaunchConfiguration('wbc_replay')},
         output='both',
     )
     state_publisher = Node(
@@ -259,11 +329,22 @@ def generate_launch_description():
         SetEnvironmentVariable('RCUTILS_LOGGING_BUFFERED_STREAM', '0'),
         SetEnvironmentVariable('PYTHONUNBUFFERED', '1'),
         DeclareLaunchArgument(
+            'compact_terminal', default_value='false',
+            description='Show key startup, mode and fault messages on screen; keep the full launch log'),
+        OpaqueFunction(function=_configure_terminal),
+        DeclareLaunchArgument(
             'physical_estop_verified', default_value='false'),
         DeclareLaunchArgument(
             'require_physical_estop_confirmation', default_value='true',
             description='Require manual confirmation before activation; not an E-stop input'),
+        DeclareLaunchArgument('wbc_replay', default_value='0', choices=['0', '1'],
+                              description='Capture complete WBC inputs when cycle_trace is enabled'),
+        DeclareLaunchArgument('control_profile', default_value='baseline',
+                              choices=['baseline', 'load_transfer', 'wbc_smooth', 'compliant', 'optimized']),
         DeclareLaunchArgument('task_file', default_value=''),
+        DeclareLaunchArgument(
+            'trot_stop_recovery', default_value='false',
+            description='Enable early descent, verified contact transfer, load balancing and height recovery at stop'),
         DeclareLaunchArgument(
             'cycle_trace', default_value='true',
             description='Record bounded per-update controller and final SDK packets in this ROS log directory'),

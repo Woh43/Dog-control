@@ -40,6 +40,13 @@ WbcBase::WbcBase(const PinocchioInterface& pinocchioInterface, CentroidalModelIn
   lastBaseVerticalJointAccelerationCoupling_ = vector_t::Zero(info_.actuatedDofNum);
 }
 
+void WbcBase::setStanceForwardAcceleration(scalar_t acceleration) {
+  if (!std::isfinite(acceleration) || std::abs(acceleration) > 0.301) {
+    throw std::invalid_argument("invalid stance acceleration");
+  }
+  stanceForwardAcceleration_ = acceleration;
+}
+
 void WbcBase::setJointTorqueUpperBounds(const vector_t& bounds) {
   if (bounds.size() != static_cast<Eigen::Index>(info_.actuatedDofNum)) {
     throw std::invalid_argument("wrong number of joint torque bounds");
@@ -74,6 +81,16 @@ void WbcBase::setNominalHeightFeedback(scalar_t reference, scalar_t maxCorrectio
   maxNominalHeightCorrection_ = maxCorrection;
 }
 
+void WbcBase::setStanceHeightReference(std::optional<std::pair<scalar_t, scalar_t>> reference,
+                                       scalar_t extraMotionAcceleration) {
+  if ((reference && (!std::isfinite(reference->first) || !std::isfinite(reference->second))) ||
+      !std::isfinite(extraMotionAcceleration) || extraMotionAcceleration < 0.0) {
+    throw std::invalid_argument("invalid stance height reference");
+  }
+  stanceHeightReference_ = reference;
+  extraMotionHeightAcceleration_ = reference ? extraMotionAcceleration : 0.0;
+}
+
 void WbcBase::setContactNormalForceUpperBounds(const vector_t& bounds) {
   if (bounds.size() != static_cast<Eigen::Index>(info_.numThreeDofContacts)) {
     throw std::invalid_argument("wrong number of contact-force bounds");
@@ -86,6 +103,24 @@ void WbcBase::setContactNormalForceUpperBounds(const vector_t& bounds) {
   contactNormalForceUpperBounds_ = bounds;
 }
 
+void WbcBase::setContactMotionWeights(const std::array<scalar_t, 4>& weights) {
+  for (const auto weight : weights) {
+    if (!std::isfinite(weight) || weight < 0.0 || weight > 1.0) {
+      throw std::invalid_argument("contact motion weights must be finite and in [0, 1]");
+    }
+  }
+  contactMotionWeights_ = weights;
+}
+
+void WbcBase::setStopLandingReferences(const StopLandingReferences& references) {
+  for (const auto& reference : references) {
+    if (reference && (!reference->first.allFinite() || !reference->second.allFinite())) {
+      throw std::invalid_argument("invalid stop landing reference");
+    }
+  }
+  stopLandingReferences_ = references;
+}
+
 vector_t WbcBase::update(const vector_t& stateDesired, const vector_t& inputDesired, const vector_t& rbdStateMeasured, size_t mode,
                          scalar_t /*period*/) {
   lastBaseVerticalAccelerationTarget_ = std::numeric_limits<scalar_t>::quiet_NaN();
@@ -93,10 +128,11 @@ vector_t WbcBase::update(const vector_t& stateDesired, const vector_t& inputDesi
   lastNominalHeightCorrection_ = std::numeric_limits<scalar_t>::quiet_NaN();
   contactFlag_ = modeNumber2StanceLeg(mode);
   numContacts_ = 0;
-  for (bool flag : contactFlag_) {
-    if (flag) {
-      numContacts_++;
-    }
+  numStationaryContacts_ = 0;
+  for (size_t i = 0; i < contactFlag_.size(); ++i) {
+    if (!contactFlag_[i]) continue;
+    ++numContacts_;
+    numStationaryContacts_ += contactMotionWeights_[i] == 1.0;
   }
 
   updateMeasured(rbdStateMeasured);
@@ -244,13 +280,13 @@ Task WbcBase::formulateJointLimitSlackTask() {
 }
 
 Task WbcBase::formulateNoContactMotionTask() {
-  matrix_t a(3 * numContacts_, numDecisionVars_);
+  matrix_t a(3 * numStationaryContacts_, numDecisionVars_);
   vector_t b(a.rows());
   a.setZero();
   b.setZero();
   size_t j = 0;
   for (size_t i = 0; i < info_.numThreeDofContacts; i++) {
-    if (contactFlag_[i]) {
+    if (contactFlag_[i] && contactMotionWeights_[i] == 1.0) {
       a.block(3 * j, 0, 3, info_.generalizedCoordinatesNum) = j_.block(3 * i, 0, 3, info_.generalizedCoordinatesNum);
       b.segment(3 * j, 3) = -dj_.block(3 * i, 0, 3, info_.generalizedCoordinatesNum) * vMeasured_;
       j++;
@@ -345,16 +381,20 @@ Task WbcBase::formulateBaseAccelTask(const vector_t& stateDesired, const vector_
 
   Vector6 b = AbInv * centroidalMomentumRate;
 
-  const vector3_t positionError =
-      qDesired.head<3>() - qMeasured_.head<3>();
+  vector3_t positionError = qDesired.head<3>() - qMeasured_.head<3>();
+  vector3_t velocityError = vDesired.head<3>() - vMeasured_.head<3>();
+  const bool replaceStanceHeight = stanceHeightReference_ && extraMotionHeightAcceleration_ == 0.0;
+  if (replaceStanceHeight) {
+    positionError.z() = stanceHeightReference_->first - qMeasured_(2);
+    velocityError.z() = stanceHeightReference_->second - vMeasured_(2);
+  }
   vector3_t orientationError =
       qDesired.segment<3>(3) - qMeasured_.segment<3>(3);
   orientationError(0) = std::remainder(
       orientationError(0), 2.0 * std::acos(-1.0));
   b.head<3>() +=
       basePositionKp_.cwiseProduct(positionError) +
-      basePositionKd_.cwiseProduct(
-          vDesired.head<3>() - vMeasured_.head<3>());
+      basePositionKd_.cwiseProduct(velocityError);
   b.tail<3>() +=
       baseOrientationKp_.cwiseProduct(orientationError) +
       baseOrientationKd_.cwiseProduct(
@@ -362,10 +402,22 @@ Task WbcBase::formulateBaseAccelTask(const vector_t& stateDesired, const vector_
 
   // Correct the base-height objective only. Changing stateDesired(8) itself
   // would also move the desired feet in world coordinates.
-  lastNominalHeightCorrection_ = std::clamp(
+  lastNominalHeightCorrection_ = replaceStanceHeight ? 0.0 : std::clamp(
       basePositionKp_(2) * (nominalHeightReference_ - qDesired(2)),
       -maxNominalHeightCorrection_, maxNominalHeightCorrection_);
+  if (stanceHeightReference_ && extraMotionHeightAcceleration_ > 0.0) {
+    const scalar_t recoveryCorrection =
+        basePositionKp_(2) * (stanceHeightReference_->first - qDesired(2)) +
+        basePositionKd_(2) * (stanceHeightReference_->second - vDesired(2));
+    lastNominalHeightCorrection_ += std::clamp(
+        recoveryCorrection - lastNominalHeightCorrection_, 0.0, extraMotionHeightAcceleration_);
+  }
   b(2) += lastNominalHeightCorrection_;
+  // Horizontal acceleration only. Keep the feet and the NMPC pose unchanged.
+  if (numStationaryContacts_ == info_.numThreeDofContacts && stanceForwardAcceleration_ != 0.) {
+    b(0) += std::cos(qMeasured_(3)) * stanceForwardAcceleration_;
+    b(1) += std::sin(qMeasured_(3)) * stanceForwardAcceleration_;
+  }
 
   // Observe the existing target without recomputing the stateful task.
   lastBaseVerticalAccelerationTarget_ = b(2);
@@ -380,16 +432,26 @@ Task WbcBase::formulateSwingLegTask() {
   std::vector<vector3_t> posDesired = eeKinematics_->getPosition(vector_t());
   std::vector<vector3_t> velDesired = eeKinematics_->getVelocity(vector_t(), vector_t());
 
-  matrix_t a(3 * (info_.numThreeDofContacts - numContacts_), numDecisionVars_);
+  matrix_t a(3 * (info_.numThreeDofContacts - numStationaryContacts_), numDecisionVars_);
   vector_t b(a.rows());
   a.setZero();
   b.setZero();
   size_t j = 0;
   for (size_t i = 0; i < info_.numThreeDofContacts; ++i) {
-    if (!contactFlag_[i]) {
+    const scalar_t motionWeight = contactFlag_[i] ? 1.0 - contactMotionWeights_[i] : 1.0;
+    if (motionWeight > 0.0) {
+      const auto& landing = stopLandingReferences_[i];
+      if (landing) {
+        posDesired[i] = landing->first;
+        velDesired[i] = landing->second;
+      }
       vector3_t accel = swingKp_ * (posDesired[i] - posMeasured[i]) + swingKd_ * (velDesired[i] - velMeasured[i]);
-      a.block(3 * j, 0, 3, info_.generalizedCoordinatesNum) = j_.block(3 * i, 0, 3, info_.generalizedCoordinatesNum);
-      b.segment(3 * j, 3) = accel - dj_.block(3 * i, 0, 3, info_.generalizedCoordinatesNum) * vMeasured_;
+      constexpr scalar_t maxLandingAcceleration = 4.0;
+      if (landing) accel.z() = std::clamp(accel.z(), -maxLandingAcceleration, maxLandingAcceleration);
+      a.block(3 * j, 0, 3, info_.generalizedCoordinatesNum) =
+          motionWeight * j_.block(3 * i, 0, 3, info_.generalizedCoordinatesNum);
+      b.segment(3 * j, 3) =
+          motionWeight * (accel - dj_.block(3 * i, 0, 3, info_.generalizedCoordinatesNum) * vMeasured_);
       j++;
     }
   }

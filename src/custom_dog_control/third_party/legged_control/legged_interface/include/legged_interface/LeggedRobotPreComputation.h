@@ -46,15 +46,30 @@ namespace legged_robot {
 /** Callback for caching and reference update */
 class LeggedRobotPreComputation : public PreComputation {
  public:
+  struct FootKinematics {
+    vector3_t position;
+    vector3_t velocity;
+    matrix_t positionDfdx;
+    matrix_t velocityDfdx;
+    matrix_t velocityDfdu;
+  };
+
   LeggedRobotPreComputation(PinocchioInterface pinocchioInterface, CentroidalModelInfo info,
-                            const SwingTrajectoryPlanner& swingTrajectoryPlanner, scalar_t swingPositionErrorGain = 0.0);
+                            const SwingTrajectoryPlanner& swingTrajectoryPlanner, scalar_t swingPositionErrorGain = 0.0,
+                            bool useSharedFootKinematics = false);
   ~LeggedRobotPreComputation() override = default;
 
   LeggedRobotPreComputation* clone() const override { return new LeggedRobotPreComputation(*this); }
 
   void request(RequestSet request, scalar_t t, const vector_t& x, const vector_t& u) override;
+  void requestPreJump(RequestSet request, scalar_t t, const vector_t& x) override;
+  void requestFinal(RequestSet request, scalar_t t, const vector_t& x) override;
 
   const std::vector<EndEffectorLinearConstraint::Config>& getEeNormalVelocityConstraintConfigs() const { return eeNormalVelConConfigs_; }
+
+  // The results are scoped to the last request of this worker's OCP clone.
+  bool hasFootKinematics(bool needDerivatives) const;
+  const FootKinematics& getFootKinematics(size_t index) const { return footKinematics_.at(index); }
 
   PinocchioInterface& getPinocchioInterface() { return pinocchioInterface_; }
   const PinocchioInterface& getPinocchioInterface() const { return pinocchioInterface_; }
@@ -63,13 +78,24 @@ class LeggedRobotPreComputation : public PreComputation {
   LeggedRobotPreComputation(const LeggedRobotPreComputation& other);
 
  private:
+  void initializeFootKinematics();
+  void updateFootKinematics(const vector_t& x, const vector_t& q, const vector_t& v, bool approximate);
+
   PinocchioInterface pinocchioInterface_;
   CentroidalModelInfo info_;
   const SwingTrajectoryPlanner* swingTrajectoryPlannerPtr_;
   std::unique_ptr<CentroidalModelPinocchioMapping> mappingPtr_;
   const scalar_t swingPositionErrorGain_;
+  const bool useSharedFootKinematics_;
 
   std::vector<EndEffectorLinearConstraint::Config> eeNormalVelConConfigs_;
+  std::vector<FootKinematics> footKinematics_;
+  Eigen::Matrix<scalar_t, 6, Eigen::Dynamic> frameVelocityPartialQ_;
+  Eigen::Matrix<scalar_t, 6, Eigen::Dynamic> frameVelocityPartialV_;
+  matrix_t footVelocityPartialQ_;
+  matrix_t footVelocityPartialV_;
+  bool footKinematicsValid_ = false;
+  bool footKinematicsDerivativesValid_ = false;
 };
 
 }  // namespace legged_robot

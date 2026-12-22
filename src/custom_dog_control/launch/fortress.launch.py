@@ -6,6 +6,7 @@ No real-hardware plugin, UART node, or hardware IMU driver is launched here.
 import atexit
 import math
 import os
+import runpy
 from pathlib import Path
 import shutil
 import subprocess
@@ -79,6 +80,22 @@ def _setup(context):
         'simulation_imu_rate_hz', 'simulation_command_delay_s',
         'simulation_coulomb_friction', 'simulation_viscous_friction',
         'simulation_friction_velocity_scale')}
+    scenario = LaunchConfiguration('measurement_scenario').perform(context)
+    replay = scenario != 'off'
+    if replay:
+        if (os.environ.get('ROS_LOCALHOST_ONLY') != '1' or
+                not 80 <= int(os.environ.get('ROS_DOMAIN_ID', '-1')) <= 120):
+            raise ValueError('measurement replay requires localhost-only DDS and isolated ROS domain 80–120')
+        if actuator_model != 'motor_pd':
+            raise ValueError('measurement replay requires motor_pd')
+        prepare = runpy.run_path(str(Path(__file__).resolve().with_name('simulation_measurements.py')))['prepare']
+        prepare(LaunchConfiguration('measurement_file').perform(context), runtime, scenario,
+                int(LaunchConfiguration('measurement_seed').perform(context)))
+        # Fortress truncates 2.5 ms to 2 physics steps in the 1 ms world.
+        # Feed all steps to the bridge and emit only the first per 2.5 ms bin.
+        simulation['simulation_imu_rate_hz'] = '1000'
+        if scenario in ('timing', 'combined'):
+            simulation['simulation_command_delay_s'] = '0'
     imu_rate = float(simulation['simulation_imu_rate_hz'])
     delay = float(simulation['simulation_command_delay_s'])
     velocity_scale = float(simulation['simulation_friction_velocity_scale'])
@@ -139,6 +156,9 @@ def _setup(context):
     parameters['use_sim_ground_truth'] = LaunchConfiguration('use_sim_ground_truth').perform(context).lower() == 'true'
     parameters['legacy_joy_layout'] = LaunchConfiguration('legacy_joy_layout').perform(context).lower() == 'true'
     config['controller_manager']['ros__parameters']['use_sim_time'] = True
+    profile = LaunchConfiguration('control_profile', default='baseline').perform(context)
+    profiles = runpy.run_path(str(Path(__file__).resolve().with_name('control_profiles.py')))
+    profiles['apply_profile'](parameters, profile, real=False)
     task = LaunchConfiguration('task_file').perform(context)
     if task:
         parameters['task_file'] = task
@@ -160,6 +180,7 @@ def _setup(context):
     urdf = runtime / 'robot.urdf'
     urdf.write_text(robot)
     server = ExecuteProcess(
+        additional_env={'CUSTOM_DOG_SIM_MEASUREMENTS': str(runtime / 'motors.bin') if replay else ''},
         cmd=['ign', 'gazebo', '-s', '-v', '2', LaunchConfiguration('world')],
         output='screen',
     )
@@ -174,6 +195,7 @@ def _setup(context):
     )
     bridge = Node(
         package='ros_gz_bridge', executable='parameter_bridge',
+        remappings=[('/imu', '/fortress/imu_raw')] if replay else [],
         arguments=['/clock@rosgraph_msgs/msg/Clock[ignition.msgs.Clock',
                    '/imu@sensor_msgs/msg/Imu[ignition.msgs.IMU',
                    '/fortress/odom@nav_msgs/msg/Odometry[ignition.msgs.Odometry'],
@@ -226,6 +248,9 @@ def _setup(context):
         RegisterEventHandler(OnProcessExit(target_action=activate,
             on_exit=_after_success([LogInfo(msg='Fortress NMPC/WBC controllers active.')],
                                    'Controller activation'))),
+        *([Node(package='custom_dog_control', executable='simulation_imu_replay.py',
+                arguments=[str(runtime / 'imu.npy'), scenario], parameters=[{'use_sim_time': True}])]
+          if replay else []),
         server, gui, state_publisher, bridge, odometry, spawn,
     ]
 
@@ -233,6 +258,10 @@ def _setup(context):
 def generate_launch_description():
     share = Path(get_package_share_directory('custom_dog_control'))
     return LaunchDescription([
+        DeclareLaunchArgument('measurement_scenario', default_value='off',
+            choices=['off','clean','imu','joints','timing','combined','jump']),
+        DeclareLaunchArgument('measurement_file', default_value=''),
+        DeclareLaunchArgument('measurement_seed', default_value='20261222'),
         DeclareLaunchArgument('gui', default_value='false'),
         DeclareLaunchArgument('world', default_value=str(share / 'worlds/flat_fortress.sdf')),
         DeclareLaunchArgument('world_name', default_value='flat_fortress'),
@@ -240,7 +269,7 @@ def generate_launch_description():
         DeclareLaunchArgument('controllers_file', default_value=''),
         DeclareLaunchArgument('actuator_model', default_value='motor_pd'),
         DeclareLaunchArgument('simulation_imu_rate_hz', default_value='100.0',
-            description='Simulated IMU publication rate; current physical IMU is 100 Hz'),
+            description='Simulated IMU publication rate for both attitude and inertial fields'),
         # Prediction remains opt-in: the initial held-attitude failure did not
         # reproduce consistently, and hardware AHRS/gyro alignment is unverified.
         DeclareLaunchArgument('imu_orientation_prediction_max_s', default_value='0.0',
@@ -268,6 +297,8 @@ def generate_launch_description():
             description='Joint-side viscous load in Nm s/rad: scalar, 3 or 12 values'),
         DeclareLaunchArgument('simulation_friction_velocity_scale', default_value='0.05',
             description='Positive smoothing velocity for simulated Coulomb friction, in rad/s'),
+        DeclareLaunchArgument('control_profile', default_value='baseline',
+                              choices=['baseline', 'load_transfer', 'wbc_smooth', 'compliant', 'optimized']),
         DeclareLaunchArgument('task_file', default_value=''),
         DeclareLaunchArgument('mpc_frequency_hz', default_value='50.0'),
         DeclareLaunchArgument('mpc_solver_threads', default_value='2'),

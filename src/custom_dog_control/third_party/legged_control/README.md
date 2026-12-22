@@ -35,14 +35,16 @@ swing_reference
 ```
 
 上面是扩展的缺省值；实际机器人设置以 [task.info](../../config/nmpc/task.info) 为准。
-本机半径 0.026 m 的球足在 z=0 平地上使用 0.026 m 的足端中心平面。
+球足半径为 0.026 m。当前任务文件未配置 `swing_reference`，采用默认零增益，仅跟踪竖直速度。若在平地启用绝对高度跟踪，应将球心平面设为地面上方 0.026 m。
 例如恢复增益 20 1/s 在高度差 1 cm 时增加 0.2 m/s 的向上速度要求：
 `vz - vz_ref + gain * (z - z_ref) = 0`。
 该增益不修改支撑腿的 `ZeroVelocityConstraint`；上游共享的
 `model_settings.positionErrorGain` 保持为零，不能用它代替仅摆动期恢复。
 
 轨迹在该绝对平面之上叠加 `swingHeight`。保留上游短摆动缩放：
-只有摆动时间不小于 `swingTimeScale`（当前为 0.15 s）时，0.10 m 才是完整规划抬脚量。
+只有摆动时间不小于 `swingTimeScale`（当前为 0.15 s）时，0.12 m 才是完整规划抬脚量。默认 0.20 s 摆动的计划触地竖直速度为零。
+
+本地 `SwingTrajectoryPlanner` 在 `swing_trajectory_config.descentEasing` 非零时仅重排竖向下降半程。令下降进度为 x，使用 `g(x)=x+e*x²*(1-x)` 采样原样条，速度乘以 `g'(x)`。该曲线把一部分下降速度移到更早的阶段，保留顶点时间、抬脚量和计划落地时刻。e 范围为 [0,1]，省略或设为 0 时保留原轨迹。启用时要求 `touchDownVelocity=0`。
 观测位姿重锚定不会移动配置平面或规划顶点。计划接触、规划轨迹均不是实测足底接触、
 足底力或地形高度；实际净空仍受模型、执行延迟和力矩边界影响。
 
@@ -98,12 +100,19 @@ Configure local extensions here rather than editing generated OCS2 sources.
 The NMPC reference manager supports a configured world-z **foot-frame center**
 plane and a swing-only absolute-z recovery gain via `swing_reference` in
 [task.info](../../config/nmpc/task.info). Defaults are plane 0 m and gain 0 1/s.
-This robot uses a 0.026 m plane for its spherical feet on flat z=0 ground. The
+The current task uses velocity tracking with zero position gain. For absolute height tracking on level ground, set the center plane to the foot radius of 0.026 m above ground. The
 upstream shared stance position gain stays zero. The planner adds `swingHeight`
-above the configured plane, retaining short-swing scaling: full 0.10 m clearance
+above the configured plane, retaining short-swing scaling: full 0.12 m clearance
 requires swing duration at least `swingTimeScale` (currently 0.15 s). Observation
 re-anchoring does not move that plane or apex. Planned contact and clearance are
 not measured foot contact, force or terrain height.
+
+The local `SwingTrajectoryPlanner` optionally retimes only the vertical descent
+using `swing_trajectory_config.descentEasing` in [0,1]. It evaluates the spline
+at normalized descent time `g(x)=x+e*x²*(1-x)` and multiplies the velocity by
+`g'(x)`. This shifts speed earlier in the descent while retaining apex timing,
+height and scheduled touchdown. The default of zero retains the original spline.
+Enabling the option requires zero touchdown velocity.
 
 `WeightedWbc` uses qpOASES, retaining rigid-body dynamics, stance acceleration,
 swing zero-force, friction cones and weighted swing/base/contact-force tasks.

@@ -4,7 +4,10 @@
 
 #pragma once
 
+#include <array>
 #include <limits>
+#include <optional>
+#include <utility>
 
 #include "legged_wbc/Task.h"
 
@@ -50,8 +53,21 @@ class WbcBase {
   void setMotorPdTorqueModel(const vector_t& nominal, const vector_t& lower,
                             const vector_t& upper);
   void setNominalHeightFeedback(scalar_t reference, scalar_t maxCorrection);
+  void setStanceForwardAcceleration(scalar_t acceleration);
+  // Apply a separate z/vz target to vertical feedback. A positive motion
+  // limit bounds its extra upward acceleration on top of nominal feedback.
+  void setStanceHeightReference(std::optional<std::pair<scalar_t, scalar_t>> reference,
+                                scalar_t extraMotionAcceleration = 0.);
   // Local adapter: optional QP bounds for planned touchdown load transfer.
   void setContactNormalForceUpperBounds(const vector_t& bounds);
+  // For a planned support foot, 1 enforces stationary contact and lower
+  // values retain the soft landing task without altering the force constraints.
+  void setContactMotionWeights(const std::array<scalar_t, 4>& weights);
+  // World foot position and velocity from the bounded motor q/dq reference.
+  using StopLandingReferences = std::array<std::optional<std::pair<vector3_t, vector3_t>>, 4>;
+  void setStopLandingReferences(const StopLandingReferences& references);
+  scalar_t frictionCoefficient() const { return frictionCoeff_; }
+  scalar_t jointPositionMargin() const { return jointPositionMargin_; }
 
  protected:
   void updateMeasured(const vector_t& rbdStateMeasured);
@@ -83,12 +99,14 @@ class WbcBase {
   matrix_t j_, dj_;
   contact_flag_t contactFlag_{};
   size_t numContacts_{};
+  size_t numStationaryContacts_{};
 
   // Task Parameters:
   vector_t torqueLimits_;
   vector_t contactNormalForceUpperBounds_;
   vector_t jointTorqueUpperBounds_;
   vector_t motorPdNominal_, motorPdLower_, motorPdUpper_;
+  std::array<scalar_t, 4> contactMotionWeights_{{1.0, 1.0, 1.0, 1.0}};
   scalar_t frictionCoeff_{}, swingKp_{}, swingKd_{};
   vector3_t basePositionKp_ = vector3_t::Zero();
   vector3_t basePositionKd_ = vector3_t::Zero();
@@ -105,6 +123,10 @@ class WbcBase {
   bool useJointAccelerationDecision_ = false;
   scalar_t nominalHeightReference_ = 0.0;
   scalar_t maxNominalHeightCorrection_ = 0.0;
+  scalar_t extraMotionHeightAcceleration_ = 0.0;
+  scalar_t stanceForwardAcceleration_ = 0.0;
+  std::optional<std::pair<scalar_t, scalar_t>> stanceHeightReference_;
+  StopLandingReferences stopLandingReferences_{};
 };
 
 }  // namespace legged

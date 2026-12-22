@@ -53,6 +53,8 @@ class NormalVelocityConstraintCppAd final : public StateInputConstraint {
    */
   NormalVelocityConstraintCppAd(const SwitchedModelReferenceManager& referenceManager,
                                 const EndEffectorKinematics<scalar_t>& endEffectorKinematics, size_t contactPointIndex);
+  NormalVelocityConstraintCppAd(const SwitchedModelReferenceManager& referenceManager,
+                                const EndEffectorKinematics<scalar_t>* endEffectorKinematics, size_t contactPointIndex);
 
   ~NormalVelocityConstraintCppAd() override = default;
   NormalVelocityConstraintCppAd* clone() const override { return new NormalVelocityConstraintCppAd(*this); }

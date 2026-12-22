@@ -1,0 +1,3 @@
+# Direct exec keeps ros2_control_node on the PID tracked by launch.
+Defaults!/usr/local/sbin/qr-controller-rt !use_pty, !pam_session, !pam_setcred
+orangepi ALL=(root) NOPASSWD: NOSETENV: /usr/local/sbin/qr-controller-rt ""

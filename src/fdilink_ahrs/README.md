@@ -75,9 +75,11 @@ ros2 topic echo /imu --once
 | `/system_speed` | `geometry_msgs/msg/Twist` | INS/GPS BodyVelocity |
 | `/NED_odometry` | `nav_msgs/msg/Odometry` | INS/GPS North/East/Down 位置和速度 |
 
-输出频率取决于设备帧配置、串口传输和有效帧接收情况；驱动没有设置设备输出频率的 ROS 参数。当前用户设备按 **100 Hz** 使用，不应把它写成厂家所有工作模式的频率上限。提高控制器频率不会生成新的 IMU 测量。
+发布频率取决于设备帧配置、串口传输和有效帧接收。驱动没有设置设备输出频率的 ROS 参数。2026-12-01 在本机以 921600 baud 独立只读采样，原始 IMU 帧约 **400 Hz**，AHRS 姿态帧约 **200 Hz**，设备时间戳间隔中位数分别为 2.5 ms 和 5 ms。`/imu` 约 400 Hz，相邻消息可复用同一姿态与姿态时间戳。
 
 ## 时间戳、有效性和坐标约定
+
+有订阅者时，驱动还发布 `/imu/timing`，类型为 `std_msgs/msg/Int64MultiArray`。五项依次为 IMU 设备时间、AHRS 设备时间（微秒），IMU 帧接收、缓存姿态接收和发布前的主机 ROS 时间（纳秒）。`/imu` 消息头仍使用缓存姿态接收时刻。新录包可以用 `python3 tools/analyze_imu_timing.py BAG.db3 SESSION/cycle-trace` 和控制器使用时间对齐。设备时间只在同一时钟内作差，主机时延不含设备内部滤波延迟。历史录包无法补算缺失的设备时间。
 
 - 解析器检查帧类型、长度、CRC8/CRC16 和帧尾，并维护序号丢帧计数。
 - 姿态仅由完整、校验有效、四元数有限且模长处于 `[0.5, 1.5]` 的 AHRS 帧更新，缓存前归一化。未收到有效姿态或姿态超过 `orientation_timeout_s` 时不发布 `/imu`；只有新角速度帧不能让旧姿态一直有效。
@@ -116,13 +118,15 @@ python3 src/fdilink_ahrs/test/test_orientation_freshness.py \
 
 ## English
 
+When subscribed, `/imu/timing` carries raw and AHRS device timestamps in microseconds followed by raw receipt, cached AHRS receipt and pre-publication ROS timestamps in nanoseconds. Join the fourth field with the controller AHRS stamp. Device clocks are unsynchronized with the host.
+
 [返回中文](#fdilink-imu-驱动)
 
 `fdilink_ahrs` parses FDILink serial frames and publishes ROS 2 IMU/AHRS and optional navigation messages. The quadruped consumes `/imu`; the presence of GPS/INS publishers does not establish installed or validated GPS/INS hardware. This README adds no hardware-motion acceptance.
 
 Build from the workspace root with `colcon build --symlink-install --packages-up-to fdilink_ahrs` after sourcing ROS 2 Humble, then source `install/setup.bash`. The standalone `ahrs_driver.launch.py` opens the IMU serial port and starts no motor controller. It declares no launch arguments; use the `ros2 run` command above to override ROS parameters.
 
-Defaults are `/dev/ttyUSB0`, 921600 baud, `/imu`, frame `gyro_link`, `device_type_=1`, and `orientation_timeout_s=0.1`. The controller's `real.launch.py` instead labels the IMU frame `base`, with port/baud launch arguments; do not open the same port twice. Topic and parameter tables above list all exposed names. The device's configured rate determines output; there is no driver parameter that programs the sensor's rate. **100 Hz** describes the current user's device setting, not a manufacturer-wide maximum.
+Defaults are `/dev/ttyUSB0`, 921600 baud, `/imu`, frame `gyro_link`, `device_type_=1`, and `orientation_timeout_s=0.1`. The controller's `real.launch.py` labels the IMU frame `base` and provides port and baud arguments. The device configuration determines frame rates. A receive-only capture on this robot on 2026-12-01 measured raw IMU at about **400 Hz** and AHRS attitude at about **200 Hz**, with median device timestamp intervals of 2.5 ms and 5 ms. `/imu` publishes at about 400 Hz and successive messages can share the latest attitude and its timestamp.
 
 The parser validates frame sizes, CRC, end markers, and attitude quaternions. No `/imu` is published before a valid AHRS or after its host-receive age exceeds the configured timeout. Gyro-only frames cannot refresh attitude freshness. The message stamp remains the latest valid AHRS **host receive time**, not device acquisition time; clock rollback invalidates the cache. Clock synchronization and buffered transport delay remain uncalibrated.
 

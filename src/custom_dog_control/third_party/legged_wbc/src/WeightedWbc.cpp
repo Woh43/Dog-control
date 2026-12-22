@@ -4,9 +4,11 @@
 
 #include "legged_wbc/WeightedWbc.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 #include <qpOASES.hpp>
 
 namespace legged {
@@ -255,10 +257,65 @@ Task WeightedWbc::formulateConstraints() {
          formulateNoContactMotionTask();
 }
 
+void WeightedWbc::setStopProbeLeg(std::optional<std::size_t> leg) {
+  if (leg && *leg >= info_.numThreeDofContacts) {
+    throw std::invalid_argument("invalid stop probe leg");
+  }
+  stopProbeLeg_ = leg;
+}
+
+void WeightedWbc::setContactNormalForceWeight(scalar_t weight) {
+  if (weight == -1.0) {
+    normalForceWeight_.reset();
+    return;
+  }
+  if (!std::isfinite(weight) || weight < 0.0) {
+    throw std::invalid_argument("wbc_contact_normal_force_weight must be -1 or finite and nonnegative");
+  }
+  normalForceWeight_ = weight;
+}
+
+void WeightedWbc::setSupportTorqueContinuity(const std::array<bool, 12>& support_joints,
+                                             const std::array<double, 12>& previous_ff, double weight) {
+  if (!std::isfinite(weight) || weight < 0. || weight > maxSupportTorqueContinuityWeight) {
+    throw std::invalid_argument("support torque continuity weight must be in [0, 10]");
+  }
+  continuity_weight_ = weight;
+  if (weight > 0.) {
+    continuity_joints_ = support_joints;
+    previous_ff_ = previous_ff;
+  }
+}
+
 Task WeightedWbc::formulateWeightedTasks(const vector_t& stateDesired, const vector_t& inputDesired, scalar_t period) {
-  return formulateSwingLegTask() * weightSwingLeg_ + formulateBaseAccelTask(stateDesired, inputDesired, period) * weightBaseAccel_ +
-         formulateContactForceTask(inputDesired) * weightContactForce_ +
-         formulateJointLimitSlackTask() * weightJointLimitSlack_;
+  auto forceTask = formulateContactForceTask(inputDesired) * weightContactForce_;
+  for (std::size_t i = 0; i < info_.numThreeDofContacts; ++i) {
+    if (!contactFlag_[i]) continue;
+    scalar_t weight = normalForceWeight_.value_or(weightContactForce_);
+    if (stopProbeLeg_ == i && contactMotionWeights_[i] < 1.0) {
+      constexpr scalar_t probeNormalWeight = 1.0;
+      weight = std::max({weight, weightContactForce_, probeNormalWeight});
+    }
+    if (weight == weightContactForce_) continue;
+    const Eigen::Index row = 3 * i + 2;
+    forceTask.a_(row, info_.generalizedCoordinatesNum + row) = weight;
+    forceTask.b_(row) = weight * inputDesired(row);
+  }
+  auto task = formulateSwingLegTask() * weightSwingLeg_ + formulateBaseAccelTask(stateDesired, inputDesired, period) * weightBaseAccel_ +
+              forceTask + formulateJointLimitSlackTask() * weightJointLimitSlack_;
+  if (continuity_weight_ > 0.) {
+    const auto count = std::count(continuity_joints_.begin(), continuity_joints_.end(), true);
+    Task continuity{matrix_t::Zero(count, numDecisionVars_), vector_t::Zero(count), matrix_t(), vector_t()};
+    Eigen::Index row = 0;
+    const Eigen::Index offset = numPhysicalDecisionVars_ - info_.actuatedDofNum;
+    for (std::size_t i = 0; i < continuity_joints_.size(); ++i) {
+      if (!continuity_joints_[i]) continue;
+      continuity.a_(row, offset + i) = continuity_weight_;
+      continuity.b_(row++) = continuity_weight_ * previous_ff_[i];
+    }
+    task = task + continuity;
+  }
+  return task;
 }
 
 void WeightedWbc::loadTasksSetting(const std::string& taskFile, bool verbose) {

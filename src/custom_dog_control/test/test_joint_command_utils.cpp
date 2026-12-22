@@ -2,11 +2,63 @@
 #include <limits>
 
 #include "custom_dog_control/control/JointCommandUtils.hpp"
+#include "custom_dog_control/control/TrotFeedforwardTransition.hpp"
 #include "custom_dog_control/hardware/ActuatorTypes.hpp"
 #include "custom_dog_control/hardware/Calibration.hpp"
 
 namespace custom_dog_control {
 namespace {
+
+TEST(TrotFeedforwardTransition, DirectExchangeKeepsLiveReferencesAndDamping) {
+  TrotFeedforwardTransition transition;
+  JointSample measured{};
+  std::array<double, kJointCount> limits;
+  limits.fill(23.7);
+  HybridJointCommand command{};
+  command.effort[2] = 12.;
+  transition.Apply(kTrotFrRlMode, .004, .012, measured, limits, command);
+  EXPECT_DOUBLE_EQ(command.effort[2], 12.);
+  for (int i = 1; i <= 3; ++i) {
+    command.effort[2] = 0.;
+    command.effort[5] = 12.;
+    command.velocity[2] = -i;
+    command.kd[2] = 2.2;
+    command.position[5] = .01 * i;
+    command.kp[5] = 50.;
+    transition.Apply(kTrotFlRrMode, .004, .012, measured, limits, command);
+    EXPECT_NEAR(command.effort[2], 12. - 4. * i, 1e-12);
+    EXPECT_NEAR(command.effort[5], 4. * i, 1e-12);
+    EXPECT_NEAR(EquivalentEffort(command, measured, 2), 12. - 6.2 * i, 1e-12);
+    EXPECT_NEAR(EquivalentEffort(command, measured, 5), 4.5 * i, 1e-12);
+  }
+  command.effort[5] = 3.;
+  transition.Apply(kTrotFlRrMode, .004, .012, measured, limits, command);
+  EXPECT_DOUBLE_EQ(command.effort[5], 3.);
+}
+
+TEST(TrotFeedforwardTransition, DiscardsHistoryOnStanceResetGapOrInsufficientTorqueMargin) {
+  TrotFeedforwardTransition transition;
+  JointSample measured{};
+  std::array<double, kJointCount> limits;
+  limits.fill(20.);
+  HybridJointCommand old{}, next{};
+  old.effort.fill(15.);
+  for (int scenario = 0; scenario < 5; ++scenario) {
+    transition.Reset();
+    auto previous = old;
+    transition.Apply(kTrotFrRlMode, .004, .012, measured, limits, previous);
+    next = {};
+    if (scenario == 0) transition.Reset();
+    if (scenario == 1) transition.Apply(kStanceMode, .004, .012, measured, limits, previous);
+    if (scenario == 2) {
+      next.kd.back() = 2.;
+      next.velocity.back() = 6.;  // New total is 12 Nm. Blending would request 22 Nm.
+    }
+    transition.Apply(kTrotFlRrMode, scenario == 3 ? .018 : .004,
+                     scenario == 4 ? 0. : .012, measured, limits, next);
+    for (auto ff : next.effort) EXPECT_DOUBLE_EQ(ff, 0.);
+  }
+}
 
 TEST(JointCommand, FinalOutputClampsCombinedTorqueAndRejectsInvalidFeedback) {
   JointSample measured;

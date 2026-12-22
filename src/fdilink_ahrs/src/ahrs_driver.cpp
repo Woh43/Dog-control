@@ -70,6 +70,7 @@ ahrsBringup::ahrsBringup()
   //pravite_nh.param("baud", serial_baud_, 115200);
   
   // 发布器统一在启动时创建，后续 processLoop 只负责填消息和发布。
+  timing_pub_ = create_publisher<std_msgs::msg::Int64MultiArray>("/imu/timing", rclcpp::SensorDataQoS());
   imu_pub_ = create_publisher<sensor_msgs::msg::Imu>(imu_topic.c_str(), 10);
   gps_pub_ = create_publisher<sensor_msgs::msg::NavSatFix>(gps_topic.c_str(), 10);
 
@@ -136,6 +137,7 @@ void ahrsBringup::processLoop()  // 数据处理过程
   Eigen::Quaterniond valid_orientation = Eigen::Quaterniond::Identity();
   std::chrono::steady_clock::time_point orientation_received;
   rclcpp::Time orientation_received_ros(0, 0, get_clock()->get_clock_type());
+  int64_t orientation_device_us = 0;
   bool have_orientation = false;
   while (rclcpp::ok())
   {
@@ -425,6 +427,7 @@ void ahrsBringup::processLoop()  // 数据处理过程
       valid_orientation = candidate.normalized();
       orientation_received = std::chrono::steady_clock::now();
       orientation_received_ros = receipt_stamp;
+      orientation_device_us = ahrs_frame_.frame.data.data_pack.Timestamp;
       have_orientation = true;
     }
     else if (head_type[0] == TYPE_INSGPS)
@@ -501,6 +504,7 @@ void ahrsBringup::processLoop()  // 数据处理过程
 
     if (head_type[0] == TYPE_IMU)
     {
+      const auto imu_receipt = now();
       const double orientation_age = std::chrono::duration<double>(
           std::chrono::steady_clock::now() - orientation_received).count();
       if (!have_orientation || orientation_age > orientation_timeout) {
@@ -565,6 +569,15 @@ void ahrsBringup::processLoop()  // 数据处理过程
         imu_data.linear_acceleration.z = -imu_frame_.frame.data.data_pack.accelerometer_z;
       }
       imu_pub_->publish(imu_data);
+      if (timing_pub_->get_subscription_count() > 0) {
+        // Unsynchronised device clocks in us, ROS host clocks in ns. The
+        // cached AHRS receipt is the join key with the controller cycle trace.
+        std_msgs::msg::Int64MultiArray timing;
+        const int64_t imu_device_us = imu_frame_.frame.data.data_pack.Timestamp;
+        timing.data = {imu_device_us, orientation_device_us, imu_receipt.nanoseconds(),
+                       orientation_received_ros.nanoseconds(), publish_time.nanoseconds()};
+        timing_pub_->publish(timing);
+      }
 }
     // AHRS 数据主要用于调试姿态角和磁航向。
     else if (head_type[0] == TYPE_AHRS)

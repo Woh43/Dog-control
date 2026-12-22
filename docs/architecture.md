@@ -65,6 +65,7 @@ PASSIVE -- START --> CALIBRATION -- 完成 --> PASSIVE
 PASSIVE -- LT+A，已标定 --> STAND_UP --> MPC_STANCE
                                       ↕ LT+X/速度/新策略
                                    MPC_TROT
+真机手动 LT+B --> 停稳后 LIE_DOWN --> 到位卸力 --> PASSIVE
 故障/LT+Y --> FAULT -- LT+B --> PASSIVE（重新标定）
 ```
 
@@ -87,7 +88,7 @@ FAULT 锁存后需 PASSIVE 确认复位，真机需重新标定。
 | `config/real_controller.yaml` | 硬件接口、时钟、被动输出与限位容差差异 |
 | `config/nmpc/task.info` | NMPC 代价、约束、WBC 设置 |
 | `include/.../control/ControlTypes.hpp` | 固定关节/足端顺序、Trot 周期与切换阈值 |
-| `config/nmpc/gait.info` | 参考步态配置；当前运行时周期由 C++ 固定常量决定 |
+| `config/nmpc/gait.info` | 对角步态参考模板。运行时读取 `controllers.yaml` 的 `trot_period_s` 和 `trot_double_support_s`，默认每腿支撑和摆动各 0.20 s |
 | `config/dependencies.lock.yaml` | 第三方版本 |
 
 ## 模型与标定约定
@@ -149,8 +150,7 @@ Gazebo 中看到的趴姿是碰撞和重力稳定后的生成姿态，髋关节�
 | `/joy` | `sensor_msgs/msg/Joy` | 手柄状态和速度输入 |
 | `/cmd_vel` | `geometry_msgs/msg/Twist` | 上层速度指令 |
 
-非零手柄速度有效时优先于 `/cmd_vel`，两者共用速度和加速度限幅器；仅按模式键且摇杆
-保持零位时，不会遮蔽 `/cmd_vel`。
+非零手柄速度有效时优先于 `/cmd_vel`。仅按模式键且摇杆保持零位时，`/cmd_vel` 仍可生效。手柄前推越过 8% 死区后，默认请求 0.30–1.0 m/s。起步下限只作用于有效的前推请求，回中制动、倒车、组合速度预算和保护减速均可低于该值。
 
 ### 输出
 

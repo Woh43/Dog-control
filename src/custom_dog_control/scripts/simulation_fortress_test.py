@@ -39,10 +39,10 @@ LEGACY_JOY_DEADBAND = 0.08  # LegacyJoystickAxis in JoystickMapping.hpp
 def legacy_test_speed(requested, preferred, limits):
     """Pick a representable default, while preserving an explicit test command."""
     if requested is None:
-        requested = max(preferred, *(LEGACY_JOY_DEADBAND * limit for limit in limits))
-    if not all(LEGACY_JOY_DEADBAND * limit <= requested <= limit for limit in limits):
+        requested = preferred
+    if not all(0.0 < requested <= limit for limit in limits):
         raise ValueError(f"{requested:g} cannot be commanded with the active legacy "
-                         f"Joy limits {limits} and {LEGACY_JOY_DEADBAND:.0%} deadband")
+                         f"Joy limits {limits}")
     return requested
 
 
@@ -86,6 +86,8 @@ class FortressAcceptance(Node):
         self.last_imu_wall = 0.0
         self.simulation_verified = False
         self.joy_limits = None
+        self.joy_reverse_limit = None
+        self.joy_forward_min = 0.0
         self.motion_guard = PhysicsMotionGuard(args)
         self.mode_history = []
         self.phases = []
@@ -174,13 +176,14 @@ class FortressAcceptance(Node):
         try:
             if not client.wait_for_service(timeout_sec=self.args.telemetry_timeout):
                 raise RuntimeError("controller parameter service unavailable")
-            keys = ["velocity_limit_x", "velocity_limit_y", "velocity_limit_yaw"]
+            keys = ["velocity_limit_x", "velocity_limit_y", "velocity_limit_yaw",
+                    "velocity_limit_x_reverse", "joystick_min_forward_m_s"]
             future = client.call_async(GetParameters.Request(names=keys + ["legacy_joy_layout"]))
             rclpy.spin_until_future_complete(self, future, timeout_sec=self.args.telemetry_timeout)
             if not future.done() or future.result() is None:
                 raise RuntimeError("could not read the controller's legacy Joy limits")
             values = future.result().values
-            if len(values) != 4 or not values[3].bool_value:
+            if len(values) != 6 or not values[5].bool_value:
                 raise RuntimeError("legacy Joy test requires legacy_joy_layout:=true")
             limits = tuple(value.double_value for value in values[:3])
             if not all(math.isfinite(value) and value > 0 for value in limits):
@@ -190,15 +193,35 @@ class FortressAcceptance(Node):
                 if expected is not None and not math.isclose(expected, limit):
                     raise ValueError(f"expected Joy limit {axis}={expected:g}, controller uses {limit:g}")
             self.joy_limits = limits
+            self.joy_reverse_limit = values[3].double_value
+            self.joy_forward_min = values[4].double_value
+            if not 0.0 <= self.joy_forward_min <= limits[0]:
+                raise ValueError(f"invalid active controller forward minimum: {self.joy_forward_min}")
+            if not math.isfinite(self.joy_reverse_limit) or self.joy_reverse_limit < 0.0:
+                raise ValueError(f"invalid active controller reverse limit: {self.joy_reverse_limit}")
         finally:
             self.destroy_client(client)
 
     def publish_legacy_joy(self, vx, vy, yaw, button):
-        normalized = tuple(-speed / limit for speed, limit in zip((vx, vy, yaw), self.joy_limits))
-        if any(abs(value) > 1.000001 or 0 < abs(value) < LEGACY_JOY_DEADBAND for value in normalized):
-            raise ValueError(f"command {(vx, vy, yaw)} exceeds the active Joy range or falls in its deadband")
+        limits = self.joy_limits
+        if vx < 0.0:
+            if self.joy_reverse_limit == 0.0:
+                raise ValueError("active controller does not allow reverse motion")
+            limits = (self.joy_reverse_limit, *limits[1:])
+        normalized = tuple(-speed / limit for speed, limit in zip((vx, vy, yaw), limits))
+        if vx > 0.0 and self.joy_forward_min > 0.0:
+            if not self.joy_forward_min <= vx <= limits[0]:
+                raise ValueError(f"forward speed {vx:g} outside Joy range [{self.joy_forward_min:g}, {limits[0]:g}]")
+            span = limits[0] - self.joy_forward_min
+            # A zero axis is neutral. Clear the deadband even after Joy float32 conversion.
+            u = max(1e-6, (vx - self.joy_forward_min) / span) if span else 1.0
+            normalized = (-u, *normalized[1:])
+        if any(abs(value) > 1.000001 for value in normalized):
+            raise ValueError(f"command {(vx, vy, yaw)} exceeds the active Joy range")
+        axes = tuple(math.copysign(LEGACY_JOY_DEADBAND + (1.0 - LEGACY_JOY_DEADBAND) * abs(value),
+                                  value) if value else 0.0 for value in normalized)
         joy = Joy()
-        joy.axes = [normalized[2], normalized[0], -1.0, normalized[1], 0.0, -1.0]
+        joy.axes = [axes[2], axes[0], -1.0, axes[1], 0.0, -1.0]
         joy.buttons = [0] * 10
         if button is not None:
             joy.buttons[button] = 1
@@ -334,8 +357,9 @@ class FortressAcceptance(Node):
         if result["invalid_wbc_samples"]:
             raise RuntimeError(name + ": WBC produced invalid outputs")
         if mode == "MPC_TROT":
-            if result["forward_displacement_m"] < max(0.08, speed * duration * 0.4):
-                raise RuntimeError(name + ": commanded forward motion did not produce sufficient physics displacement")
+            commanded_displacement = math.copysign(1.0, speed) * result["forward_displacement_m"]
+            if commanded_displacement < max(0.08, abs(speed) * duration * 0.4):
+                raise RuntimeError(name + ": insufficient physics displacement in the commanded direction")
             if not {6, 9}.issubset(result["policy_modes"]):
                 raise RuntimeError(name + ": both diagonal Trot contact plans were not observed")
             if abs(result["lateral_displacement_m"]) > 0.30 or abs(result["yaw_drift_rad"]) > 0.35:
@@ -356,7 +380,7 @@ def main():
     parser.add_argument("--wall-factor", type=float, default=25.0)
     parser.add_argument("--telemetry-timeout", type=float, default=5.0)
     parser.add_argument("--speed", type=float,
-                        help="Forward speed in m/s; default 0.05 or the smallest higher legacy Joy speed")
+                        help="Signed longitudinal speed in m/s, default +0.05 or the active Joy minimum")
     parser.add_argument("--walk-duration", type=float, default=10.0)
     parser.add_argument("--resume-duration", type=float, default=6.0)
     parser.add_argument("--min-height", type=float, default=0.18)
@@ -370,8 +394,10 @@ def main():
                 args.overspeed_duration, args.reverse_speed_threshold, args.reverse_duration)
     if not all(math.isfinite(value) and value > 0 for value in positive) or args.min_height >= args.max_height:
         parser.error("timeouts/limits must be finite positive values, with min-height < max-height")
-    if (args.speed is not None and not 0.04 < args.speed <= 0.15) or min(args.walk_duration, args.resume_duration) < 2.0:
-        parser.error("speed must be in (0.04,0.15] and movement phases at least 2 simulation seconds")
+    max_forward = 0.30 if args.legacy_joy else 0.15
+    if ((args.speed is not None and not (0.02 < args.speed <= max_forward or -0.15 <= args.speed < -0.02))
+            or min(args.walk_duration, args.resume_duration) < 2.0):
+        parser.error(f"speed must be in [-0.15,-0.02) or (0.02,{max_forward}] and movement phases at least 2 s")
     rclpy.init(args=[])
     node = FortressAcceptance(args)
     report = {
@@ -386,13 +412,19 @@ def main():
     try:
         node.wait_ready()
         if args.legacy_joy:
-            args.speed = legacy_test_speed(args.speed, 0.05, node.joy_limits[:1])
-            if args.speed > 0.15:
-                raise ValueError("active Joy deadband exceeds the 0.15 m/s forward test range")
+            requested_speed = max(0.05, node.joy_forward_min) if args.speed is None else args.speed
+            if requested_speed > 0 and not node.joy_forward_min <= requested_speed <= max_forward:
+                raise ValueError("forward speed outside the active Joy range for this test")
+            limit = node.joy_reverse_limit if requested_speed < 0.0 else node.joy_limits[0]
+            args.speed = math.copysign(
+                legacy_test_speed(abs(requested_speed), 0.05, (limit,)), requested_speed)
         elif args.speed is None:
             args.speed = 0.05
+        direction = "forward" if args.speed > 0.0 else "reverse"
         report["settings"]["speed"] = args.speed
         report["active_legacy_joy_limits_x_y_yaw"] = node.joy_limits
+        report["active_legacy_joy_reverse_limit_mps"] = node.joy_reverse_limit
+        report["active_legacy_joy_forward_min_mps"] = node.joy_forward_min
         report["simulation_preflight_passed"] = True
         if args.legacy_joy:
             start = node.seconds()
@@ -412,7 +444,7 @@ def main():
         node.hold("initial_stance", 3.0, "MPC_STANCE")
         node.wait_mode("MPC_TROT", 6.0, speed=args.speed,
                        button=2 if args.legacy_joy else None)
-        node.hold("first_forward_trot", args.walk_duration, "MPC_TROT", speed=args.speed)
+        node.hold(f"first_{direction}_trot", args.walk_duration, "MPC_TROT", speed=args.speed)
         node.wait_mode("MPC_STANCE", 8.0)
         node.hold("automatic_zero_speed_stop", 2.0, "MPC_STANCE")
         if node.latest.get("trot_enabled") != "true":
@@ -426,7 +458,7 @@ def main():
         node.hold("final_zero_speed_stance", 2.0, "MPC_STANCE")
         report["passed"] = True
         code = 0
-        print("PASS: physics stand-up, forward Trot, automatic stop/resume and explicit A disarm", flush=True)
+        print(f"PASS: physics stand-up, {direction} Trot, automatic stop/resume and explicit A disarm", flush=True)
     except (RuntimeError, ValueError) as error:
         report["error"] = str(error)
         print("FAIL: " + str(error), file=sys.stderr, flush=True)

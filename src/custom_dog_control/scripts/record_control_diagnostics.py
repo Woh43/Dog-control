@@ -160,6 +160,7 @@ class ModeNotices:
                         'PASSIVE': '控制器进入 PASSIVE（被动）。',
                         'CALIBRATION': '控制器进入标定流程。',
                         'STAND_UP': '控制器正在执行起身流程。',
+                        'LIE_DOWN': '控制器正在用 PD 回到 START 趴姿。',
                         'MPC_STANCE': '控制器进入站立控制模式。',
                         'MPC_TROT': '控制器进入 Trot 控制模式。',
                     }

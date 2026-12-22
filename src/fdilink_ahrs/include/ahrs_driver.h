@@ -5,6 +5,7 @@
 #include <inttypes.h>
 #include <memory>
 #include <rclcpp/rclcpp.hpp>
+#include <std_msgs/msg/int64_multi_array.hpp>
 #include <tf2_ros/transform_broadcaster.h>
 #include <iostream>
 #include <unistd.h>
@@ -93,6 +94,7 @@ private:
 
   // 所有对外发布器在构造时一次性创建。
   rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr  imu_pub_;
+  rclcpp::Publisher<std_msgs::msg::Int64MultiArray>::SharedPtr timing_pub_;
   rclcpp::Publisher<geometry_msgs::msg::Pose2D>::SharedPtr mag_pose_pub_;
 
   rclcpp::Publisher<sensor_msgs::msg::NavSatFix>::SharedPtr gps_pub_;

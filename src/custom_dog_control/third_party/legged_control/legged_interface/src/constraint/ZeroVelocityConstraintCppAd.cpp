@@ -38,9 +38,14 @@ namespace legged_robot {
 ZeroVelocityConstraintCppAd::ZeroVelocityConstraintCppAd(const SwitchedModelReferenceManager& referenceManager,
                                                          const EndEffectorKinematics<scalar_t>& endEffectorKinematics,
                                                          size_t contactPointIndex, EndEffectorLinearConstraint::Config config)
+    : ZeroVelocityConstraintCppAd(referenceManager, &endEffectorKinematics, contactPointIndex, std::move(config)) {}
+
+ZeroVelocityConstraintCppAd::ZeroVelocityConstraintCppAd(const SwitchedModelReferenceManager& referenceManager,
+                                                         const EndEffectorKinematics<scalar_t>* endEffectorKinematics,
+                                                         size_t contactPointIndex, EndEffectorLinearConstraint::Config config)
     : StateInputConstraint(ConstraintOrder::Linear),
       referenceManagerPtr_(&referenceManager),
-      eeLinearConstraintPtr_(new EndEffectorLinearConstraint(endEffectorKinematics, 3, std::move(config))),
+      eeLinearConstraintPtr_(new EndEffectorLinearConstraint(endEffectorKinematics, contactPointIndex, 3, std::move(config))),
       contactPointIndex_(contactPointIndex) {}
 
 /******************************************************************************************************/

@@ -51,9 +51,16 @@ nmpc_wbc_controller:
     mpc_frequency_hz: 50.0
     # NMPC 的 SQP 求解线程数；Fortress launch 可覆盖。频率与线程数都不保证板载实时性能。
     mpc_solver_threads: 2
-    # 完整对角 Trot 周期，单位 s；当前无四足支撑重叠，每组对角腿摆动约 0.20 s。
+    # SQP 支撑足摩擦锥松弛障碍代价，mu 和 delta 从所选 task.info 读取。
+    mpc_use_friction_cone_cost: true
+    # 完整对角 Trot 周期，单位 s。默认每腿支撑 0.20 s、摆动 0.20 s。
     # 实际步态由后端按此参数生成；config/nmpc/gait.info 不控制当前速度链路的周期。
     trot_period_s: 0.40
+    # 无四足重叠时新对角须直接承重。仅有重叠的试验配置启用新支撑力斜坡。
+    trot_double_support_s: 0.0
+    wbc_contact_force_ramp_s: 0.0
+    # 仅连续 Trot 直接切换对角腿时过渡前馈力矩。0 关闭，单位 s。保留当前 q、dq 和 PD。
+    trot_feedforward_transition_s: 0.012
     # 仿真策略最大年龄＝此周期数/mpc_frequency_hz，当前 0.040 s；真机固定两周期，不读此项。
     simulation_policy_timeout_cycles: 2.0
     # /cmd_vel 最大有效年龄，单位 s；超时后目标归零，再按加速度限制减速。
@@ -61,7 +68,7 @@ nmpc_wbc_controller:
     # 手柄速度与模式请求最大有效年龄，单位 s；有偏转且新鲜的手柄速度优先于 /cmd_vel。
     joy_timeout_s: 0.30
     # NMPC 的 vx/vy 参考最多领先同向估计速度的幅值，单位 m/s；减速和零指令直接通过。
-    # 与按时间限制速度变化的 acceleration_limit_xy 分属两道限制。
+    # 手柄主动前进允许达到 joystick_min_forward_m_s，超过该起步值后仍受此上限约束。
     max_reference_lead_xy_m_s: 0.20
     # NMPC 偏航角速度参考相对同向估计角速度的领先上限，单位 rad/s。
     max_reference_lead_yaw_rad_s: 0.40
@@ -69,6 +76,19 @@ nmpc_wbc_controller:
     trot_entry_dwell_s: 0.15
     # 满足停车条件后需持续的时间，单位 s；随后还须等新策略确认四足支撑，才退出 Trot。
     trot_exit_dwell_s: 0.30
+    # 启停使用绝对速度门槛，平移按单轴 m/s，偏航按 rad/s。两组门槛均要求退出值小于进入值。
+    trot_entry_speed_m_s: 0.02
+    trot_exit_speed_m_s: 0.01
+    trot_entry_yaw_rate_rad_s: 0.05
+    trot_exit_yaw_rate_rad_s: 0.025
+    # 停步交接与高度恢复可分别做闭环对照。
+    stop_contact_transfer: false
+    stop_height_recovery: false
+    # 竖向预算只限制反馈相对名义力的质心加速度改变量。正值自动启用力参考投影，0 关闭预算。
+    wbc_limit_trot_contact_reference: false
+    # 闭环对照选项。四足重叠支撑卸载前预估高度，附加竖向任务上限沿用行走恢复的 1 m/s²。
+    wbc_anticipate_trot_height: false
+    wbc_max_contact_force_feedback_az_mps2: 0.0
     # 起身位置插值时间，单位 s；从进入起身时的实测关节角平滑过渡到 stand_up_joint_positions。
     # 以下 Kp/Kd 均为关节输出侧增益：Kp 单位 N·m/rad，Kd 单位 N·m·s/rad；会经过采样力矩预算缩放。
     # 小腿含额外固定 2:1 传动；这里不是电机转子侧增益。起身阶段 FF=0，依靠位置 PD 执行。
@@ -109,7 +129,7 @@ nmpc_wbc_controller:
     # MPC_STANCE/TROT 十二关节共同使用的 Kd，单位 N·m·s/rad。
     wbc_joint_damping: 2.2
     # 关节速度目标的变化率上限，单位 rad/s²；同一整形后 dq 供 WBC 和电机 PD 使用。
-    # 默认路径仅整形 dq，q 仍来自策略并受安全投影，不保证整形后的 dq 是 q 的严格时间导数。
+    # 该限幅在摆腿水平轨迹修正后单独约束 dq，触发时 dq 可能偏离 q 的严格时间导数。
     wbc_joint_velocity_acceleration_limit: 400.0
     # WBC 机身高度任务额外修正的绝对值上限，单位 m/s²；修正为
     # 限幅后的 Kpz×(nominal_height_m−策略高度)，仅加到机身垂直任务，不平移足端参考。
@@ -136,6 +156,14 @@ nmpc_wbc_controller:
     wbc_nominal_joint_reference: false
     # 实验性将 QP 关节加速度变量耦合到机身质心动量率任务；false 保留由 dq 差分形成的原任务。
     wbc_use_joint_acceleration_decision: false
+    # 同一对角的已承重阶段，约束内对支撑关节前馈变化增加软代价。0 关闭，按 4 ms 归一化。
+    wbc_support_torque_continuity_weight: 0.0
+    # 对角摆动小腿向预测限位运动时，在 70 ms 窗口整形 WBC 和电机共用的 q/dq。
+    wbc_swing_calf_brake: false
+    # 在抬腿和计划落地之间平滑水平参考，保留 NMPC 的垂直轨迹。
+    smooth_swing_xy: true
+    # 起身交接完成和停车四足确认后，静稳时跟踪前后重心偏差。
+    stance_recenter: true
     # 运动髋外展目标角绝对值上限，单位 rad；在 URDF 关节范围内再取交集。
     locomotion_max_hip_angle_rad: 0.65
     # 运动 q 参考相对 URDF 上下限向内收缩的裕量，单位 rad；越界目标会投影，且对应 dq 置零。
@@ -160,34 +188,42 @@ nmpc_wbc_controller:
     simulation_passive_leg_kp: 60.0
     # 仿真趴姿保持的十二关节 Kd，单位 N·m·s/rad。
     simulation_passive_kd: 0.35
-    # 真机与仿真共用的机身前后速度指令上限，单位 m/s。
+    # 真机与仿真共用的机身前进和倒车速度指令上限，单位 m/s。
     velocity_limit_x: 1.0
+    # 手柄前推越过 8% 死区即从此值起步。回中制动、倒车和 /cmd_vel 不设正向下限。
+    joystick_min_forward_m_s: 0.30
+    velocity_limit_x_reverse: 0.10
     # 指令机身左右速度绝对值上限，单位 m/s；REP-103 规定 y 正方向向左。
     velocity_limit_y: 0.6
     # 指令偏航角速度绝对值上限，单位 rad/s；它们限制命令，不等于实测超速保护阈值。
     velocity_limit_yaw: 3.0
     # 对 vx、vy 分别限制的指令变化率，单位 m/s²；超时停车同样经过此斜坡。
     acceleration_limit_xy: 0.2
+    # 倒车方向增加速度幅值时的独立斜率，单位 m/s²。
+    acceleration_limit_x_reverse: 0.12
     # 偏航角速度指令变化率上限，单位 rad/s²。
     acceleration_limit_yaw: 1.0
+    # 手柄减速从最近提交 NMPC 的参考开始。0 对该轴沿用对称斜坡。
+    joystick_deceleration_xy: 0.4
+    joystick_deceleration_yaw: 1.5
     # 关节实测角越过 URDF 边界的保护容差，单位 rad；不是允许目标越界。
     # 仿真折叠腿展开时允许少量接触穿透误差；真机覆盖为 0.005 rad。
     joint_limit_tolerance_rad: 0.035
     # 运行 NMPC 的名义关节姿态参考，单位 rad；顺序固定 FR、FL、RR、RL，每腿依次髋外展、大腿、小腿。
     # URDF 逆运动学名义构型：髋角 0，足心相对 base 的 z=0.026−0.34=−0.314 m，
-    # x≈±0.185 m、自然横向偏置 y≈±0.13915 m；后端按关节名映射到模型顺序。
+    # 四足相对大腿转轴后移 20 mm，前后 x 分别为 0.165、−0.205 m，y 为 ±0.13915 m。
     nominal_joint_positions:
-      [0.0, 0.715734334765, -1.454491403759,
-       0.0, 0.715734334765, -1.454491403759,
-       0.0, 0.715734334765, -1.454491403759,
-       0.0, 0.715734334765, -1.454491403759]
+      [0.0, 0.777080571972, -1.449935570827,
+       0.0, 0.777080571972, -1.449935570827,
+       0.0, 0.777080571972, -1.449935570827,
+       0.0, 0.777080571972, -1.449935570827]
     # 起身 PD 直接以名义站姿角为目标，单位 rad，顺序同上。
     # 承重力矩由位置误差产生；交接判定和混合起点也使用这组角度。自定义配置可省略此项以继承名义角。
     stand_up_joint_positions:
-      [0.0, 0.715734334765, -1.454491403759,
-       0.0, 0.715734334765, -1.454491403759,
-       0.0, 0.715734334765, -1.454491403759,
-       0.0, 0.715734334765, -1.454491403759]
+      [0.0, 0.777080571972, -1.449935570827,
+       0.0, 0.777080571972, -1.449935570827,
+       0.0, 0.777080571972, -1.449935570827,
+       0.0, 0.777080571972, -1.449935570827]
     # 仿真碰撞沉降后的趴姿保持角，单位 rad，顺序同上。
     # 真机 START 标定会独立把实际趴姿映射到逻辑关节坐标，并不使用此仿真髋角作为真机标定角。
     passive_joint_positions:

@@ -1163,10 +1163,11 @@ class UnitreeStartupAlignment : public UnitreeMotionGate {
     ASSERT_DOUBLE_EQ(State("custom_dog/calibrated"), 0.0);
     ASSERT_DOUBLE_EQ(State("custom_dog/motion_enabled"), 0.0);
   }
-  void ExpectLegacyProfile(bool calf_enabled) {
+  void ExpectAlignmentProfile(bool calf_enabled) {
     const DriveParameters drive;
-    const std::array<std::array<float, 3>, 4> legacy = {{{0.95F, 0.63F, -1.52F},
-        {-0.95F, -0.63F, 1.52F}, {-0.95F, 0.63F, -1.52F}, {0.95F, -0.63F, 1.52F}}};
+    // Joint-side magnitudes with rotor signs, in FR, FL, RR, RL order.
+    const std::array<std::array<float, 3>, 4> rotor_sign_effort = {{{0.95F, 0.63F, 1.52F},
+        {-0.95F, -0.63F, -1.52F}, {-0.95F, 0.63F, 1.52F}, {0.95F, -0.63F, -1.52F}}};
     const auto packets = motors_.packets();
     for (std::size_t i = 0; i < kJointCount; ++i) {
       const auto joint = i % kJointsPerLeg;
@@ -1176,13 +1177,13 @@ class UnitreeStartupAlignment : public UnitreeMotionGate {
       expected.mode = 1;
       expected.id = joint;
       expected.q = expected.dq = expected.kp = expected.kd = 0.0F;
-      expected.tau = (joint == 2 && !calf_enabled) ? 0.0F : legacy[i / 3][joint] / gear;
+      expected.tau = (joint == 2 && !calf_enabled) ? 0.0F : rotor_sign_effort[i / 3][joint] / gear;
       expected.hex_len = 17;
       std::memset(expected.get_motor_send_data(), 0, 17);
       expected.modify_data(&expected);
       MotorPtys::Packet bytes;
       std::copy_n(expected.get_motor_send_data(), bytes.size(), bytes.begin());
-      EXPECT_EQ(packets[i], bytes) << "legacy rotor command differs for " << kJointNames[i];
+      EXPECT_EQ(packets[i], bytes) << "alignment rotor command differs for " << kJointNames[i];
     }
   }
 };
@@ -1211,13 +1212,13 @@ TEST_F(UnitreeStartupAlignment, ExternalUncalibratedCommandsCannotBypassTheFixed
   ASSERT_EQ(Write(), hardware_interface::return_type::OK);
   ASSERT_EQ(Read(), hardware_interface::return_type::OK);
   ASSERT_DOUBLE_EQ(State("custom_dog/startup_alignment"), 2.0);
-  ExpectLegacyProfile(false);
+  ExpectAlignmentProfile(false);
   EXPECT_DOUBLE_EQ(State("custom_dog/calibrated"), 0.0);
 }
 
-TEST_F(UnitreeStartupAlignment, AllPhasesKeepLegacyBytesAndCalibrationWaitsForCompletion) {
+TEST_F(UnitreeStartupAlignment, CalvesExtendOnlyInSecondPhaseAndCalibrationWaitsForRelease) {
   BeginAlignment();
-  ExpectLegacyProfile(false);
+  ExpectAlignmentProfile(false);
   Set("custom_dog/calibrate", 1.0);  // Held early request must not be applied on the finishing cycle.
   bool saw_all = false, saw_release = false;
   const auto deadline = std::chrono::steady_clock::now() + 1500ms;
@@ -1227,8 +1228,8 @@ TEST_F(UnitreeStartupAlignment, AllPhasesKeepLegacyBytesAndCalibrationWaitsForCo
     ASSERT_EQ(Read(), hardware_interface::return_type::OK);
     const auto stage = State("custom_dog/startup_alignment");
     ASSERT_NE(stage, 6.0);
-    if (stage == 2.0) ExpectLegacyProfile(false);
-    if (stage == 3.0) { saw_all = true; ExpectLegacyProfile(true); }
+    if (stage == 2.0) ExpectAlignmentProfile(false);
+    if (stage == 3.0) { saw_all = true; ExpectAlignmentProfile(true); }
     if (stage == 4.0) { saw_release = true; ExpectDisabled(); }
     EXPECT_DOUBLE_EQ(State("custom_dog/calibrated"), 0.0);
     EXPECT_DOUBLE_EQ(State("custom_dog/motion_enabled"), 0.0);
@@ -1252,7 +1253,7 @@ class UnitreeStartupAbort : public UnitreeStartupAlignment,
 
 TEST_P(UnitreeStartupAbort, AbortStopsEveryLegAndCannotRetryOrCalibrate) {
   BeginAlignment();
-  ExpectLegacyProfile(false);
+  ExpectAlignmentProfile(false);
   motors_.ClearHistory();
   switch (GetParam()) {
     case AlignmentAbortCause::CRC: motors_.CorruptReplyFor(0); break;
@@ -1323,7 +1324,7 @@ class UnitreeParallelStartupAlignment : public UnitreeStartupAlignment {
 
 TEST_F(UnitreeParallelStartupAlignment, AnyWorkerCrcFailureCancelsAndStopsAllFourLegs) {
   BeginAlignment();
-  ExpectLegacyProfile(false);
+  ExpectAlignmentProfile(false);
   motors_.CorruptReplyFor(0);
   ASSERT_EQ(Read(), hardware_interface::return_type::OK);
   EXPECT_DOUBLE_EQ(State("custom_dog/startup_alignment"), 6.0);

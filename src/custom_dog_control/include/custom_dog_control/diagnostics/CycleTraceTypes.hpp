@@ -50,7 +50,14 @@ struct ControllerCycleRecord {
   std::array<double, kJointCount> qp_torque{}, qp_pd_nominal{}, qp_pd_lower{}, qp_pd_upper{};
   std::array<double, kJointCount> output_p{}, output_d{}, output_total{};
   std::array<double, 3> base_position{}, base_velocity{}, base_euler_zyx{};
+  // Appended to the 3240-byte layout, all world vertical model forces in newtons.
+  std::array<double, kLegCount> nominal_fz_n = kUnrecordedContactNormalForce;
+  std::array<double, kLegCount> evaluated_fz_n = kUnrecordedContactNormalForce;
+  std::array<double, kLegCount> wbc_reference_fz_n = kUnrecordedContactNormalForce;
+  std::array<double, kLegCount> wbc_qp_fz_n = kUnrecordedContactNormalForce;
+  double contact_feedback_scale = std::numeric_limits<double>::quiet_NaN();
 };
+static_assert(sizeof(ControllerCycleRecord) == 3376);
 
 // Motor flags: 1 attempted, 2 received, 4 decode attempted, 8 decoded,
 // 16 SDK correct, 32 ID match, 64 mode match, 128 finite,

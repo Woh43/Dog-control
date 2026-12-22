@@ -8,13 +8,13 @@ This workspace maintains the basic NMPC + WBC velocity-control chain. Developmen
 | --- | --- |
 | [custom_dog_control](custom_dog_control/README.md) | State estimation, OCS2 NMPC, Weighted WBC, state machine, ros2_control hardware, Fortress simulation, and tests |
 | [custom_dog_description](custom_dog_description/README_EN.md) | Complete local 15.15 kg model, three URDFs, 17 STLs, battery correction, and provenance |
-| [fdilink_ahrs](fdilink_ahrs/README.md) | Serial IMU driver; this robot's device currently outputs approximately 100 Hz, not a fixed driver cap |
+| [fdilink_ahrs](fdilink_ahrs/README.md) | Serial IMU driver. On 2026-12-01 this robot produced raw IMU at about 400 Hz and AHRS attitude at about 200 Hz |
 | [serial_ros2](serial_ros2/README.md) | ROS package `serial`, used by the IMU driver, not the motor interface |
 | `unitree_guide` | Historical reference excluded from current colcon builds by `COLCON_IGNORE` |
 
 The active motor entry is [custom_dog_control/src/hardware/IOSDK.cpp](custom_dog_control/src/hardware/IOSDK.cpp), using the Unitree SDK. Total hip/thigh ratios are 6.33 and the calf ratio is 12.66. `third_party/legged_control`, `legged_wbc`, and qpOASES compile with the control package; the independent OCS2 underlay resides in [external/ocs2_ws](../external/README.md). Sources and revisions are recorded in the [dependency lock file](custom_dog_control/config/dependencies.lock.yaml).
 
-Shared defaults are 250 Hz main control/WBC, 50 Hz NMPC, a 0.40 s gait cycle, 0.10 m planned clearance, and 0.34 m nominal height. The [controller parameter table](custom_dog_control/README.md) lists the joint gains by operating mode. A configured rate or successful simulation does not establish hardware deadlines or loaded-motion acceptance. Hardware and default Fortress share command limits of ±1.0 m/s forward, ±0.6 m/s lateral and ±3.0 rad/s yaw.
+Shared defaults are 250 Hz main control/WBC, 50 Hz NMPC, a 0.40 s gait cycle, 0.12 m planned clearance, and 0.34 m nominal height. The [controller parameter table](custom_dog_control/README.md) lists the joint gains by operating mode. A configured rate or successful simulation does not establish hardware deadlines or loaded-motion acceptance. Hardware and default Fortress use a forward stick range of 0.30–1.0 m/s, a reverse cap of 0.10 m/s, lateral limits of ±0.6 m/s and yaw limits of ±3.0 rad/s.
 
 Precision foothold control and the `qr_*` packages were removed. RL training, policies, and deployment belong to the separate `himloco_custom_dog` repository. The robot has no sole contact sensors; planned/estimated contacts and SDK effort must not be described as measured sole forces.
 

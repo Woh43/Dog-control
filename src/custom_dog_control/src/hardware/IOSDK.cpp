@@ -1,6 +1,7 @@
 #ifdef COMPILE_WITH_REAL_ROBOT
 
 #include "custom_dog_control/hardware/IOSDK.hpp"
+#include "custom_dog_control/control/RealtimeScheduling.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -318,6 +319,9 @@ void IOSDK::StartWorkers() {
     try {
         for (int leg = 0; leg < 4; ++leg) {
             workers_[leg] = std::thread(&IOSDK::WorkerLoop, this, leg);
+            if (scheduling::IoFirst()) {
+                scheduling::ConfigureIoWorker(workers_[leg].native_handle(), LEG_NAMES[leg]);
+            }
         }
     } catch (...) {
         StopWorkers();

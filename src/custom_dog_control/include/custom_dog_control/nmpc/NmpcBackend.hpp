@@ -3,6 +3,7 @@
 #include <array>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include <ocs2_centroidal_model/CentroidalModelInfo.h>
@@ -12,6 +13,7 @@
 #include "custom_dog_control/control/ControlTypes.hpp"
 #include "custom_dog_control/control/JointCommandWindowBudget.hpp"
 #include "custom_dog_control/control/SignedMotorPdBudget.hpp"
+#include "custom_dog_control/control/StanceHeightRecovery.hpp"
 #include "custom_dog_control/diagnostics/CycleTraceTypes.hpp"
 #include "custom_dog_control/nmpc/KinematicStateEstimator.hpp"
 #include "custom_dog_control/model/ModelValidator.hpp"
@@ -28,10 +30,18 @@ struct NmpcBackendConfig {
   // Pace slower-than-real-time physics by observation time, so 20 Hz means
   // twenty solves per simulated second rather than per wall-clock second.
   bool use_sim_time = false;
+  bool use_friction_cone_cost = false;
   int solver_threads = 0;  // 0 keeps task.info; real RK3588 overrides to 2.
   double trot_period_s = kTrotPeriodSeconds;
   double trot_double_support_s = 0.0;
   double contact_force_ramp_s = 0.0;
+  double trot_feedforward_transition_s = 0.0;
+  bool stance_reference_smoothing = false;
+  bool smooth_swing_xy = false;
+  bool limit_trot_contact_reference = false;
+  bool redistribute_trot_load = false;
+  bool smooth_static_force = false;
+  double max_contact_force_feedback_az_mps2 = 0.0;
   double target_horizon_s = 1.0;  // 速度指令生成两点参考轨迹的前视时间，不是求解器时域配置。
   // Zero retains full XY reanchoring during velocity commands. A positive
   // value preserves bounded position memory perpendicular to linear motion.
@@ -41,6 +51,9 @@ struct NmpcBackendConfig {
   double max_hip_angle_rad = 0.20;
   double joint_limit_margin_rad = 0.03;
   bool use_joint_acceleration_decision = false;
+  double support_torque_continuity_weight = 0.0;
+  double contact_normal_force_weight = -1.0;  // Inherit the task file's force weight.
+  bool swing_calf_brake = false;
   double joint_velocity_acceleration_limit = 0.0;
   // Keep feedback contact forces, but pair nominal q with nominal dq rather
   // than treating the joint-velocity feedback action as a trajectory tangent.
@@ -62,11 +75,25 @@ struct NmpcBackendConfig {
 struct WbcOutput {
   // q/dq use the accepted policy reference after safety projection; effort follows the configured WBC/host mode.
   HybridJointCommand command;
+  // Nominal and evaluated forces are stored with the policy. These fields
+  // describe what the WBC used and what its QP solved, in FR/FL/RR/RL order.
+  std::array<double, kLegCount> desired_fz_n = kUnrecordedContactNormalForce;
+  std::array<double, kLegCount> qp_fz_n = kUnrecordedContactNormalForce;
+  double contact_feedback_scale = std::numeric_limits<double>::quiet_NaN();
+  std::size_t support_mode = kStanceMode;
+  std::optional<StanceHeightReference> stance_height_reference;
+  bool stance_anchor_active = false;
+  std::size_t shaped_swing_legs = 0;
+  double missing_load_n = 0.0;
+  bool parked_load_balanced = false;
+  double transfer_compute_us = 0.0;
+  const char* lift_status = "inactive";
+  double stance_forward_correction_mps2 = 0.;
   // 约束残差是求解质量诊断，不是关节跟踪误差。
   double equality_residual = 0.0;
   double inequality_violation = 0.0;
   double solve_time_ms = 0.0;
-  // Actual policy state passed to WBC, not the nominal height reference.
+  // Effective base z in the state passed to WBC.
   // QP acceleration is the solved world-frame base z generalized acceleration;
   // it is a model prediction, not an IMU measurement or realized acceleration.
   // NaN means no corresponding WBC evaluation / valid QP solution this update.
@@ -124,6 +151,8 @@ class NmpcBackend {
       bool reanchor_heading = false);
   // true 请求对角 Trot，false 请求四足站立；发出请求不代表新接触策略已经生效。
   void RequestGait(bool trot);
+  // 仅撤销尚未起步的 Trot。若求解器已经进入对角相，则仍等到下一次落地。
+  void CancelPendingTrot();
   // 接收并评估策略；成功时完整填写 output，失败时调用方不得使用本次 output。
   // sequence 仅在接收新策略时递增；四足站立使用前馈输入，Trot 保留策略反馈。
   bool EvaluatePolicy(double now_seconds, PolicySample& output);
@@ -133,7 +162,11 @@ class NmpcBackend {
   WbcOutput ComputeWbc(
       const PolicySample& policy,
       const ocs2::vector_t& measured_rbd_state,
-      double period_seconds);
+      double period_seconds,
+      bool stable_stance = false,
+      const StanceContactTransferOutput& stop_contact = {},
+      std::optional<StanceHeightReference> recovery = std::nullopt,
+      double stance_forward_correction_mps2 = 0.);
 
   bool configured() const;
   bool solverHealthy() const;

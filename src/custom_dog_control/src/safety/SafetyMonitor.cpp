@@ -91,7 +91,8 @@ bool SafetyMonitor::Evaluate(const SafetyInput& input) {
       return Trip(reason.str());
     }
     // 对实测力矩留出 10% 瞬态裕量；这是故障判据，命令限幅在输出链路完成。
-    if (std::abs(input.joints.effort[i]) > limits_.effort_limit[i] * 1.10) {
+    if (input.check_effort_limit &&
+        std::abs(input.joints.effort[i]) > limits_.effort_limit[i] * 1.10) {
       std::ostringstream reason;
       reason << "joint effort limit: index=" << i
              << " joint=" << kJointNames[i]

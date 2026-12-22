@@ -9,6 +9,7 @@
 
 #include "custom_dog_control/control/ControlTypes.hpp"
 #include "custom_dog_control/control/ContactTypes.hpp"
+#include "custom_dog_control/control/StanceContactTransfer.hpp"
 #include "custom_dog_control/model/RobotModelConfig.hpp"
 
 namespace custom_dog_control {
@@ -25,6 +26,7 @@ struct EstimatedState {
   Eigen::Vector3d euler_zyx = Eigen::Vector3d::Zero();
   Eigen::Vector3d angular_velocity_world = Eigen::Vector3d::Zero();
   std::array<Eigen::Vector3d, kLegCount> foot_position_world{};
+  FootVerticalKinematics foot_vertical;
   double stamp_seconds = 0.0;
   bool valid = false;
 };
@@ -75,7 +77,8 @@ class KinematicStateEstimator {
       const ImuSample& imu,
       const std::array<bool, kLegCount>& planned_contacts,
       double dt,
-      double prediction_seconds = 0.0);
+      double prediction_seconds = 0.0,
+      const std::array<double, kLegCount>* transfer_trust = nullptr);
 
   // Actual (or explicitly estimated) contact with independent height validity.
   // Unknown height is not zero; its observation row is removed.
@@ -89,13 +92,20 @@ class KinematicStateEstimator {
     return planned_contact_trust_;
   }
 
+  // Mean foot X minus CoM X for a level body. Compute once at configuration.
+  double NominalSupportOffset(const std::array<double, kJointCount>& joints) const;
+
+  // Reuse the most recent valid FK. Coordinates are relative to base translation.
+  void PopulateSupportGeometry(FootVerticalKinematics& feet) const;
+
   // 清除滤波历史；下一次有效 Update 会用支撑腿运动学重新初始化高度。
   void Reset(double nominal_height_m);
 
  private:
   EstimatedState UpdateImpl(const JointSample& joints, const ImuSample& imu,
                             const ContactSupport& support, double dt,
-                            double prediction_seconds, bool use_planned_trust);
+                            double prediction_seconds, bool use_planned_trust,
+                            const std::array<double, kLegCount>* transfer_trust = nullptr);
   void AdvancePlannedContactTrust(
       const std::array<bool, kLegCount>& planned_contacts, double dt);
 
@@ -111,6 +121,7 @@ class KinematicStateEstimator {
   ocs2::CentroidalModelInfo info_;
   EstimatorNoise noise_;
   double flat_ground_foot_center_height_m_;
+  std::array<std::size_t, 2> rear_knee_ids_{};
   std::array<int, kJointCount> model_joint_slots_{};
 
   StateVector state_ = StateVector::Zero();

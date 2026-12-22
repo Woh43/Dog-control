@@ -72,11 +72,11 @@ class StartupAlignment {
       motor.mode = static_cast<std::uint32_t>(ActuatorControlMode::COMPOUND);
       const auto leg = i / kJointsPerLeg;
       const auto joint = i % kJointsPerLeg;
-      // Legacy rotor signs expressed in the canonical URDF coordinates. The
-      // SDK's ordinary direction/gear conversion is applied exactly once.
+      // Use URDF joint torques. Preload each calf toward extension (increasing
+      // q). The SDK applies the mirrored rotor signs and gear ratios once.
       motor.effort = joint == 0 ? ((leg == 0 || leg == 2) ? 0.95F : -0.95F) :
                      joint == 1 ? -0.63F :
-                     stage_ == Stage::ALL_JOINTS ? -1.52F : 0.0F;
+                     stage_ == Stage::ALL_JOINTS ? 1.52F : 0.0F;
     }
     return output;
   }

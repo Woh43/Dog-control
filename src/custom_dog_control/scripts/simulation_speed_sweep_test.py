@@ -26,7 +26,7 @@ GOVERNED_KEYS = ("governed_vx_mps", "governed_vy_mps", "governed_yaw_rad_s")
 
 
 def parse_levels(value):
-    """Require finite, increasing positive magnitudes; each is tested both ways."""
+    """Require finite, increasing positive magnitudes."""
     try:
         result = [float(item.strip()) for item in value.split(",")]
     except ValueError as error:
@@ -35,6 +35,22 @@ def parse_levels(value):
             or any(right <= left for left, right in zip(result, result[1:]))):
         raise argparse.ArgumentTypeError("levels must be finite positive and strictly increasing")
     return result
+
+
+def legacy_longitudinal_cases(levels, signs, lower, upper, reverse_limit, explicit):
+    """Filter only the default sweep. Never substitute a different explicit test speed."""
+    cases = []
+    for magnitude in levels:
+        for sign in signs:
+            valid = lower <= magnitude <= upper if sign > 0 else magnitude <= reverse_limit
+            if valid:
+                cases.append((magnitude, sign))
+            elif explicit:
+                raise ValueError(f"speed {sign*magnitude:g} outside active Joy range "
+                                 f"[-{reverse_limit:g}, 0] or [{lower:g}, {upper:g}]")
+    if any(not any(s == sign for _, s in cases) for sign in signs):
+        raise ValueError("no supported longitudinal Joy test level for a requested direction")
+    return cases
 
 
 def body_velocity(q, velocity):
@@ -268,7 +284,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--axis", choices=("all", "x", "y", "yaw"), default="all")
     parser.add_argument("--direction", choices=("both", "positive", "negative"), default="both")
-    parser.add_argument("--vx-levels", type=parse_levels, default=parse_levels("0.1,0.2,0.3,0.4,0.5"))
+    parser.add_argument("--vx-levels", type=parse_levels,
+                        help="Default 0.1 to 0.5 m/s in 0.1 steps, restricted to each active Joy range")
     parser.add_argument("--vy-levels", type=parse_levels, default=parse_levels("0.1,0.2,0.3"))
     parser.add_argument("--yaw-levels", type=parse_levels, default=parse_levels("0.4,0.8,1.2"))
     parser.add_argument("--already-standing", action="store_true")
@@ -306,7 +323,8 @@ def main():
             or args.command_settle_duration+args.measurement_window > args.phase_duration
             or not math.isfinite(args.soak_duration) or not 0 <= args.soak_duration <= 600):
         parser.error("require min-height < max-height, phase 4..30 s, settle+measurement <= phase, soak 0..600 s")
-    levels = {"x": args.vx_levels, "y": args.vy_levels, "yaw": args.yaw_levels}
+    levels = {"x": args.vx_levels or parse_levels("0.1,0.2,0.3,0.4,0.5"),
+              "y": args.vy_levels, "yaw": args.yaw_levels}
     axes = list(levels) if args.axis == "all" else [args.axis]
     if any(max(levels[axis]) >= args.max_horizontal_speed for axis in axes if axis != "yaw"):
         parser.error("set an explicit max-horizontal-speed above every tested translation command")
@@ -322,14 +340,21 @@ def main():
     try:
         node.startup()
         report["active_legacy_joy_limits_x_y_yaw"] = node.joy_limits
+        report["active_legacy_joy_forward_min_mps"] = node.joy_forward_min
+        report["active_legacy_joy_reverse_limit_mps"] = node.joy_reverse_limit
+        signs = {"both": (1, -1), "positive": (1,), "negative": (-1,)}[args.direction]
+        cases = {axis: [(m, s) for m in levels[axis] for s in signs] for axis in axes}
+        if args.legacy_joy and "x" in axes:
+            cases["x"] = legacy_longitudinal_cases(
+                levels["x"], signs, node.joy_forward_min, node.joy_limits[0],
+                node.joy_reverse_limit, args.vx_levels is not None)
+        report["signed_test_levels"] = {axis: [m*s for m, s in seq] for axis, seq in cases.items()}
         report["simulation_preflight_passed"] = True
         node.hold("initial_stance", 3.0, "MPC_STANCE")
-        signs = {"both": (1, -1), "positive": (1,), "negative": (-1,)}[args.direction]
         for axis in axes:
-            for magnitude in levels[axis]:
-                for sign in signs:
-                    node.sweep_phase(axis, magnitude, sign)
-                    node.settle(f"zero_speed_stance_after_{axis}_{sign*magnitude:g}")
+            for magnitude, sign in cases[axis]:
+                node.sweep_phase(axis, magnitude, sign)
+                node.settle(f"zero_speed_stance_after_{axis}_{sign*magnitude:g}")
         node.wait_mode("MPC_STANCE", 8.0, button=0)
         node.hold("final_A_zero_speed_stance", args.settle_duration, "MPC_STANCE", require_disarmed=True)
         if args.soak_duration:

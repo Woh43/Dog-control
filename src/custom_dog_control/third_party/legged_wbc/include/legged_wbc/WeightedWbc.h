@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <qpOASES.hpp>
 
 #include "legged_wbc/WbcBase.h"
@@ -42,6 +43,17 @@ class WeightedWbc : public WbcBase {
   void setSolverReuseEnabled(bool enabled);
   bool solverReuseEnabled() const { return solverReuseEnabled_; }
   const SolverMetrics& lastSolverMetrics() const { return lastSolverMetrics_; }
+  // Optional normal force tracking on an independently qualified, soft
+  // parking probe. The unilateral and per-foot bounds still apply.
+  void setStopProbeLeg(std::optional<std::size_t> leg);
+  // Override only the normal force objective of planned support feet.
+  // -1 inherits weight.contactForce from the loaded task file.
+  void setContactNormalForceWeight(scalar_t weight);
+  static constexpr double maxSupportTorqueContinuityWeight = 10.;
+  // Model-order FF target from the preceding accepted solve. A zero weight
+  // preserves the original objective, including its matrix layout.
+  void setSupportTorqueContinuity(const std::array<bool, 12>& support_joints,
+                                  const std::array<double, 12>& previous_ff, double weight);
   void resetSolverState();
   // WbcBase's method is non-virtual. Also observe its protected history flag
   // at update entry so calls made through WbcBase invalidate reuse as well.
@@ -67,6 +79,11 @@ class WeightedWbc : public WbcBase {
 
   scalar_t weightSwingLeg_, weightBaseAccel_, weightContactForce_;
   scalar_t weightJointLimitSlack_{100.0};
+  std::optional<std::size_t> stopProbeLeg_;
+  std::optional<scalar_t> normalForceWeight_;
+  std::array<bool, 12> continuity_joints_{};
+  std::array<double, 12> previous_ff_{};
+  double continuity_weight_ = 0.;
   // qpOASES retains shallow references to H/A and may regularise H in-place.
   // Never overwrite the current solver's matrices while building its successor.
   std::array<QpBuffers, 2> qpBuffers_;

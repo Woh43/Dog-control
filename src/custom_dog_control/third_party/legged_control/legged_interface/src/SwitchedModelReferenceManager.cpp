@@ -71,7 +71,19 @@ contact_flag_t SwitchedModelReferenceManager::getContactFlags(scalar_t time) con
 void SwitchedModelReferenceManager::modifyReferences(scalar_t initTime, scalar_t finalTime, const vector_t& initState,
                                                      TargetTrajectories& targetTrajectories, ModeSchedule& modeSchedule) {
   const auto timeHorizon = finalTime - initTime;
-  modeSchedule = gaitSchedulePtr_->getModeSchedule(initTime - timeHorizon, finalTime + timeHorizon);
+  gaitTimingSchedule_ = gaitSchedulePtr_->getModeSchedule(initTime - timeHorizon, finalTime + timeHorizon);
+
+  // A repeated mode changes no contacts. Sending its boundary to SQP would
+  // create separate pre-/post-event inputs, allowing a force step in stance.
+  // Retain the original boundaries for deciding when to insert a new gait.
+  modeSchedule.eventTimes.clear();
+  modeSchedule.modeSequence.assign(1, gaitTimingSchedule_.modeSequence.front());
+  for (size_t event = 0; event < gaitTimingSchedule_.eventTimes.size(); ++event) {
+    const size_t nextMode = gaitTimingSchedule_.modeSequence[event + 1];
+    if (nextMode == modeSchedule.modeSequence.back()) continue;
+    modeSchedule.eventTimes.push_back(gaitTimingSchedule_.eventTimes[event]);
+    modeSchedule.modeSequence.push_back(nextMode);
+  }
 
   // An absolute, configured foot-center plane survives observation re-anchoring at each solve.
   // The planner's swingHeight is a clearance above this plane, not above the current measured foot.

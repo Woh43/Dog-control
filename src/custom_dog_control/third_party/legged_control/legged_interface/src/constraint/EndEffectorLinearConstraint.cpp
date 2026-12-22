@@ -28,6 +28,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ******************************************************************************/
 
 #include "legged_interface/constraint/EndEffectorLinearConstraint.h"
+#include "legged_interface/LeggedRobotPreComputation.h"
 
 namespace ocs2 {
 namespace legged_robot {
@@ -37,11 +38,16 @@ namespace legged_robot {
 /******************************************************************************************************/
 EndEffectorLinearConstraint::EndEffectorLinearConstraint(const EndEffectorKinematics<scalar_t>& endEffectorKinematics,
                                                          size_t numConstraints, Config config)
+    : EndEffectorLinearConstraint(&endEffectorKinematics, 0, numConstraints, std::move(config)) {}
+
+EndEffectorLinearConstraint::EndEffectorLinearConstraint(const EndEffectorKinematics<scalar_t>* kinematics,
+                                                         size_t contactPointIndex, size_t numConstraints, Config config)
     : StateInputConstraint(ConstraintOrder::Linear),
-      endEffectorKinematicsPtr_(endEffectorKinematics.clone()),
+      endEffectorKinematicsPtr_(kinematics ? kinematics->clone() : nullptr),
+      contactPointIndex_(contactPointIndex),
       numConstraints_(numConstraints),
       config_(std::move(config)) {
-  if (endEffectorKinematicsPtr_->getIds().size() != 1) {
+  if (endEffectorKinematicsPtr_ && endEffectorKinematicsPtr_->getIds().size() != 1) {
     throw std::runtime_error("[EndEffectorLinearConstraint] this class only accepts a single end-effector!");
   }
 }
@@ -51,9 +57,17 @@ EndEffectorLinearConstraint::EndEffectorLinearConstraint(const EndEffectorKinema
 /******************************************************************************************************/
 EndEffectorLinearConstraint::EndEffectorLinearConstraint(const EndEffectorLinearConstraint& rhs)
     : StateInputConstraint(rhs),
-      endEffectorKinematicsPtr_(rhs.endEffectorKinematicsPtr_->clone()),
+      endEffectorKinematicsPtr_(rhs.endEffectorKinematicsPtr_ ? rhs.endEffectorKinematicsPtr_->clone() : nullptr),
+      contactPointIndex_(rhs.contactPointIndex_),
       numConstraints_(rhs.numConstraints_),
       config_(rhs.config_) {}
+
+EndEffectorKinematics<scalar_t>& EndEffectorLinearConstraint::getEndEffectorKinematics() {
+  if (!endEffectorKinematicsPtr_) {
+    throw std::logic_error("This constraint uses shared foot kinematics");
+  }
+  return *endEffectorKinematicsPtr_;
+}
 
 /******************************************************************************************************/
 /******************************************************************************************************/
@@ -74,6 +88,15 @@ void EndEffectorLinearConstraint::configure(Config&& config) {
 vector_t EndEffectorLinearConstraint::getValue(scalar_t time, const vector_t& state, const vector_t& input,
                                                const PreComputation& preComp) const {
   vector_t f = config_.b;
+  if (!endEffectorKinematicsPtr_) {
+    const auto& node = cast<LeggedRobotPreComputation>(preComp);
+    if (!node.hasFootKinematics(false)) throw std::logic_error("Foot kinematics have not been evaluated");
+    const auto& foot = node.getFootKinematics(contactPointIndex_);
+    if (config_.Ax.size() > 0) f.noalias() += config_.Ax * foot.position;
+    if (config_.Av.size() > 0) f.noalias() += config_.Av * foot.velocity;
+    return f;
+  }
+
   if (config_.Ax.size() > 0) {
     f.noalias() += config_.Ax * endEffectorKinematicsPtr_->getPosition(state).front();
   }
@@ -93,6 +116,22 @@ VectorFunctionLinearApproximation EndEffectorLinearConstraint::getLinearApproxim
       VectorFunctionLinearApproximation::Zero(getNumConstraints(time), state.size(), input.size());
 
   linearApproximation.f = config_.b;
+
+  if (!endEffectorKinematicsPtr_) {
+    const auto& node = cast<LeggedRobotPreComputation>(preComp);
+    if (!node.hasFootKinematics(true)) throw std::logic_error("Foot kinematics derivatives have not been evaluated");
+    const auto& foot = node.getFootKinematics(contactPointIndex_);
+    if (config_.Ax.size() > 0) {
+      linearApproximation.f.noalias() += config_.Ax * foot.position;
+      linearApproximation.dfdx.noalias() += config_.Ax * foot.positionDfdx;
+    }
+    if (config_.Av.size() > 0) {
+      linearApproximation.f.noalias() += config_.Av * foot.velocity;
+      linearApproximation.dfdx.noalias() += config_.Av * foot.velocityDfdx;
+      linearApproximation.dfdu.noalias() += config_.Av * foot.velocityDfdu;
+    }
+    return linearApproximation;
+  }
 
   if (config_.Ax.size() > 0) {
     const auto positionApprox = endEffectorKinematicsPtr_->getPositionLinearApproximation(state).front();

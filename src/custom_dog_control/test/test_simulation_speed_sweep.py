@@ -15,7 +15,7 @@ import unittest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
-from simulation_speed_sweep_test import body_velocity, parse_levels, weighted_mean
+from simulation_speed_sweep_test import body_velocity, legacy_longitudinal_cases, parse_levels, weighted_mean
 from simulation_fortress_test import FortressAcceptance, legacy_test_speed
 
 
@@ -100,23 +100,50 @@ class SpeedSweepMeasurements(unittest.TestCase):
                 with self.assertRaises(argparse.ArgumentTypeError):
                     parse_levels(value)
 
-    def test_legacy_defaults_and_explicit_deadband(self):
+    def test_legacy_limits_keep_low_speed_commands_representable(self):
         self.assertEqual(legacy_test_speed(None, .05, (.05,)), .05)
-        self.assertEqual(legacy_test_speed(None, .05, (1.0, .6)), .08)
-        self.assertEqual(legacy_test_speed(None, .2, (3.0,)), .24)
-        with self.assertRaisesRegex(ValueError, "deadband"):
-            legacy_test_speed(.05, .05, (1.0,))
+        self.assertEqual(legacy_test_speed(None, .05, (1.0, .6)), .05)
+        self.assertEqual(legacy_test_speed(None, .2, (3.0,)), .2)
+        self.assertEqual(legacy_test_speed(.05, .05, (1.0,)), .05)
+        with self.assertRaisesRegex(ValueError, "limits"):
+            legacy_test_speed(.061, .05, (.06,))
+
+    def test_sweep_respects_asymmetric_stick_range(self):
+        args = ([.1, .2, .3, .4], (1, -1), .3, 1., .1)
+        self.assertEqual(legacy_longitudinal_cases(*args, False), [(.1, -1), (.3, 1), (.4, 1)])
+        with self.assertRaisesRegex(ValueError, "range"):
+            legacy_longitudinal_cases(*args, True)
 
     def test_legacy_joy_normalizes_using_loaded_axis_limits(self):
         messages = []
-        node = SimpleNamespace(joy_limits=(1.0, .6, 3.0),
+        node = SimpleNamespace(joy_limits=(1.0, .6, 3.0), joy_forward_min=0.,
                                motion_guard=SimpleNamespace(set_command=lambda x, y: None),
                                joy_publisher=SimpleNamespace(publish=messages.append))
         FortressAcceptance.publish_legacy_joy(node, 1.0, -.6, 1.5, 2)
-        self.assertEqual(list(messages[0].axes), [-.5, -1., 1., 1., 0., -1.])
+        self.assertAlmostEqual(messages[0].axes[0], -.54)
+        self.assertEqual(list(messages[0].axes[1:]), [-1., 1., 1., 0., -1.])
         self.assertEqual(messages[0].buttons[2], 1)
-        with self.assertRaisesRegex(ValueError, "deadband"):
+        FortressAcceptance.publish_legacy_joy(node, .05, 0., 0., None)
+        self.assertAlmostEqual(messages[1].axes[1], -.126)
+        node.joy_forward_min = .30
+        for speed in (0., .30, .65, 1.):
+            FortressAcceptance.publish_legacy_joy(node, speed, 0., 0., None)
+            u = max(0., (-messages[-1].axes[1] - .08) / .92)
+            self.assertAlmostEqual(.30 + .70 * u if u else 0., speed, places=5)
+        with self.assertRaisesRegex(ValueError, "range"):
             FortressAcceptance.publish_legacy_joy(node, .05, 0., 0., None)
+
+    def test_legacy_joy_uses_reverse_limit_only_for_negative_vx(self):
+        messages = []
+        node = SimpleNamespace(joy_limits=(1.0, .6, 3.0), joy_reverse_limit=.1,
+                               motion_guard=SimpleNamespace(set_command=lambda x, y: None),
+                               joy_publisher=SimpleNamespace(publish=messages.append))
+        FortressAcceptance.publish_legacy_joy(node, -.10, 0., 0., None)
+        self.assertAlmostEqual(messages[0].axes[1], 1.)
+        FortressAcceptance.publish_legacy_joy(node, -.05, 0., 0., None)
+        self.assertAlmostEqual(messages[1].axes[1], .54)
+        with self.assertRaisesRegex(ValueError, "range"):
+            FortressAcceptance.publish_legacy_joy(node, -.11, 0., 0., None)
 
 
 if __name__ == "__main__":

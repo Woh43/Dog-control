@@ -36,8 +36,8 @@
 
 namespace legged {
 LeggedInterface::LeggedInterface(const std::string& taskFile, const std::string& urdfFile, const std::string& referenceFile,
-                                 bool useHardFrictionConeConstraint)
-    : useHardFrictionConeConstraint_(useHardFrictionConeConstraint) {
+                                 bool useHardFrictionConeConstraint, bool useSharedFootKinematics)
+    : useHardFrictionConeConstraint_(useHardFrictionConeConstraint), useSharedFootKinematics_(useSharedFootKinematics) {
   // check that task file exists
   boost::filesystem::path taskFilePath(taskFile);
   if (boost::filesystem::exists(taskFilePath)) {
@@ -107,7 +107,7 @@ void LeggedInterface::setupOptimalControlProblem(const std::string& taskFile, co
 
   for (size_t i = 0; i < centroidalModelInfo_.numThreeDofContacts; i++) {
     const std::string& footName = modelSettings_.contactNames3DoF[i];
-    std::unique_ptr<EndEffectorKinematics<scalar_t>> eeKinematicsPtr = getEeKinematicsPtr({footName}, footName);
+    auto eeKinematicsPtr = useSharedFootKinematics_ ? nullptr : getEeKinematicsPtr({footName}, footName);
 
     if (useHardFrictionConeConstraint_) {
       problemPtr_->inequalityConstraintPtr->add(footName + "_frictionCone", getFrictionConeConstraint(i, frictionCoefficient));
@@ -117,10 +117,10 @@ void LeggedInterface::setupOptimalControlProblem(const std::string& taskFile, co
     }
     problemPtr_->equalityConstraintPtr->add(footName + "_zeroForce", std::unique_ptr<StateInputConstraint>(new ZeroForceConstraint(
                                                                          *referenceManagerPtr_, i, centroidalModelInfo_)));
-    problemPtr_->equalityConstraintPtr->add(footName + "_zeroVelocity", getZeroVelocityConstraint(*eeKinematicsPtr, i));
+    problemPtr_->equalityConstraintPtr->add(footName + "_zeroVelocity", getZeroVelocityConstraint(eeKinematicsPtr.get(), i));
     problemPtr_->equalityConstraintPtr->add(
         footName + "_normalVelocity",
-        std::unique_ptr<StateInputConstraint>(new NormalVelocityConstraintCppAd(*referenceManagerPtr_, *eeKinematicsPtr, i)));
+        std::unique_ptr<StateInputConstraint>(new NormalVelocityConstraintCppAd(*referenceManagerPtr_, eeKinematicsPtr.get(), i)));
   }
 
   // Self-collision avoidance constraint
@@ -172,7 +172,7 @@ void LeggedInterface::setupPreComputation(const std::string& taskFile, const std
                                           bool verbose) {
   problemPtr_->preComputationPtr = std::make_unique<LeggedRobotPreComputation>(
       *pinocchioInterfacePtr_, centroidalModelInfo_, *referenceManagerPtr_->getSwingTrajectoryPlanner(),
-      swingReferenceSettings_.positionErrorGain);
+      swingReferenceSettings_.positionErrorGain, useSharedFootKinematics_);
 }
 
 /******************************************************************************************************/
@@ -319,7 +319,7 @@ std::unique_ptr<EndEffectorKinematics<scalar_t>> LeggedInterface::getEeKinematic
 /******************************************************************************************************/
 /******************************************************************************************************/
 /******************************************************************************************************/
-std::unique_ptr<StateInputConstraint> LeggedInterface::getZeroVelocityConstraint(const EndEffectorKinematics<scalar_t>& eeKinematics,
+std::unique_ptr<StateInputConstraint> LeggedInterface::getZeroVelocityConstraint(const EndEffectorKinematics<scalar_t>* eeKinematics,
                                                                                  size_t contactPointIndex) {
   auto eeZeroVelConConfig = [](scalar_t positionErrorGain) {
     EndEffectorLinearConstraint::Config config;

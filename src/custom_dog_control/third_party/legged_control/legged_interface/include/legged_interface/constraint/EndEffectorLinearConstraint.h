@@ -64,6 +64,9 @@ class EndEffectorLinearConstraint final : public StateInputConstraint {
    */
   EndEffectorLinearConstraint(const EndEffectorKinematics<scalar_t>& endEffectorKinematics, size_t numConstraints,
                               Config config = Config());
+  // When kinematics is null, use the contact's node-local LeggedRobotPreComputation.
+  EndEffectorLinearConstraint(const EndEffectorKinematics<scalar_t>* kinematics, size_t contactPointIndex,
+                              size_t numConstraints, Config config = Config());
 
   ~EndEffectorLinearConstraint() override = default;
   EndEffectorLinearConstraint* clone() const override { return new EndEffectorLinearConstraint(*this); }
@@ -74,7 +77,7 @@ class EndEffectorLinearConstraint final : public StateInputConstraint {
   void configure(const Config& config) { this->configure(Config(config)); }
 
   /** Gets the underlying end-effector kinematics interface. */
-  EndEffectorKinematics<scalar_t>& getEndEffectorKinematics() { return *endEffectorKinematicsPtr_; }
+  EndEffectorKinematics<scalar_t>& getEndEffectorKinematics();
 
   size_t getNumConstraints(scalar_t time) const override { return numConstraints_; }
   vector_t getValue(scalar_t time, const vector_t& state, const vector_t& input, const PreComputation& preComp) const override;
@@ -85,6 +88,7 @@ class EndEffectorLinearConstraint final : public StateInputConstraint {
   EndEffectorLinearConstraint(const EndEffectorLinearConstraint& rhs);
 
   std::unique_ptr<EndEffectorKinematics<scalar_t>> endEffectorKinematicsPtr_;
+  const size_t contactPointIndex_;
   const size_t numConstraints_;
   Config config_;
 };
