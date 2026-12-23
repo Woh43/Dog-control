@@ -148,7 +148,7 @@ int run(int argc, char** argv) {
     solver.setNominalHeightFeedback(r.nominal_height, r.height_limit);
     solver.setStanceHeightReference(r.flags & 2 ?
         std::make_optional(std::make_pair(r.reference_height, r.reference_vz)) : std::nullopt,
-        r.motion_height_limit);
+        r.motion_height_limit, (r.flags & 128u) != 0);
     solver.setJointTorqueUpperBounds(vectorMap(r.torque_bounds));
     solver.setMotorPdTorqueModel(vectorMap(r.pd_nominal), vectorMap(r.pd_lower), vectorMap(r.pd_upper));
     solver.setContactNormalForceUpperBounds(vectorMap(r.normal_bounds));

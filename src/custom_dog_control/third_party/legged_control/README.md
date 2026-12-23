@@ -42,7 +42,9 @@ swing_reference
 `model_settings.positionErrorGain` 保持为零，不能用它代替仅摆动期恢复。
 
 轨迹在该绝对平面之上叠加 `swingHeight`。保留上游短摆动缩放：
-只有摆动时间不小于 `swingTimeScale`（当前为 0.15 s）时，0.12 m 才是完整规划抬脚量。默认 0.20 s 摆动的计划触地竖直速度为零。
+只有摆动时间不小于 `swingTimeScale`（当前为 0.15 s）时，0.10 m 才是完整规划抬脚量。默认 0.20 s 摆动的计划触地竖直速度为零。
+
+本地 `swing_trajectory_config.softLandingApexPhase` 取 0.40–0.50 时指定摆动相内顶点的时间比例，要求 `descentEasing=0` 且 `touchDownVelocity=0`。上升三次样条保留配置的离地速度。下降段令 r 为归一化剩余时间，足心参考高度为落点高度加上 `(顶点高度 − 落点高度) × [r²(3−2r)]²`。速度取同一曲线的时间导数，在计划触地时速度与加速度都为零。该选项设为 0 或省略时继续使用原样条。
 
 本地 `SwingTrajectoryPlanner` 在 `swing_trajectory_config.descentEasing` 非零时仅重排竖向下降半程。令下降进度为 x，使用 `g(x)=x+e*x²*(1-x)` 采样原样条，速度乘以 `g'(x)`。该曲线把一部分下降速度移到更早的阶段，保留顶点时间、抬脚量和计划落地时刻。e 范围为 [0,1]，省略或设为 0 时保留原轨迹。启用时要求 `touchDownVelocity=0`。
 观测位姿重锚定不会移动配置平面或规划顶点。计划接触、规划轨迹均不是实测足底接触、
@@ -102,10 +104,17 @@ plane and a swing-only absolute-z recovery gain via `swing_reference` in
 [task.info](../../config/nmpc/task.info). Defaults are plane 0 m and gain 0 1/s.
 The current task uses velocity tracking with zero position gain. For absolute height tracking on level ground, set the center plane to the foot radius of 0.026 m above ground. The
 upstream shared stance position gain stays zero. The planner adds `swingHeight`
-above the configured plane, retaining short-swing scaling: full 0.12 m clearance
+above the configured plane, retaining short-swing scaling: full 0.10 m clearance
 requires swing duration at least `swingTimeScale` (currently 0.15 s). Observation
 re-anchoring does not move that plane or apex. Planned contact and clearance are
 not measured foot contact, force or terrain height.
+
+The local `swing_trajectory_config.softLandingApexPhase` selects an apex at 40–50% of swing.
+It requires zero `descentEasing` and `touchDownVelocity`. The rising cubic retains
+the specified lift-off speed. The descent scales the apex-to-landing gap by
+`[r²(3−2r)]²`, where r is the fraction of descent time remaining. Its analytic
+vertical velocity and acceleration vanish at scheduled touchdown. Omitting this
+option or setting it to zero keeps the previous spline.
 
 The local `SwingTrajectoryPlanner` optionally retimes only the vertical descent
 using `swing_trajectory_config.descentEasing` in [0,1]. It evaluates the spline

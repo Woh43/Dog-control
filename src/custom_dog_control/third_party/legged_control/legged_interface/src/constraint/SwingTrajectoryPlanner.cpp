@@ -32,6 +32,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "legged_interface/constraint/SwingTrajectoryPlanner.h"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -50,17 +51,38 @@ SwingTrajectoryPlanner::SwingTrajectoryPlanner(Config config, size_t numFeet) : 
       (config_.descentEasing > 0.0 && config_.touchDownVelocity != 0.0)) {
     throw std::invalid_argument("descentEasing must be in [0,1] and requires zero touchdown velocity when enabled");
   }
+  const auto apex = config_.softLandingApexPhase;
+  if (apex != 0. && (!(apex >= .40 && apex <= .50) || config_.descentEasing != 0. || config_.touchDownVelocity != 0.)) {
+    throw std::invalid_argument("softLandingApexPhase requires [0.40,0.50], descentEasing=0 and touchDownVelocity=0");
+  }
 }
 
-SwingTrajectoryPlanner::HeightTrajectory::HeightTrajectory(CubicSpline::Node start, scalar_t peak, CubicSpline::Node finish)
-    : spline(start, peak, finish), apexTime(0.5 * (start.time + finish.time)), descentDuration(0.5 * (finish.time - start.time)) {}
+SwingTrajectoryPlanner::HeightTrajectory::HeightTrajectory(CubicSpline::Node start, scalar_t peak,
+                                                           CubicSpline::Node finish, scalar_t apexPhase)
+    : apexTime(apexPhase == 0. ? .5 * (start.time + finish.time) : start.time + apexPhase * (finish.time - start.time)),
+      endTime(finish.time),
+      endHeight(finish.position),
+      descentHeight(peak - finish.position),
+      rise(start, CubicSpline::Node{apexTime, peak, 0.}),
+      fall(CubicSpline::Node{apexTime, peak, 0.}, finish) {}
 
-std::pair<scalar_t, scalar_t> SwingTrajectoryPlanner::HeightTrajectory::sampleTime(scalar_t time, scalar_t easing) const {
-  if (easing == 0.0 || time <= apexTime || time >= apexTime + descentDuration) return {time, 1.0};
-  // Monotone time map g(x)=x+e*x^2*(1-x) on the descending half only.
-  // The spline starts slowing sooner. Apply g' to its velocity as well.
-  const scalar_t x = (time - apexTime) / descentDuration;
-  return {time + descentDuration * easing * x * x * (1.0 - x), 1.0 + easing * x * (2.0 - 3.0 * x)};
+std::pair<scalar_t, scalar_t> SwingTrajectoryPlanner::HeightTrajectory::sample(scalar_t time, const Config& config) const {
+  if (time < apexTime) return {rise.position(time), rise.velocity(time)};
+  const scalar_t duration = endTime - apexTime;
+  if (config.softLandingApexPhase > 0.) {
+    // Square the remaining cubic height, not its world coordinate. On
+    // approach the gap is O(t_remaining^4), with zero velocity and
+    // acceleration at touchdown. Keep nonzero terrain heights unchanged.
+    const scalar_t r = std::clamp((endTime - time) / duration, 0., 1.);
+    const scalar_t gap = r * r * (3. - 2. * r);
+    return {endHeight + descentHeight * gap * gap, -12. * descentHeight * gap * r * (1. - r) / duration};
+  }
+  // Existing tasks use two cubics, optionally with a descent time map.
+  const auto easing = config.descentEasing;
+  if (easing == 0. || time >= endTime) return {fall.position(time), fall.velocity(time)};
+  const scalar_t x = (time - apexTime) / duration;
+  const scalar_t warped = time + duration * easing * x * x * (1. - x);
+  return {fall.position(warped), fall.velocity(warped) * (1. + easing * x * (2. - 3. * x))};
 }
 
 /******************************************************************************************************/
@@ -69,8 +91,7 @@ std::pair<scalar_t, scalar_t> SwingTrajectoryPlanner::HeightTrajectory::sampleTi
 scalar_t SwingTrajectoryPlanner::getZvelocityConstraint(size_t leg, scalar_t time) const {
   const auto index = lookup::findIndexInTimeArray(feetHeightTrajectoriesEvents_[leg], time);
   const auto& trajectory = feetHeightTrajectories_[leg][index];
-  const auto sample = trajectory.sampleTime(time, config_.descentEasing);
-  return trajectory.spline.velocity(sample.first) * sample.second;
+  return trajectory.sample(time, config_).second;
 }
 
 /******************************************************************************************************/
@@ -79,7 +100,7 @@ scalar_t SwingTrajectoryPlanner::getZvelocityConstraint(size_t leg, scalar_t tim
 scalar_t SwingTrajectoryPlanner::getZpositionConstraint(size_t leg, scalar_t time) const {
   const auto index = lookup::findIndexInTimeArray(feetHeightTrajectoriesEvents_[leg], time);
   const auto& trajectory = feetHeightTrajectories_[leg][index];
-  return trajectory.spline.position(trajectory.sampleTime(time, config_.descentEasing).first);
+  return trajectory.sample(time, config_).first;
 }
 
 /******************************************************************************************************/
@@ -144,7 +165,7 @@ void SwingTrajectoryPlanner::update(const ModeSchedule& modeSchedule, const feet
         const CubicSpline::Node liftOff{swingStartTime, liftOffHeightSequence[j][p], scaling * config_.liftOffVelocity};
         const CubicSpline::Node touchDown{swingFinalTime, touchDownHeightSequence[j][p], scaling * config_.touchDownVelocity};
         const scalar_t midHeight = maxHeightSequence[j][p] + scaling * config_.swingHeight;
-        feetHeightTrajectories_[j].emplace_back(liftOff, midHeight, touchDown);
+        feetHeightTrajectories_[j].emplace_back(liftOff, midHeight, touchDown, config_.softLandingApexPhase);
       } else {  // for a stance leg
         // Note: setting the time here arbitrarily to 0.0 -> 1.0 makes the assert in CubicSpline fail
         const CubicSpline::Node liftOff{0.0, liftOffHeightSequence[j][p], 0.0};
@@ -278,6 +299,9 @@ SwingTrajectoryPlanner::Config loadSwingTrajectorySettings(const std::string& fi
   loadData::loadPtreeValue(pt, config.swingTimeScale, prefix + "swingTimeScale", verbose);
   if (pt.get_child_optional(prefix + "descentEasing")) {
     config.descentEasing = pt.get<scalar_t>(prefix + "descentEasing");
+  }
+  if (pt.get_child_optional(prefix + "softLandingApexPhase")) {
+    config.softLandingApexPhase = pt.get<scalar_t>(prefix + "softLandingApexPhase");
   }
 
   if (verbose) {

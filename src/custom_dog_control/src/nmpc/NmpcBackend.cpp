@@ -15,6 +15,7 @@
 #include "custom_dog_control/control/NominalJointReference.hpp"
 #include "custom_dog_control/control/StanceJointReference.hpp"
 #include "custom_dog_control/control/SwingCalfBrake.hpp"
+#include "custom_dog_control/control/RearTouchdownHandoff.hpp"
 #include "custom_dog_control/control/StanceLoadBalance.hpp"
 #include "custom_dog_control/control/BoundedCrossTrackAnchor.hpp"
 
@@ -293,7 +294,9 @@ class NmpcBackend::Impl {
       }
       model_joint_slots = validation.model_joint_slots;
       stop_landing_reference = std::make_unique<StopLandingReference>(
-          interface->getPinocchioInterface(), model_joint_slots);
+          interface->getPinocchioInterface(), model_joint_slots,
+          interface->getSwitchedModelReferenceManagerPtr()->getSwingTrajectoryPlanner()->softLandingEnabled(),
+          config.rear_touchdown_backshift_m);
       stop_support_model = std::make_unique<ocs2::PinocchioInterface>(
           interface->getPinocchioInterface());
 
@@ -880,6 +883,7 @@ class NmpcBackend::Impl {
 
   void ResetWbcReferenceHistory() {
     diagonal_transition.Reset();
+    rear_touchdown_handoff.Reset();
     velocity_reference_limiter.Reset();
     for (auto& brake : swing_calf_brakes) brake.Reset();
     previous_wbc_reference_valid = false;
@@ -1066,12 +1070,27 @@ class NmpcBackend::Impl {
         auto reference = rbd_conversions->computeRbdStateFromCentroidalModel(desired_state, desired_input);
         output.shaped_swing_legs = stop_landing_reference->ShapeSwing(
             policy, measured_rbd_state, position_lower, position_upper, reference, stop_contact.descent);
-        if (output.shaped_swing_legs) {
+        const bool handoff = config.rear_touchdown_backshift_m > 0. && config.smooth_swing_xy &&
+            rear_touchdown_handoff.BeginTick(wbc_mode, output.shaped_swing_legs == 2,
+                                              period_seconds) && previous_wbc_reference_valid;
+        if (handoff) {
+          for (std::size_t j = 0; j < kJointsPerLeg; ++j) {
+            const auto i = kJointsPerLeg * rear_touchdown_handoff.leg() + j;
+            const auto index = 6 + model_joint_slots[i];
+            const auto next = rear_touchdown_handoff.Blend(j, previous_wbc_reference[i],
+                {reference(index), reference(18 + index)}, position_lower[i], position_upper[i],
+                model.velocityLimit(index));
+            reference(index) = next.position;
+            reference(18 + index) = next.velocity;
+          }
+        }
+        if (output.shaped_swing_legs || handoff) {
           desired_state = rbd_conversions->computeCentroidalStateFromRbdModel(reference);
           desired_input.tail<kJointCount>() = reference.tail<kJointCount>();
         }
       } else {
         stop_landing_reference->ResetSwing();
+        rear_touchdown_handoff.Reset();
       }
 
       std::array<double, kJointCount> raw_velocity{}, acceleration_limits{};
@@ -1126,10 +1145,17 @@ class NmpcBackend::Impl {
           ? std::make_optional(std::make_pair(recovery->position_m, recovery->velocity_mps))
           : std::nullopt;
       const double extra_height_acceleration = recovery ? recovery->extra_acceleration_limit_mps2 : 0.0;
-      wbc->setStanceHeightReference(vertical_reference, extra_height_acceleration);
+      const bool parked_anchor = planted && recovery && recovery->parked_four_support && planted->support_quiet;
+      const bool trial = parked_anchor && recovery->parked_recovery_trial;
+      wbc->setStanceHeightReference(vertical_reference, extra_height_acceleration, trial);
       output.stance_forward_correction_mps2 =
-          stable_stance && !stop_contact.active && !planted && wbc_mode == kStanceMode
+          stable_stance && !stop_contact.active && (!planted || parked_anchor) && wbc_mode == kStanceMode
               ? stance_forward_correction_mps2 : 0.;
+      if (parked_anchor && wbc_mode == kStanceMode && planted->forward_acceleration > 0.) {
+        // Both terms correct retreat. Do not add two position loops.
+        output.stance_forward_correction_mps2 =
+            std::max(output.stance_forward_correction_mps2, planted->forward_acceleration);
+      }
       wbc->setStanceForwardAcceleration(output.stance_forward_correction_mps2);
       output.desired_base_z_m = desired_state(8);
       if (smooth_stance || smooth_old_support) {
@@ -1209,7 +1235,8 @@ class NmpcBackend::Impl {
         const auto slot = model_joint_slots[i];
         pd_reference.position[i] = desired_state(12 + slot);
         pd_reference.velocity[i] = desired_input(12 + slot);
-        pd_reference.kp[i] = config.motion_joint_kp[i];
+        pd_reference.kp[i] = stop_contact.LandingKp(i, config.motion_joint_kp[i],
+            pd_reference.position[i] - measured_rbd_state(6 + slot));
         pd_reference.kd[i] = config.motion_joint_kd;
         measured_joints.position[i] = measured_rbd_state(6 + slot);
         measured_joints.velocity[i] = measured_rbd_state(24 + slot);
@@ -1381,7 +1408,7 @@ class NmpcBackend::Impl {
             const Eigen::Vector3d arm = data.oMf[frames[i]].translation() - com;
             feet[i] = {arm.x(), arm.y(), arm.z()};
           }
-          if (const auto balanced = BalanceParkedStance(feet, force_bounds, weight_n)) {
+          if (const auto balanced = BalanceParkedStance(feet, force_bounds, weight_n, recovery->weak_front_leg)) {
             target = *balanced;
             output.parked_load_balanced = true;
             stop_balancing_forces = true;
@@ -1494,7 +1521,7 @@ class NmpcBackend::Impl {
       if (wbc_reference) {
         wbc_reference->setContactMotionWeights(motion_weights);
         wbc_reference->setStopLandingReferences(landing_kinematics);
-        wbc_reference->setStanceHeightReference(vertical_reference, extra_height_acceleration);
+        wbc_reference->setStanceHeightReference(vertical_reference, extra_height_acceleration, trial);
         wbc_reference->setStanceForwardAcceleration(output.stance_forward_correction_mps2);
         wbc_reference->setMotorPdTorqueModel(pd_nominal, pd_lower, pd_upper);
         wbc_reference->setJointTorqueUpperBounds(feedforward_bounds);
@@ -1520,7 +1547,8 @@ class NmpcBackend::Impl {
           record.policy_sequence = policy.sequence;
           record.mode = wbc_mode;
           record.flags = (previous_wbc_reference_valid ? 1u : 0u) | (vertical_reference ? 2u : 0u) |
-              (config.use_joint_acceleration_decision ? 4u : 0u) | (has_previous_support ? 16u : 0u);
+              (config.use_joint_acceleration_decision ? 4u : 0u) | (has_previous_support ? 16u : 0u) |
+              (trial ? 128u : 0u);
           record.previous_ff = previous_model_ff;
           record.continuity_weight = continuity_weight;
           record.normal_force_weight = config.contact_normal_force_weight;
@@ -1736,6 +1764,7 @@ class NmpcBackend::Impl {
   double smooth_remaining = 0.;
   ContactForceRamp contact_force_ramp;
   TrotFeedforwardTransition diagonal_transition;
+  RearTouchdownHandoff rear_touchdown_handoff;
   JointVelocityReferenceLimiter velocity_reference_limiter;
   std::array<StanceJointReference, kJointCount> previous_wbc_reference{};
   std::array<SwingCalfBrake, kLegCount> swing_calf_brakes{};

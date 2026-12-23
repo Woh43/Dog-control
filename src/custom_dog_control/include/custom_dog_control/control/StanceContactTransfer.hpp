@@ -123,7 +123,7 @@ struct StopSwingDescent {
   double speed_mps = 0.;
 
   void Update(bool stopping, const PolicySample& policy, double dt) {
-    constexpr double window = .080;
+    constexpr double window = .100;
     if (!stopping || !policy.valid || !IsTrotMode(policy.mode) ||
         (policy.mode | policy.next_contact_mode) != kStanceMode ||
         !(policy.time_to_contact_change_s >= 0. && policy.time_to_contact_change_s <= window) ||
@@ -137,10 +137,13 @@ struct StopSwingDescent {
       return;
     }
     elapsed_s = std::min(window, elapsed_s + std::min(dt, .004));
-    const double u = elapsed_s / window;
+    // Finish the bounded correction before contact, even when the
+    // policy's last sample arrives a few ticks before the transition.
+    constexpr double duration = .080;
+    const double u = std::min(1., elapsed_s / duration);
     constexpr double depth = .0115;  // peak correction speed 0.216 m/s
     depth_m = depth * u * u * (3. - 2. * u);
-    speed_mps = depth * 6. * u * (1. - u) / window;
+    speed_mps = depth * 6. * u * (1. - u) / duration;
   }
 };
 
@@ -157,6 +160,19 @@ struct StanceContactTransferOutput {
   double qp_load_ratio = 0.;
   double supported_s = 0.;
   double weak_tripod_s = 0.;
+  std::array<double, kLegCount> tracking_assist{};
+  std::array<double, kLegCount> probe_evidence_s{};
+  bool attitude_rebalance = false;
+
+  // This is a bounded change to the sampled spring term, before the
+  // normal motor budget. Never increase a hip or an established support.
+  double LandingKp(std::size_t joint, double kp, double error) const {
+    const auto leg = joint / kJointsPerLeg;
+    if (!active || joint % kJointsPerLeg == 0 || tracking_assist[leg] <= 0. ||
+        !std::isfinite(error) || kp <= 0. || kp >= 200.) return kp;
+    const double increase = std::min({.20 * kp, 1. / std::max(.001, std::abs(error)), 200. - kp});
+    return kp + tracking_assist[leg] * increase;
+  }
   std::size_t previous_contact_mode = kStanceMode;
   std::array<double, kLegCount> load_fraction{};
   // Limited WBC test load. Excluded from estimator trust and stop completion.
@@ -216,13 +232,24 @@ class StanceContactTransfer {
   // Check the solved load, never the requested load. This is an additional
   // model consistency check, not contact evidence for the estimator.
   void ObserveSolution(bool valid, const std::array<double, kLegCount>& normal_n,
-                       double weight_n, double dt) {
+                       double weight_n, double dt,
+                       const std::array<double, kLegCount>& tracking_error = {},
+                       const std::array<bool, kLegCount>& quiet_residual = {}) {
     if (!verify_load_ || !output_.active || output_.complete) return;
     double total = 0.;
     for (const double force : normal_n) total += force;
     valid &= std::isfinite(total) && std::isfinite(weight_n) && weight_n > 0. &&
         std::isfinite(dt) && dt > 0.;
     output_.qp_load_ratio = valid ? total / weight_n : 0.;
+    for (std::size_t leg = 0; leg < kLegCount; ++leg) {
+      // The probe is only a model load. Require an independent stationary
+      // foot and joint residual before using the boundary hysteresis.
+      probe_response_[leg] = valid && dt <= .012 && quiet_residual[leg] &&
+          output_.qp_load_ratio >= .85 && normal_n[leg] >= .035 * weight_n &&
+          (output_.probe_fraction[leg] >= kMaxProbeFraction || output_.load_fraction[leg] == 1.);
+      stalled_[leg] = valid && dt <= .012 && quiet_residual[leg] &&
+          tracking_error[leg] >= .035 && tracking_error[leg] <= .18;
+    }
     // The other returning leg is on the wrong side of the old diagonal
     // to support the COM alone. Do not keep assigning it a large load
     // when the solver repeatedly gives it almost no normal force.
@@ -235,6 +262,12 @@ class StanceContactTransfer {
     }
     output_.weak_tripod_s = weak ? std::min(.040, output_.weak_tripod_s + std::min(dt, .004)) : 0.;
     const auto original = ContactFlags(output_.previous_contact_mode);
+    // Rebalance the known supports as soon as the COM stays outside the
+    // available tripod. The force slew and unverified-foot caps still apply.
+    const bool missing = valid && output_.priority_leg &&
+        output_.load_fraction[*output_.priority_leg] == 0.;
+    off_center_s_ = missing ? std::min(.024, off_center_s_ + std::min(dt, .004)) : 0.;
+    output_.redistribute |= off_center_s_ >= .024;
     double returning = std::numeric_limits<double>::infinity();
     bool unloaded = false;
     for (std::size_t leg = 0; leg < kLegCount; ++leg) {
@@ -251,11 +284,26 @@ class StanceContactTransfer {
   }
 
   void Advance(const FootVerticalKinematics& feet, double dt, bool quiet_for_probe = false,
-               bool attitude_ok = false) {
+               bool attitude_ok = false, bool attitude_warning = false) {
     if (!output_.active || output_.complete) return;
     output_.attitude_ok = attitude_ok && std::isfinite(dt) && dt > 0.;
+    if (verify_load_ && attitude_warning) {
+      // Request the existing force-limited allocation on this WBC tick.
+      // Do not promote a returning foot or wait for the QP deficit timer.
+      output_.attitude_rebalance = output_.redistribute = true;
+    }
     if (!output_.attitude_ok) output_.supported_s = 0.;
-    if (!std::isfinite(dt) || dt <= 0.) return;
+    if (!(dt > 0. && dt <= .012)) {
+      output_.probe_evidence_s.fill(0.);
+      probe_response_.fill(false);
+      plane_stable_ = false;
+      plane_stable_time_ = 0.;
+      output_.supported_s = 0.;
+      output_.attitude_ok = false;
+      // A delayed but finite kinematic sample still counts once on
+      // the original geometry path, never as an interval of probe evidence.
+      if (!std::isfinite(dt) || dt <= 0.) return;
+    }
     constexpr double settle_time_s = 0.008;  // Two typical 250 Hz updates.
     constexpr double load_ramp_s = 0.032;
     constexpr double max_height_error_m = 0.015;
@@ -275,7 +323,10 @@ class StanceContactTransfer {
     const auto original = ContactFlags(output_.previous_contact_mode);
     if (verify_load_) {
       const auto priority = PriorityLeg(feet, original);
-      if (priority != output_.priority_leg) output_.weak_tripod_s = 0.;
+      if (priority != output_.priority_leg) {
+        output_.weak_tripod_s = 0.;
+        off_center_s_ = 0.;
+      }
       output_.priority_leg = priority;
     }
     const bool valid = feet.valid && std::all_of(feet.height_m.begin(), feet.height_m.end(),
@@ -353,8 +404,15 @@ class StanceContactTransfer {
       const double probe_step = (kMaxProbeFraction / load_ramp_s) * observed_step;
       probe = probe_eligible && output_.load_fraction[leg] < 1.0
           ? std::min(kMaxProbeFraction, probe + probe_step) : std::max(0.0, probe - probe_step);
-      const bool plane_confirmed = tripod_probe && probe >= kMaxProbeFraction &&
-          std::abs(plane->gap_m) <= confirmed_plane_height_m;
+      auto& evidence = output_.probe_evidence_s[leg];
+      const bool near_plane = verify_load_ && tripod_probe && output_.attitude_ok &&
+          std::abs(plane->gap_m) <= .0085 && std::abs(plane->relative_velocity_mps) <= .025;
+      const bool verifying = near_plane && output_.load_fraction[leg] >= 1.;
+      const bool responsive = near_plane && probe_response_[leg] && (probe >= kMaxProbeFraction || verifying);
+      probe_response_[leg] = false;  // a solved sample counts once
+      evidence = responsive ? std::min(.120, evidence + observed_step) : 0.;
+      const bool plane_confirmed = tripod_probe && (probe >= kMaxProbeFraction || verifying) &&
+          (std::abs(plane->gap_m) <= confirmed_plane_height_m || evidence >= .120);
       const bool original_consistent = consistent_support &&
           std::abs(feet.height_m[leg] - feet.height_m[lower_support]) <= max_height_error_m &&
           std::abs(feet.velocity_mps[leg] - support_velocity) <= max_velocity_error_mps;
@@ -378,6 +436,28 @@ class StanceContactTransfer {
       } else if (consistent_time_[leg] >= settle_time_s) {
         output_.load_fraction[leg] = std::min(1.0, output_.load_fraction[leg] + fraction_step);
       }
+      // A stalled returning leg can remain ~25 mm above the lower sole
+      // even when the old diagonal disagrees. No extra search depth, load
+      // or estimator trust. Limit each assist to one short window per stop.
+      const bool lagging = verify_load_ && valid && output_.priority_leg == leg &&
+          !consistent && output_.load_fraction[leg] == 0. && probe == 0. &&
+          output_.gap_m[leg] > max_height_error_m && output_.gap_m[leg] < .060 &&
+          std::abs(output_.speed_error_mps[leg]) <= .15;
+      // A slow returning foot can stall inside the original 15 mm
+      // gate. Reuse the capped, time-limited spring assistance only for
+      // sustained error on that foot, never an established support.
+      const bool probe_stall = verify_load_ && tripod_probe && output_.attitude_ok &&
+          probe >= kMaxProbeFraction && !consistent && stalled_[leg] &&
+          output_.load_fraction[leg] == 0. && plane->gap_m > confirmed_plane_height_m &&
+          std::abs(plane->relative_velocity_mps) <= .025;
+      stalled_[leg] = false;
+      auto& dwell = lag_s_[leg];
+      dwell = (lagging || probe_stall) ? std::min(.024, dwell + observed_step) : 0.;
+      auto& assist = output_.tracking_assist[leg];
+      const bool activate = dwell >= .024 && assist_used_s_[leg] < .32;
+      if (activate) assist_used_s_[leg] += observed_step;
+      assist = valid ? std::clamp(assist + (activate ? observed_step / .060 : -observed_step / .024),
+                                  0., 1.) : 0.;
       if (valid && output_.load_fraction[leg] < 1.0) {
         // The lower old support is a conservative landing height on level ground.
         // A foot already this low receives a hold reference, including while
@@ -399,7 +479,7 @@ class StanceContactTransfer {
         gap = std::max(0.0, gap);
         // If the COM is outside the other tripod, bring the missing foot
         // down first. Never deepen the search or bypass contact qualification.
-        const bool priority = output_.priority_leg == leg && consistent_support &&
+        const bool priority = output_.priority_leg == leg && (consistent_support || assist > 0.) &&
             gap > max_height_error_m && output_.load_fraction[leg] == 0.;
         const double gain = priority ? 8.0 : landing_velocity_gain;
         output_.landing_vertical_reference[leg] = std::make_pair(
@@ -444,6 +524,9 @@ class StanceContactTransfer {
   }
 
   bool verify_load_ = false;
+  double off_center_s_ = 0.;
+  std::array<double, kLegCount> lag_s_{}, assist_used_s_{};
+  std::array<bool, kLegCount> probe_response_{}, stalled_{};
   static constexpr double kMaxProbeFraction = 0.05;
 
   struct DiagonalProjection {
@@ -662,8 +745,12 @@ class StanceContactTransfer {
     if (!feet.horizontal_valid) return std::nullopt;
     std::array<std::size_t, kLegCount> support{};
     std::size_t count = 0, pending = kLegCount;
+    // During the final 12 ms QP check, keep fitting the original tripod
+    // from fresh feedback. The fourth foot must not fit its own ground.
+    const bool verifying = verify_load_ && plane_stable_ && AllQualified();
     for (std::size_t leg = 0; leg < kLegCount; ++leg) {
-      if (output_.load_fraction[leg] >= 1.0) support[count++] = leg;
+      if (output_.load_fraction[leg] >= 1.0 && !(verifying && leg == plane_pending_leg_))
+        support[count++] = leg;
       else pending = leg;
     }
     if (count != 3) return std::nullopt;

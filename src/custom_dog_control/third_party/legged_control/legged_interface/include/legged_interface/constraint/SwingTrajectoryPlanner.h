@@ -32,7 +32,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <ocs2_core/reference/ModeSchedule.h>
 
 #include <ocs2_legged_robot/common/Types.h>
-#include <ocs2_legged_robot/foot_planner/SplineCpg.h>
+#include <ocs2_legged_robot/foot_planner/CubicSpline.h>
 
 namespace ocs2 {
 namespace legged_robot {
@@ -45,9 +45,12 @@ class SwingTrajectoryPlanner {
     scalar_t swingHeight = 0.1;
     scalar_t swingTimeScale = 0.15;  // swing phases shorter than this time will be scaled down in height and velocity
     scalar_t descentEasing = 0.0;  // [0,1], optional for zero-velocity touchdown
+    scalar_t softLandingApexPhase = 0.0;  // 0 keeps the original spline, [0.40,0.50] enables soft landing
   };
 
   SwingTrajectoryPlanner(Config config, size_t numFeet);
+
+  bool softLandingEnabled() const { return config_.softLandingApexPhase > 0.; }
 
   void update(const ModeSchedule& modeSchedule, scalar_t terrainHeight);
 
@@ -108,11 +111,11 @@ class SwingTrajectoryPlanner {
   const size_t numFeet_;
 
   struct HeightTrajectory {
-    HeightTrajectory(CubicSpline::Node start, scalar_t peak, CubicSpline::Node finish);
-    std::pair<scalar_t, scalar_t> sampleTime(scalar_t time, scalar_t easing) const;
-    SplineCpg spline;
-    scalar_t apexTime;
-    scalar_t descentDuration;
+    HeightTrajectory(CubicSpline::Node start, scalar_t peak, CubicSpline::Node finish, scalar_t apexPhase = 0.);
+    // Position and its time derivative, in world vertical coordinates.
+    std::pair<scalar_t, scalar_t> sample(scalar_t time, const Config& config) const;
+    scalar_t apexTime, endTime, endHeight, descentHeight;
+    CubicSpline rise, fall;
   };
   feet_array_t<std::vector<HeightTrajectory>> feetHeightTrajectories_;
   feet_array_t<std::vector<scalar_t>> feetHeightTrajectoriesEvents_;

@@ -206,7 +206,7 @@ bool UnitreeSystemInterface::ParseHardwareParameters() {
 std::vector<hardware_interface::StateInterface>
 UnitreeSystemInterface::export_state_interfaces() {
   std::vector<hardware_interface::StateInterface> interfaces;
-  interfaces.reserve(kJointCount * 5 + 7);
+  interfaces.reserve(kJointCount * 5 + 11);
   for (std::size_t i = 0; i < kJointCount; ++i) {
     const std::string name(kJointNames[i]);
     interfaces.emplace_back(name, hardware_interface::HW_IF_POSITION, &state_.position[i]);
@@ -222,6 +222,10 @@ UnitreeSystemInterface::export_state_interfaces() {
   interfaces.emplace_back("custom_dog", "io_timeout_count", &io_timeout_count_);
   interfaces.emplace_back("custom_dog", "motion_enabled", &motion_enabled_);
   interfaces.emplace_back("custom_dog", "startup_alignment", &startup_alignment_);
+  interfaces.emplace_back("custom_dog", "io_recovered_rounds", &io_recovered_rounds_);
+  interfaces.emplace_back("custom_dog", "io_last_event", &io_last_event_);
+  interfaces.emplace_back("custom_dog", "io_event_joint", &io_event_joint_);
+  interfaces.emplace_back("custom_dog", "io_motor_error", &io_motor_error_);
   return interfaces;
 }
 
@@ -444,6 +448,11 @@ hardware_interface::return_type UnitreeSystemInterface::read(
   communication_ok_ = sdk_->CommunicationOk() ? 1.0 : 0.0;
   // 累计的是电机通信失败次数；同一控制周期多电机失败会累计多次。
   io_timeout_count_ = static_cast<double>(sdk_->TotalFailures());
+  io_recovered_rounds_ = static_cast<double>(sdk_->RecoveredRounds());
+  const auto& event = sdk_->LastIoEvent();
+  io_last_event_ = static_cast<double>(event.event);
+  io_event_joint_ = event.joint;
+  io_motor_error_ = event.motor_error;
   consecutive_failures_ =
       sdk_->CommunicationOk() ? 0 : consecutive_failures_ + 1;
   if (!sdk_->CommunicationOk()) {

@@ -82,11 +82,12 @@ void WbcBase::setNominalHeightFeedback(scalar_t reference, scalar_t maxCorrectio
 }
 
 void WbcBase::setStanceHeightReference(std::optional<std::pair<scalar_t, scalar_t>> reference,
-                                       scalar_t extraMotionAcceleration) {
+                                       scalar_t extraMotionAcceleration, bool parkedTrial) {
   if ((reference && (!std::isfinite(reference->first) || !std::isfinite(reference->second))) ||
       !std::isfinite(extraMotionAcceleration) || extraMotionAcceleration < 0.0) {
     throw std::invalid_argument("invalid stance height reference");
   }
+  parkedTrial_ = parkedTrial;
   stanceHeightReference_ = reference;
   extraMotionHeightAcceleration_ = reference ? extraMotionAcceleration : 0.0;
 }
@@ -399,6 +400,13 @@ Task WbcBase::formulateBaseAccelTask(const vector_t& stateDesired, const vector_
       baseOrientationKp_.cwiseProduct(orientationError) +
       baseOrientationKd_.cwiseProduct(
           vDesired.segment<3>(3) - vMeasured_.segment<3>(3));
+
+  // Simulation comparison only, with a quiet planted reference. Bound the
+  // added z and pitch accelerations independently of the ordinary tasks.
+  if (parkedTrial_ && replaceStanceHeight && numStationaryContacts_ == info_.numThreeDofContacts) {
+    b(2) += std::clamp(20. * positionError.z(), -.6, .6);
+    b(4) += std::clamp(30. * orientationError.y(), -1.2, 1.2);
+  }
 
   // Correct the base-height objective only. Changing stateDesired(8) itself
   // would also move the desired feet in world coordinates.

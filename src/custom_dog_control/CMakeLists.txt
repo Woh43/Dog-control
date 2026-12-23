@@ -320,6 +320,7 @@ install(FILES
   launch/gazebo.launch.py
   launch/simulation_measurements.py
   launch/control_profiles.py
+  launch/trace_retention.py
   launch/fortress.launch.py
   launch/real.launch.py
   DESTINATION share/${PROJECT_NAME}/launch
@@ -376,6 +377,11 @@ if(BUILD_TESTING AND CUSTOM_DOG_CONTROL_BUILD_TESTING)
     NAME test_record_latest_rosbag
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/test/test_record_latest_rosbag.py
+  )
+  add_test(
+    NAME test_trace_retention
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test/test_trace_retention.py
   )
   # Check the installed paths consumed by real.launch.py without starting ROS.
   add_test(

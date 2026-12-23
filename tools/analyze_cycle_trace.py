@@ -348,6 +348,26 @@ def join_records(c, h):
             'requested_minus_controller_output_max_abs': 0.0 if pairs else None}, pairs
 
 
+def decode_transport(raw):
+    """Decode the optional 7-byte MotorTransport tail. Legacy logs have no marker."""
+    flags, sizes, queued, low, high, final, last_queue = map(int, raw)
+    labels = ('unknown', 'complete', 'timeout', 'partial', 'late', 'write_error',
+              'read_error', 'stale', 'excess', 'budget')
+    def result(code):
+        return labels[code] if 0 < code < len(labels) else None
+    present = bool(flags & 15)
+    wake_us = low + 256 * high if present else None
+    return dict(first_result=result(flags & 15), retried=bool(flags & 16) if present else None,
+                drained=bool(flags & 32) if present else None,
+                first_poll=(-1 if flags & 128 else int(bool(flags & 64))) if present else None,
+                first_bytes=(sizes & 31) if present else None,
+                first_queued=queued if present and queued != 255 else None,
+                first_wake_us=wake_us,
+                first_over_2ms_us=max(0, wake_us - 2000) if present else None,
+                last_result=result(final & 15), last_bytes=(16 if sizes & 32 else final >> 4) if present else None,
+                last_queued=last_queue if present and last_queue != 255 else None)
+
+
 def packet_analysis(h, deadline_ms):
     counts = Counter(); per_motor = {name: defaultdict(list) for name in NAMES}; last_feedback = [None]*12
     packet_rows = []; io = []; pending = []; last_read_sequence = None; fields = ('position', 'velocity', 'effort', 'kp', 'kd')
@@ -368,6 +388,13 @@ def packet_analysis(h, deadline_ms):
                 mf = int(m['flags'])
                 if not mf & 1: continue
                 counts['attempted_packets'] += 1
+                transport = decode_transport(m['reserved'])
+                if transport['first_result']:
+                    counts['first_' + transport['first_result']] += 1
+                    counts['resends'] += transport['retried']
+                    counts['late_reads'] += transport['drained']
+                    if transport['retried'] or transport['drained']:
+                        counts['validated_recovery_packets'] += bool(mf & 512)
                 counts['round_kind_' + str(int(round['kind'])) + '_packet_attempts'] += 1
                 start, returned, parsed = (int(m[k]) for k in ('sdk_start_ns', 'sdk_return_ns', 'parsed_ns'))
                 entry = per_motor[NAMES[j]]
@@ -421,7 +448,7 @@ def packet_analysis(h, deadline_ms):
                                     'source_write_time_ns': int(record['source_write_time_ns']), 'round_index': round_index,
                                     'round_kind': int(round['kind']), 'joint': NAMES[j], 'flags': mf, 'sdk_start_ns': start, 'sdk_return_ns': returned,
                                     'parsed_ns': parsed, 'tx_hex': bytes(m['tx']).hex(), 'rx_hex': bytes(m['rx']).hex(),
-                                    'tx_crc_ok': tx['crc_ok'], 'rx_crc_ok': rx['crc_ok'] if rx else None})
+                                    'tx_crc_ok': tx['crc_ok'], 'rx_crc_ok': rx['crc_ok'] if rx else None, **transport})
     return {'counts': dict(counts), 'whole_read_io_ms': stats(io), 'whole_read_over_deadline_count': sum(x > deadline_ms for x in io),
             'deadline_ms': deadline_ms, 'pending_write_to_sdk_start_ms': stats(pending),
             'motors': {name: {k: stats(v) for k, v in entry.items()} for name, entry in per_motor.items()}}, packet_rows
@@ -473,7 +500,7 @@ def analyze(trace_dir, csv_dir=None, deadline_ms=4.):
                          'Controller end_ns is before diagnostic publication and is not the complete manager scheduling cost.',
                          'SDK read trace excludes lifecycle Deactivate packets emitted outside the captured hardware read. SDK packets show host transmission, quantization and received feedback. They do not establish motor execution time, actual torque/current or measured foot forces.',
                          'Pending write to SDK start is a host-side delay. Header/SDK CLOCK_MONOTONIC and controller manager ROS timestamps are different domains; they are not subtracted.',
-                         'RX unexpected header is reported separately because the local SDK validates CRC without independently rejecting header bytes.',
+                         'Transport fields are null in older traces. Packet validation does not imply acceptance of the entire round.',
                          'Missing footer, truncation, ring loss, discarded records and intentional segment retention gaps limit waveform and worst-case claims.']}
     if csv_dir is not None:
         target = Path(csv_dir); target.mkdir(parents=True, exist_ok=True)

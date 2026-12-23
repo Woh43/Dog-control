@@ -1,5 +1,5 @@
 # 真机差异覆盖层；real.launch.py 先读取 controllers.yaml，再按节点的参数键覆盖本文件。
-# 本文件维护真机专用覆盖。控制频率、速度限制和步态继承公共配置。
+# 真机单独指定手柄布局与速度范围，控制频率和步态周期继承公共配置。
 # 串口、电机方向、标定角及急停确认由 real.launch.py 参数传给硬件 xacro，不在这里重复配置。
 controller_manager:
   ros__parameters:
@@ -18,9 +18,18 @@ nmpc_wbc_controller:
     use_sim_ground_truth: false
     # SDK effort 的物理含义尚未标定，真机只记录反馈幅值。WBC 和发包各自约束命令力矩。
     fault_on_effort_limit: false
-    # 使用旧 event2joy 的整套轴映射与 LT 组合键；与公共文件的 legacy_joy_y_right 单轴符号开关不同。
-    # 此布局中 vx=-LY、vy=-RX、yaw=-LX，已反射到 REP-103；需 START 标定后显式请求站立/Trot。
+    # 使用 event2joy 原始轴顺序与 LT 组合键；与公共文件的 legacy_joy_y_right 单轴符号开关不同。
+    # 此布局中 vx=-LY、vy=-LX、yaw=-RX，已反射到 REP-103；需 START 标定后显式请求站立/Trot。
     legacy_joy_layout: true
+    # 左摇杆前推越过 8% 死区后请求 0.20–3.0 m/s，回中为零。倒车与横移独立限速。
+    # 手柄后拉请求 0.20–1.0 m/s，速度上限也适用于 /cmd_vel。
+    joystick_min_forward_m_s: 0.20
+    velocity_limit_x: 3.0
+    joystick_min_reverse_m_s: 0.20
+    velocity_limit_x_reverse: 1.0
+    velocity_limit_y: 0.6
+    # 右摇杆水平轴控制偏航，单位 rad/s。
+    velocity_limit_yaw: 3.0
     # 微小倒车请求进入停车等待，起步和停车仍有独立门槛。
     trot_exit_speed_m_s: 0.015
     # 禁用仿真趴姿保持；真机常规 PASSIVE/CALIBRATION/FAULT 禁止运动输出，发送停止包。

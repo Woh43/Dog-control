@@ -87,6 +87,7 @@ class FortressAcceptance(Node):
         self.simulation_verified = False
         self.joy_limits = None
         self.joy_reverse_limit = None
+        self.joy_reverse_min = 0.0
         self.joy_forward_min = 0.0
         self.motion_guard = PhysicsMotionGuard(args)
         self.mode_history = []
@@ -177,13 +178,13 @@ class FortressAcceptance(Node):
             if not client.wait_for_service(timeout_sec=self.args.telemetry_timeout):
                 raise RuntimeError("controller parameter service unavailable")
             keys = ["velocity_limit_x", "velocity_limit_y", "velocity_limit_yaw",
-                    "velocity_limit_x_reverse", "joystick_min_forward_m_s"]
+                    "velocity_limit_x_reverse", "joystick_min_forward_m_s", "joystick_min_reverse_m_s"]
             future = client.call_async(GetParameters.Request(names=keys + ["legacy_joy_layout"]))
             rclpy.spin_until_future_complete(self, future, timeout_sec=self.args.telemetry_timeout)
             if not future.done() or future.result() is None:
                 raise RuntimeError("could not read the controller's legacy Joy limits")
             values = future.result().values
-            if len(values) != 6 or not values[5].bool_value:
+            if len(values) != 7 or not values[6].bool_value:
                 raise RuntimeError("legacy Joy test requires legacy_joy_layout:=true")
             limits = tuple(value.double_value for value in values[:3])
             if not all(math.isfinite(value) and value > 0 for value in limits):
@@ -195,6 +196,9 @@ class FortressAcceptance(Node):
             self.joy_limits = limits
             self.joy_reverse_limit = values[3].double_value
             self.joy_forward_min = values[4].double_value
+            self.joy_reverse_min = values[5].double_value
+            if not 0.0 <= self.joy_reverse_min <= self.joy_reverse_limit:
+                raise ValueError(f"invalid active controller reverse minimum: {self.joy_reverse_min}")
             if not 0.0 <= self.joy_forward_min <= limits[0]:
                 raise ValueError(f"invalid active controller forward minimum: {self.joy_forward_min}")
             if not math.isfinite(self.joy_reverse_limit) or self.joy_reverse_limit < 0.0:
@@ -209,6 +213,12 @@ class FortressAcceptance(Node):
                 raise ValueError("active controller does not allow reverse motion")
             limits = (self.joy_reverse_limit, *limits[1:])
         normalized = tuple(-speed / limit for speed, limit in zip((vx, vy, yaw), limits))
+        if vx < 0.0 and self.joy_reverse_min > 0.0:
+            if not self.joy_reverse_min <= -vx <= limits[0]:
+                raise ValueError(f"reverse speed {vx:g} outside Joy range [-{limits[0]:g}, -{self.joy_reverse_min:g}]")
+            span = limits[0] - self.joy_reverse_min
+            u = max(1e-6, (-vx - self.joy_reverse_min) / span) if span else 1.0
+            normalized = (u, *normalized[1:])
         if vx > 0.0 and self.joy_forward_min > 0.0:
             if not self.joy_forward_min <= vx <= limits[0]:
                 raise ValueError(f"forward speed {vx:g} outside Joy range [{self.joy_forward_min:g}, {limits[0]:g}]")
@@ -221,7 +231,7 @@ class FortressAcceptance(Node):
         axes = tuple(math.copysign(LEGACY_JOY_DEADBAND + (1.0 - LEGACY_JOY_DEADBAND) * abs(value),
                                   value) if value else 0.0 for value in normalized)
         joy = Joy()
-        joy.axes = [axes[2], axes[0], -1.0, axes[1], 0.0, -1.0]
+        joy.axes = [axes[1], axes[0], -1.0, axes[2], 0.0, -1.0]
         joy.buttons = [0] * 10
         if button is not None:
             joy.buttons[button] = 1

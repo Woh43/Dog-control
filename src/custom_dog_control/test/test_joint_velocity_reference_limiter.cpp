@@ -5,6 +5,7 @@
 #include <limits>
 
 #include "custom_dog_control/control/JointVelocityReferenceLimiter.hpp"
+#include "custom_dog_control/control/RearTouchdownHandoff.hpp"
 #include "custom_dog_control/control/StanceJointReference.hpp"
 #include "custom_dog_control/control/SwingCalfBrake.hpp"
 
@@ -17,6 +18,48 @@ JointArray Filled(double value) {
   JointArray result;
   result.fill(value);
   return result;
+}
+
+TEST(RearTouchdownHandoff, OnlyIncomingRearLegRejoinsMovingPolicyOverFortyMilliseconds) {
+  constexpr double dt = .004;
+  for (const auto mode : {kTrotFrRlMode, kTrotFlRrMode}) {
+    RearTouchdownHandoff handoff;
+    const auto next = mode == kTrotFrRlMode ? kTrotFlRrMode : kTrotFrRlMode;
+    EXPECT_FALSE(handoff.BeginTick(mode, true, dt));
+    EXPECT_FALSE(handoff.BeginTick(mode, true, dt));
+    StanceJointReference joint{.4, .5};
+    for (int tick = 1; tick < 10; ++tick) {
+      ASSERT_TRUE(handoff.BeginTick(next, true, dt));
+      EXPECT_EQ(handoff.leg(), mode == kTrotFrRlMode ? 2u : 3u);
+      const double target = .5 + .5 * tick * dt;
+      const auto command = handoff.Blend(0, joint, {target, .5}, -.8, .8, 6.);
+      EXPECT_GT(command.position, joint.position);
+      EXPECT_LT(command.position, target);
+      EXPECT_LE(command.velocity, 6.);
+      if (tick == 1) EXPECT_LT(command.position - joint.position, .003);
+      if (tick == 9) EXPECT_LT(target - command.position, .001);
+      joint = command;
+    }
+    EXPECT_FALSE(handoff.BeginTick(next, true, dt));
+    EXPECT_FALSE(handoff.BeginTick(next, true, dt));
+  }
+}
+
+TEST(RearTouchdownHandoff, RespectsJointLimitsAndDropsStaleSwingHistory) {
+  RearTouchdownHandoff handoff;
+  constexpr double dt = .004;
+  EXPECT_FALSE(handoff.BeginTick(kTrotFrRlMode, false, dt));
+  EXPECT_FALSE(handoff.BeginTick(kTrotFlRrMode, true, dt));
+  ASSERT_TRUE(handoff.BeginTick(kTrotFrRlMode, true, dt));
+  const auto bounded = handoff.Blend(1, {.8, 1.}, {.8, 1.}, -.8, .8, 2.);
+  EXPECT_DOUBLE_EQ(bounded.position, .8);
+  EXPECT_DOUBLE_EQ(bounded.velocity, 0.);
+  EXPECT_FALSE(handoff.BeginTick(kStanceMode, false, dt));
+  EXPECT_FALSE(handoff.BeginTick(kTrotFlRrMode, true, dt));
+  EXPECT_FALSE(handoff.BeginTick(kTrotFrRlMode, true, .015));
+  EXPECT_FALSE(handoff.BeginTick(kTrotFrRlMode, true, dt));
+  handoff.Reset();
+  EXPECT_FALSE(handoff.BeginTick(kTrotFlRrMode, true, dt));
 }
 
 TEST(SwingCalfBrake, NearLimitBrakesTheSharedPositionVelocityPair) {

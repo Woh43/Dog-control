@@ -497,6 +497,27 @@ TEST_F(WbcContactBounds, StopHeightReferenceReplacesOnlyVerticalFeedback) {
   EXPECT_NEAR((wbc.BaseTask(state, input, measured).b_ - legacy.b_).norm(), 0., 1e-12);
 }
 
+TEST_F(WbcContactBounds, PlantedTrialBoundsHeightAndPitchAndClearsOnExit) {
+  auto state = ocs2::vector_t::Zero(robot.info.stateDim).eval();
+  auto input = ocs2::vector_t::Zero(robot.info.inputDim).eval();
+  auto measured = ocs2::vector_t::Zero(2 * robot.info.generalizedCoordinatesNum).eval();
+  state(8) = .34;
+  measured(1) = -.10;
+  measured(5) = .28;
+  const auto height = std::make_pair(.34, 0.);
+  wbc.setStanceHeightReference(height);
+  const auto ordinary = wbc.BaseTask(state, input, measured);
+  wbc.setStanceHeightReference(height, 0., true);
+  const auto trial = wbc.BaseTask(state, input, measured);
+  auto delta = (trial.b_ - ordinary.b_).eval();
+  EXPECT_NEAR(delta(2), .6, 1e-10);
+  EXPECT_NEAR(delta(4), 1.2, 1e-10);
+  delta(2) = delta(4) = 0.;
+  EXPECT_NEAR(delta.norm(), 0., 1e-10);
+  wbc.setStanceHeightReference(height);
+  EXPECT_NEAR((wbc.BaseTask(state, input, measured).b_ - ordinary.b_).norm(), 0., 1e-10);
+}
+
 TEST_F(WbcContactBounds, MovingHeightRecoveryAddsBoundedUpwardFeedbackOnly) {
   auto state = ocs2::vector_t::Zero(robot.info.stateDim).eval();
   auto input = ocs2::vector_t::Zero(robot.info.inputDim).eval();
@@ -566,13 +587,24 @@ TEST(StanceHeightRecovery, PersistentTiltRequiresConfirmedParkingAndStableStance
     recovery.StartAfterParking(.338, 0., confirmed, false);
     for (int i = 0; i < 36; ++i) recovery.ObserveParkedTilt(true, .075, .004);
     EXPECT_FALSE(anchored());
-    recovery.ObserveParkedTilt(true, .035, .004);
+    recovery.ObserveParkedTilt(true, .010, .004);
     for (int i = 0; i < 36; ++i) recovery.ObserveParkedTilt(true, .075, .004);
     EXPECT_FALSE(anchored());
     recovery.ObserveParkedTilt(false, .075, .004);
     recovery.ObserveParkedTilt(true, .075, .3);
     EXPECT_FALSE(anchored());
-    for (int i = 0; i < 38; ++i) recovery.ObserveParkedTilt(true, .075, .004);
+    for (int i = 0; i < 74; ++i) recovery.ObserveParkedTilt(true, .018, .004);
+    EXPECT_FALSE(anchored());
+    recovery.ObserveParkedTilt(true, .018, .004);
+    EXPECT_EQ(anchored(), confirmed);
+    for (int i = 0; i < 120; ++i) recovery.ObserveParkedTilt(true, .012, .004);
+    EXPECT_EQ(anchored(), confirmed);
+    for (int i = 0; i < 99; ++i) recovery.ObserveParkedTilt(true, .008, .004);
+    EXPECT_EQ(anchored(), confirmed);
+    recovery.ObserveParkedTilt(true, .008, .004);
+    EXPECT_FALSE(anchored());
+    recovery.ObserveReverseSag(true, true);
+    for (int i = 0; i < 120; ++i) recovery.ObserveParkedTilt(true, 0., .004);
     EXPECT_EQ(anchored(), confirmed);
   }
   recovery.StartAfterParking(.31, 0., true, true);

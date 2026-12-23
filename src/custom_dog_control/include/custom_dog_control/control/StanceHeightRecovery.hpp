@@ -19,6 +19,10 @@ struct StanceHeightReference {
   std::size_t episode = 0;
   double nominal_support_offset_m = 0.;
   bool parked_four_support = false;
+  bool parked_recovery_trial = false;
+  bool weak_front_support = false;
+  std::optional<std::size_t> weak_front_leg = std::nullopt;
+  bool allow_tracking_replan = false;
 };
 
 class StanceHeightRecovery {
@@ -27,6 +31,7 @@ class StanceHeightRecovery {
     reference_.reset();
     parked_on_confirmed_support_ = false;
     tilt_dwell_s_ = center_dwell_s_ = 0.;
+    leveling_ = false;
     center_error_m_ = std::numeric_limits<double>::quiet_NaN();
     standing_up_ = false;
   }
@@ -68,6 +73,10 @@ class StanceHeightRecovery {
   }
 
   bool active() const { return reference_.has_value(); }
+  bool parked() const { return parked_on_confirmed_support_; }
+  void RequestParkedRecovery() {
+    if (parked()) reference_->anchor_confirmed_support = true;
+  }
 
   void StartAfterParking(double z_m, double vz_mps, bool support_confirmed, bool recover_height) {
     Start(z_m, vz_mps, support_confirmed && recover_height);
@@ -90,15 +99,20 @@ class StanceHeightRecovery {
   void ObserveParkedTilt(bool stable_stance, double tilt_rad, double dt_s,
                          bool off_center = false) {
     if (!parked_on_confirmed_support_ || reference_->anchor_confirmed_support) return;
-    constexpr double trigger_rad = 0.05235987756;  // 3 degrees
-    constexpr double dwell_s = 0.15;
-    if (!stable_stance || !std::isfinite(tilt_rad) || (!off_center && tilt_rad < trigger_rad) ||
+    constexpr double degree = 0.017453292519943295;
+    const bool eligible = leveling_ ? !off_center && std::abs(tilt_rad) <= .5 * degree
+                                    : off_center || std::abs(tilt_rad) >= degree;
+    if (!stable_stance || !std::isfinite(tilt_rad) || !eligible ||
         !std::isfinite(dt_s) || dt_s <= 0.0 || dt_s > 0.02) {
       tilt_dwell_s_ = 0.0;
       return;
     }
-    tilt_dwell_s_ += dt_s;
-    if (tilt_dwell_s_ >= dwell_s) reference_->anchor_confirmed_support = true;
+    tilt_dwell_s_ += std::min(dt_s, .004);
+    const double dwell = leveling_ ? .40 : (off_center ? .15 : .30);
+    if (tilt_dwell_s_ >= dwell) {
+      leveling_ = !leveling_;
+      tilt_dwell_s_ = 0.;
+    }
   }
 
   std::optional<StanceHeightReference> Advance(double dt_s, double target_height_m,
@@ -123,7 +137,11 @@ class StanceHeightRecovery {
     if (!std::isfinite(position) || !std::isfinite(velocity)) return std::nullopt;
     reference_->position_m = position;
     reference_->velocity_mps = velocity;
-    return reference_;
+    // Only release the tilt request. Height, load and COM recovery own
+    // independent anchors and must survive an already level body.
+    auto sample = *reference_;
+    sample.anchor_confirmed_support |= leveling_;
+    return sample;
   }
 
  private:
@@ -132,6 +150,7 @@ class StanceHeightRecovery {
   double tilt_dwell_s_ = 0.0;
   double center_dwell_s_ = 0.;
   double center_error_m_ = std::numeric_limits<double>::quiet_NaN();
+  bool leveling_ = false;
   bool standing_up_ = false;
   std::size_t episode_ = 0;
 };

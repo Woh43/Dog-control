@@ -40,10 +40,10 @@ inline constexpr std::array<std::string_view, kJointCount> kJointNames = {
 inline constexpr std::array<std::string_view, kLegCount> kFootFrameNames = {
     "FR_foot", "FL_foot", "RR_foot", "RL_foot"};
 
-// 与 controllers.yaml 的 34 cm 几何站姿同步，供未指定站姿参数时使用。
-inline constexpr double kDefaultNominalHeightM = 0.34;
+// 与 controllers.yaml 的 32 cm 几何站姿同步，供未指定站姿参数时使用。
+inline constexpr double kDefaultNominalHeightM = 0.32;
 inline constexpr auto kDefaultNominalJointPositions = [] {
-  constexpr std::array<double, kJointsPerLeg> angles{0.0, 0.777080571972, -1.449935570827};
+  constexpr std::array<double, kJointsPerLeg> angles{0.0, 0.848642630032, -1.587837621853};
   std::array<double, kJointCount> positions{};
   for (std::size_t i = 0; i < positions.size(); ++i) {
     positions[i] = angles[i % kJointsPerLeg];

@@ -19,7 +19,7 @@ def main():
     script = prefix / 'lib/custom_dog_control/record_latest_rosbag.py'
     qos = share / 'config/rosbag_qos.yaml'
     launch = share / 'launch/real.launch.py'
-    for path in (script, qos, launch):
+    for path in (script, qos, launch, launch.with_name('trace_retention.py')):
         if not path.is_file():
             raise RuntimeError(f'Missing installed rosbag asset: {path}; rebuild/install the package')
     if not os.access(script, os.X_OK):

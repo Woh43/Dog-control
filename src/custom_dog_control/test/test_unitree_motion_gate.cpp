@@ -161,6 +161,8 @@ class MotorPtys {
   }
   bool valid() const { return !invalid_.load(); }
   void CorruptReplyFor(int motor) { corrupt_reply_motor_.store(motor); }
+  void DropOnce(int motor) { drop_once_.store(motor); }
+  void ShortReplyFor(int motor) { short_reply_.store(motor); }
   void DropReplyFor(int motor) { drop_reply_motor_.store(motor); }
   void WrongIdReplyFor(int motor) { wrong_id_reply_motor_.store(motor); }
   void WrongModeReplyFor(int motor) { wrong_mode_reply_motor_.store(motor); }
@@ -189,6 +191,8 @@ class MotorPtys {
         packets_[leg * 3 + id] = packet;
         history_.push_back({leg * 3 + id, packet});
       }
+      int once = static_cast<int>(leg * 3 + id);
+      if (drop_once_.compare_exchange_strong(once, -1)) continue;
       if (drop_reply_motor_.load() == static_cast<int>(leg * 3 + id)) continue;
       std::array<std::uint8_t, 16> reply{};
       reply[0] = 0xfd;
@@ -207,8 +211,9 @@ class MotorPtys {
       reply[14] = crc & 0xff;
       reply[15] = crc >> 8;
       if (corrupt_reply_motor_.load() == static_cast<int>(leg * 3 + id)) reply[14] ^= 1;
-      const auto written = ::write(masters_[leg], reply.data(), reply.size());
-      if (written != static_cast<ssize_t>(reply.size())) invalid_.store(true);
+      const std::size_t size = short_reply_.load() == motor_index ? 7 : reply.size();
+      const auto written = ::write(masters_[leg], reply.data(), size);
+      if (written != static_cast<ssize_t>(size)) invalid_.store(true);
     }
   }
   void Respond() {
@@ -256,6 +261,7 @@ class MotorPtys {
   std::array<Packet, kJointCount> packets_{};
   std::vector<Seen> history_;
   std::atomic<bool> stopping_{false}, invalid_{false};
+  std::atomic<int> drop_once_{-1}, short_reply_{-1};
   std::atomic<int> corrupt_reply_motor_{-1}, drop_reply_motor_{-1};
   std::atomic<int> wrong_id_reply_motor_{-1}, wrong_mode_reply_motor_{-1};
   std::atomic<int> motor_error_reply_motor_{-1};
@@ -448,6 +454,10 @@ TEST(UnitreeCycleTrace, CapturesDistinctTransportDecodeIdentityModeAndMotorFailu
     if (kind == 0) {
       EXPECT_FALSE(packet.flags & (2u | 4u));
       EXPECT_EQ(packet.received_id, -1);
+      EXPECT_EQ(packet.reserved[0] & 15, static_cast<int>(motor_io::Result::Timeout));
+      EXPECT_EQ(packet.reserved[0] & 48, 0);
+      EXPECT_EQ(packet.reserved[1] & 31, 0);
+      EXPECT_EQ(packet.reserved[2], 0);
     } else if (kind == 1) {
       EXPECT_EQ(packet.flags & (2u | 4u), 2u | 4u);
       EXPECT_FALSE(packet.flags & 8u);
@@ -795,6 +805,148 @@ class UnitreeMotionGate : public ::testing::Test {
   rclcpp::Time time_{0};
   rclcpp::Duration period_{0, 4000000};
 };
+
+class ParallelRecovery : public UnitreeMotionGate {
+ protected:
+  bool ParallelLegIoEnabled() const override { return true; }
+  double failures_before_injection_ = 0;
+  void Prime() {
+    if (State("custom_dog/calibrated") < 0.5) CalibrateAndClaim();
+    // Ordinary CFS may delay a PTY peer during setup. Establish a clean
+    // disabled baseline before arming. Never repeat the injection itself.
+    Set("custom_dog/motion_enabled", 0.);
+    unsigned clean = 0;
+    for (unsigned i = 0; i < 4 * motor_io::kCleanRounds && clean < motor_io::kCleanRounds; ++i) {
+      ASSERT_EQ(Write(), hardware_interface::return_type::OK);
+      ASSERT_EQ(Read(), hardware_interface::return_type::OK);
+      clean = State("custom_dog/communication_ok") > 0.5 ? clean + 1 : 0;
+    }
+    ASSERT_EQ(clean, motor_io::kCleanRounds);
+    EnableTorque();
+    failures_before_injection_ = State("custom_dog/io_timeout_count");
+    motors_.ClearHistory();
+  }
+  int Requests(int motor) const {
+    int count = 0;
+    for (const auto& item : motors_.history()) if (item.index == motor) ++count;
+    return count;
+  }
+};
+
+TEST(RecoveryWindow, FourLateRepliesAreIndependentOfOneGlobalRetry) {
+  using namespace motor_io;
+  std::atomic<bool> claimed{false};
+  Attempt late;
+  late.result = Result::Late;
+  late.queued = 16;
+  for (int i = 0; i < 4; ++i)
+    EXPECT_EQ(RecoveryAction(late, 16, 100'000, claimed), Action::ReadQueued);
+  EXPECT_FALSE(claimed.load());
+  EXPECT_EQ(RecoveryAction(late, 16, 0, claimed), Action::Fail);
+  EXPECT_EQ(RecoveryAction(late, 17, 100'000, claimed), Action::Fail);
+  late.bytes = 16;
+  EXPECT_EQ(RecoveryAction(late, 0, 1, claimed), Action::AcceptRead);
+  Attempt empty;
+  empty.queued = 0;
+  EXPECT_EQ(RecoveryAction(empty, 0, 299'999, claimed), Action::Fail);
+  EXPECT_EQ(RecoveryAction(empty, 1, 400'000, claimed), Action::Fail);
+  EXPECT_EQ(RecoveryAction(empty, -1, 400'000, claimed), Action::Fail);
+  EXPECT_EQ(RecoveryAction(empty, 0, 400'000, claimed), Action::Resend);
+  EXPECT_EQ(RecoveryAction(empty, 0, 400'000, claimed), Action::Fail);
+  EXPECT_EQ(RecoveryAction(empty, 16, 400'000, claimed), Action::ReadQueued);
+}
+
+TEST_F(ParallelRecovery, ReplacementWithDeviceErrorStillDisablesMotion) {
+  ASSERT_NO_FATAL_FAILURE(Prime());
+  motors_.DropOnce(6);
+  motors_.MotorErrorReplyFor(6);
+  ASSERT_EQ(Write(), hardware_interface::return_type::OK);
+  ASSERT_EQ(Read(), hardware_interface::return_type::OK);
+  EXPECT_EQ(Requests(6), 2);
+  EXPECT_EQ(State("custom_dog/io_last_event"), static_cast<int>(motor_io::Event::DeviceError));
+  EXPECT_EQ(State("custom_dog/io_event_joint"), 6.);
+  EXPECT_GT(State("custom_dog/io_motor_error"), 0.);
+  EXPECT_EQ(State("custom_dog/io_recovered_rounds"), 0.);
+  EXPECT_EQ(State("custom_dog/motion_enabled"), 0.);
+}
+
+TEST_F(ParallelRecovery, SingleLostHipReplyRequiresARealValidatedReplacement) {
+  ASSERT_NO_FATAL_FAILURE(Prime());
+  motors_.DropOnce(6);
+  EnableTorque();
+  EXPECT_EQ(Requests(6), 2);
+  const auto history = motors_.history();
+  ASSERT_EQ(history.size(), 13u);
+  std::vector<MotorPtys::Packet> sent;
+  for (const auto& item : history) if (item.index == 6) sent.push_back(item.packet);
+  ASSERT_EQ(sent.size(), 2u);
+  EXPECT_EQ(sent[0], sent[1]);
+  EXPECT_EQ(State("custom_dog/io_timeout_count"), failures_before_injection_);
+  EXPECT_EQ(State("custom_dog/io_recovered_rounds"), 1.);
+  EXPECT_EQ(State("custom_dog/io_last_event"), static_cast<int>(motor_io::Event::RetryRecovered));
+  // No retries on adjacent difficult rounds, even on another UART.
+  motors_.DropOnce(9);
+  ASSERT_EQ(Write(), hardware_interface::return_type::OK);
+  ASSERT_EQ(Read(), hardware_interface::return_type::OK);
+  EXPECT_EQ(Requests(9), 2);
+  EXPECT_EQ(State("custom_dog/communication_ok"), 0.);
+  EXPECT_EQ(State("custom_dog/motion_enabled"), 0.);
+  ASSERT_EQ(Read(), hardware_interface::return_type::OK);
+  ExpectDisabled();
+}
+
+TEST_F(ParallelRecovery, RecoveryRearmsAfterCleanRounds) {
+  ASSERT_NO_FATAL_FAILURE(Prime());
+  motors_.DropOnce(9);
+  EnableTorque();
+  for (unsigned i = 0; i < motor_io::kCleanRounds; ++i) EnableTorque();
+  motors_.DropOnce(9);
+  EnableTorque();
+  EXPECT_EQ(State("custom_dog/io_recovered_rounds"), 2.);
+  EXPECT_EQ(Requests(9), 4 + static_cast<int>(motor_io::kCleanRounds));
+}
+
+TEST_F(ParallelRecovery, PersistentSilenceCannotKeepTorqueEnabled) {
+  ASSERT_NO_FATAL_FAILURE(Prime());
+  motors_.DropReplyFor(9);
+  ASSERT_EQ(Write(), hardware_interface::return_type::OK);
+  ASSERT_EQ(Read(), hardware_interface::return_type::OK);
+  EXPECT_EQ(Requests(9), 2);
+  EXPECT_EQ(State("custom_dog/communication_ok"), 0.);
+  EXPECT_EQ(State("RL_hip_joint/valid"), 0.);
+  const auto packets = motors_.packets();
+  EXPECT_EQ(packets[10][2] >> 4, 0);
+  EXPECT_EQ(packets[11][2] >> 4, 0);
+  EXPECT_EQ(State("custom_dog/io_last_event"), static_cast<int>(motor_io::Event::RetryFailed));
+  ASSERT_EQ(Read(), hardware_interface::return_type::OK);
+  ExpectDisabled();
+  EXPECT_EQ(Read(), hardware_interface::return_type::ERROR);
+  ExpectDisabled();
+}
+
+TEST_F(ParallelRecovery, NeverRetryPartialCorruptIdentityOrMotorFault) {
+  for (int fault = 0; fault < 5; ++fault) {
+    SCOPED_TRACE(fault);
+    ASSERT_NO_FATAL_FAILURE(Prime());
+    if (fault == 0) motors_.ShortReplyFor(6);
+    if (fault == 1) motors_.MotorErrorReplyFor(6);
+    if (fault == 2) motors_.WrongModeReplyFor(6);
+    if (fault == 3) motors_.WrongIdReplyFor(6);
+    if (fault == 4) motors_.CorruptReplyFor(6);
+    ASSERT_EQ(Write(), hardware_interface::return_type::OK);
+    ASSERT_EQ(Read(), hardware_interface::return_type::OK);
+    EXPECT_EQ(Requests(6), 1);
+    EXPECT_EQ(State("custom_dog/communication_ok"), 0.);
+    EXPECT_EQ(State("RR_hip_joint/valid"), 0.);
+    motors_.ShortReplyFor(-1);
+    motors_.MotorErrorReplyFor(-1);
+    motors_.WrongModeReplyFor(-1);
+    motors_.WrongIdReplyFor(-1);
+    motors_.CorruptReplyFor(-1);
+    ASSERT_EQ(Read(), hardware_interface::return_type::OK);
+    ExpectDisabled();
+  }
+}
 
 TEST_F(UnitreeMotionGate, UncalibratedAndCalibratingRemainDisabled) {
   ASSERT_EQ(hardware_.perform_command_mode_switch(names_, {}), hardware_interface::return_type::OK);

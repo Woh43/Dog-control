@@ -37,17 +37,17 @@ def parse_levels(value):
     return result
 
 
-def legacy_longitudinal_cases(levels, signs, lower, upper, reverse_limit, explicit):
+def legacy_longitudinal_cases(levels, signs, lower, upper, reverse_limit, explicit, reverse_min=0.0):
     """Filter only the default sweep. Never substitute a different explicit test speed."""
     cases = []
     for magnitude in levels:
         for sign in signs:
-            valid = lower <= magnitude <= upper if sign > 0 else magnitude <= reverse_limit
+            valid = lower <= magnitude <= upper if sign > 0 else reverse_min <= magnitude <= reverse_limit
             if valid:
                 cases.append((magnitude, sign))
             elif explicit:
                 raise ValueError(f"speed {sign*magnitude:g} outside active Joy range "
-                                 f"[-{reverse_limit:g}, 0] or [{lower:g}, {upper:g}]")
+                                 f"[-{reverse_limit:g}, {-reverse_min:g}] or [{lower:g}, {upper:g}]")
     if any(not any(s == sign for _, s in cases) for sign in signs):
         raise ValueError("no supported longitudinal Joy test level for a requested direction")
     return cases
@@ -347,7 +347,7 @@ def main():
         if args.legacy_joy and "x" in axes:
             cases["x"] = legacy_longitudinal_cases(
                 levels["x"], signs, node.joy_forward_min, node.joy_limits[0],
-                node.joy_reverse_limit, args.vx_levels is not None)
+                node.joy_reverse_limit, args.vx_levels is not None, node.joy_reverse_min)
         report["signed_test_levels"] = {axis: [m*s for m, s in seq] for axis, seq in cases.items()}
         report["simulation_preflight_passed"] = True
         node.hold("initial_stance", 3.0, "MPC_STANCE")

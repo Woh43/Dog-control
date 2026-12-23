@@ -290,7 +290,7 @@ TEST(StaticSupport, SymmetricNominalStanceSupportsFourFeet) {
   ASSERT_TRUE(stance.feasible);
   EXPECT_LT(stance.residual, 1e-5);
   // Minimum-norm solution in FR, FL, RR, RL order for this battery and base COM.
-  constexpr std::array<double, 4> normal{39.0431, 39.3389, 34.9718, 35.2677};
+  constexpr std::array<double, 4> normal{38.9486, 39.2444, 35.0664, 35.3622};
   for (size_t leg = 0; leg < normal.size(); ++leg) {
     EXPECT_NEAR(stance.forces(3 * leg + 2), normal[leg], 0.01);
   }
@@ -372,6 +372,98 @@ TEST(ReferenceGeometry, SmoothSwingPreservesHeightAndSupportAcrossPolicyUpdates)
     auto ref = measured;
     EXPECT_EQ(path.ShapeSwing(p, measured, lower, upper, ref), 0u);
   }
+  // A fresh prediction at 50% may shift the nominal landing. Later SQP
+  // updates cannot drag the foot sideways again just before support.
+  StopLandingReference soft(robot.pin, slots, true);
+  for (const auto mode : {kTrotFlRrMode, kTrotFrRlMode}) {
+    p.mode = mode;
+    p.touchdown_time_s = 1.2;
+    for (const double phase : {0., .49, .5, .71, .85, .92, .99999}) {
+      p.observation_time = 1. + phase * .2;
+      p.touchdown_q[0] = phase < .50 ? .020 : phase < .60 ? .026 : .038;
+      p.touchdown_q[1] = .012;
+      ++p.sequence;
+      auto ref = measured;
+      ref(3) = .020 * phase;
+      ref(4) = .012 * phase;
+      ref(21) = .20;  // world base velocity in x
+      ref(22) = -.10;
+      const auto before = ref;
+      ASSERT_EQ(soft.ShapeSwing(p, measured, lower, upper, ref), 2u);
+      if (phase < .85) continue;
+      auto advanced = ref;
+      constexpr double dt = 1e-6;
+      advanced.segment<3>(3) += dt * ref.segment<3>(21);
+      advanced.segment<12>(6) += dt * ref.tail<12>();
+      for (std::size_t leg = 0; leg < kLegCount; ++leg) {
+        const auto position = foot(ref, leg);
+        if (ContactFlags(mode)[leg]) {
+          EXPECT_LT((position - foot(before, leg)).norm(), 1e-10);
+          continue;
+        }
+        EXPECT_NEAR(position.x(), foot(measured, leg).x() + .026, .0001);
+        EXPECT_NEAR(position.y(), foot(measured, leg).y() + .012, .0001);
+        EXPECT_NEAR(position.z(), foot(measured, leg).z(), .0001);
+        const Eigen::Vector3d world_speed = (foot(advanced, leg) - position) / dt;
+        EXPECT_LT(world_speed.norm(), .001);
+      }
+    }
+  }
+  // Sweep both diagonals in two headings with a stationary policy. A
+  // mid-swing update can adjust the unbiased endpoint, once, by 6 mm.
+  for (double invalid : {-.001, .031, std::numeric_limits<double>::quiet_NaN()}) {
+    EXPECT_THROW(StopLandingReference(robot.pin, slots, true, invalid), std::invalid_argument);
+  }
+  for (const double yaw : {0., 1.5707963267948966}) {
+    const Eigen::Vector3d forward(std::cos(yaw), std::sin(yaw), 0.);
+    for (const double update : {0., .006}) {
+      StopLandingReference shifted(robot.pin, slots, true, .030);
+      auto start = measured;
+      start(0) = yaw;
+      for (const auto mode : {kTrotFlRrMode, kTrotFrRlMode}) {
+        PolicySample sample;
+        sample.mode = mode;
+        sample.valid = true;
+        sample.touchdown_time_s = 1.2;
+        sample.touchdown_q[2] = start(5);
+        sample.touchdown_q[3] = yaw;
+        for (int i = 6; i < 18; ++i) sample.touchdown_q[i] = start(i);
+        for (int tick = 0; tick < 50; ++tick) {
+          SCOPED_TRACE(::testing::Message() << "yaw=" << yaw << " update=" << update
+                                           << " mode=" << mode << " tick=" << tick);
+          const double phase = tick / 50.;
+          sample.observation_time = 1. + phase * .2;
+          ++sample.sequence;
+          const double refresh = tick < 25 ? 0. : tick == 25 ? update : 2. * update;
+          sample.touchdown_q[0] = refresh * forward.x();
+          sample.touchdown_q[1] = refresh * forward.y();
+          auto ref = start;
+          ASSERT_EQ(shifted.ShapeSwing(sample, start, lower, upper, ref), 2u);
+          auto advanced = ref;
+          constexpr double dt = 1e-6;
+          advanced.segment<12>(6) += dt * ref.tail<12>();
+          for (std::size_t leg = 0; leg < kLegCount; ++leg) {
+            const auto position = foot(ref, leg);
+            const Eigen::Vector3d delta = position - foot(start, leg);
+            const Eigen::Vector3d velocity = (foot(advanced, leg) - position) / dt;
+            if (ContactFlags(mode)[leg]) {
+              EXPECT_LT(delta.norm(), 1e-10);
+              EXPECT_LT(velocity.norm(), 1e-10);
+              continue;
+            }
+            const auto ramp = [](double x) {
+              x = std::clamp(x, 0., 1.);
+              return x*x*x * (10. + x * (-15. + 6.*x));
+            };
+            const double back = leg >= 2 ? .030 * ramp(phase / .85) : 0.;
+            const double expected = update * ramp((phase - .5) / .30) - back;
+            EXPECT_LT((delta - expected * forward).norm(), .0001);
+            if (tick == 0 || phase >= .85) EXPECT_LT(velocity.norm(), .001);
+          }
+        }
+      }
+    }
+  }
   // Vertical-only stop shaping must work without the optional XY spline,
   // including a stop that starts less than 50 ms before landing.
   for (const auto mode : {kTrotFlRrMode, kTrotFrRlMode}) {
@@ -420,4 +512,148 @@ TEST(ReferenceGeometry, SmoothSwingPreservesHeightAndSupportAcrossPolicyUpdates)
   }
   EXPECT_GT(sample->height.forward_shift_m, .002);
   EXPECT_LT(sample->height.forward_shift_m, .01001);
+
+  // Hold the measured base still and impose a known 90 mm center error.
+  // Once the reference runs ahead, assisted WBC may ask for catch-up only
+  // while the four-foot anchor is valid and tracking remains feasible.
+  path.ResetLift();
+  request.parked_four_support = true;
+  request.weak_front_support = true;
+  request.nominal_support_offset_m -= .09;
+  ++request.episode;
+  double previous_acceleration = 0.;
+  sample.reset();
+  for (int i = 0; i < 120; ++i) {
+    sample = path.AdvanceLift(request, measured, sample ? &sample->joints : nullptr, lower, upper, .004);
+    if (!sample) { EXPECT_LT(i, 10); continue; }
+    EXPECT_LE(sample->forward_acceleration, .20);
+    EXPECT_LE(std::abs(sample->forward_acceleration - previous_acceleration), .004001);
+    previous_acceleration = sample->forward_acceleration;
+  }
+  ASSERT_TRUE(sample);
+  EXPECT_GT(previous_acceleration, .01);
+  auto stalled = sample->joints;
+  stalled[0].position = measured(6 + slots[0]) + .19;
+  sample = path.AdvanceLift(request, measured, &stalled, lower, upper, .004);
+  if (sample) {
+    EXPECT_FALSE(sample->support_quiet);
+    EXPECT_DOUBLE_EQ(sample->forward_acceleration, 0.);
+  }
+}
+
+TEST(ParkedLeveling, RecordedLeftRearTrackingStallRejoinsWithoutCommandStep) {
+  RobotModel robot(CUSTOM_DOG_CONTROL_CANONICAL_URDF, {});
+  const auto& model = robot.pin.getModel();
+  std::array<int, kJointCount> slots{};
+  std::array<double, kJointCount> lower{}, upper{};
+  // 13:13:49.000, post-transfer stance. Hold the measured joints until the
+  // command has unwound, then check the rest of the path with ideal tracking.
+  const double feedback[] = {-.054162, .718130, -1.521086, -.062220, .871892, -1.696249,
+                             -.058130, .546314, -1.724875, -.030353, .518052, -1.822279};
+  const double sent[] = {-.068194, .713124, -1.524283, -.056351, .836339, -1.696157,
+                         -.045539, .696516, -1.701275, -.031996, .699882, -1.795798};
+  Eigen::VectorXd measured = Eigen::VectorXd::Zero(36);
+  measured.head<6>() << 2.359665, -.232711, -.08229, -.157958, .258443, .276711;
+  std::array<StanceJointReference, kJointCount> previous;
+  for (std::size_t i = 0; i < kJointCount; ++i) {
+    const int k = model.joints[model.getJointId(std::string(kJointNames[i]))].idx_q();
+    slots[i] = k - 6;
+    lower[i] = model.lowerPositionLimit(k) + .15;
+    upper[i] = model.upperPositionLimit(k) - .15;
+    measured(k) = feedback[i];
+    previous[i] = {sent[i], 0.};
+  }
+  StopLandingReference path(robot.pin, slots);
+  StanceHeightReference request{.32, 0., 0., true, true};
+  request.parked_four_support = true;
+  request.nominal_support_offset_m = -.00966;
+  request.allow_tracking_replan = true;
+  bool resumed = false, rejoined = false;
+  for (int frame = 0; frame < 1400; ++frame) {
+    const auto sample = path.AdvanceLift(request, measured, &previous, lower, upper, .004);
+    if (!sample) { ASSERT_LT(frame, 32) << path.lift_status; continue; }
+    rejoined |= std::string(path.lift_status) == "rejoining";
+    for (std::size_t i = 0; i < kJointCount; ++i) {
+      const auto& joint = sample->joints[i];
+      ASSERT_LE(std::abs(joint.velocity - previous[i].velocity), .160001);
+      ASSERT_LE(std::abs(joint.position - previous[i].position), .008001);
+      ASSERT_GE(joint.position, lower[i]);
+      ASSERT_LE(joint.position, upper[i]);
+    }
+    previous = sample->joints;
+    if (std::abs(previous[10].position - feedback[10]) < .10) resumed = true;
+    if (resumed) measured = sample->rbd;
+  }
+  EXPECT_TRUE(rejoined);
+  EXPECT_TRUE(resumed);
+  EXPECT_NEAR(measured(5), .32, .002);
+  EXPECT_NEAR(measured(1), 0., .005);
+}
+
+TEST(ParkedLeveling, ExistingAnchorWithRecordedSagReplansOnceAndLimitsLead) {
+  RobotModel robot(CUSTOM_DOG_CONTROL_CANONICAL_URDF, {});
+  const auto& model = robot.pin.getModel();
+  std::array<int, kJointCount> slots{};
+  std::array<double, kJointCount> lower{}, upper{};
+  // Same stop before and after sinking. Both poses are held stationary.
+  Eigen::VectorXd first = Eigen::VectorXd::Zero(36), low = first;
+  first.head<6>() << 2.3495, -.1418, -.0797, -.1858, .2920, .2930;
+  low.head<6>() << 2.3597, -.2327, -.0823, -.1580, .2584, .2767;
+  const double initial[] = {-.05683,.72134,-1.51633, -.04177,.87332,-1.69954,
+                            -.03387,.66966,-1.72371, -.01281,.67215,-1.82597};
+  const double measured[] = {-.05416,.71813,-1.52109, -.06222,.87189,-1.69625,
+                             -.05810,.54628,-1.72487, -.03035,.51802,-1.82226};
+  for (std::size_t i = 0; i < kJointCount; ++i) {
+    const int k = model.joints[model.getJointId(std::string(kJointNames[i]))].idx_q();
+    slots[i] = k - 6;
+    lower[i] = model.lowerPositionLimit(k) + .15;
+    upper[i] = model.upperPositionLimit(k) - .15;
+    first(k) = initial[i];
+    low(k) = measured[i];
+  }
+  StopLandingReference path(robot.pin, slots);
+  StanceHeightReference target{.32, 0., 0., true, true};
+  target.parked_four_support = true;
+  target.weak_front_support = true;
+  target.weak_front_leg = 0;
+  target.nominal_support_offset_m = -.00966;
+  std::optional<PlantedStanceReference> sample;
+  for (int i = 0; i < 10; ++i)
+    sample = path.AdvanceLift(target, first, sample ? &sample->joints : nullptr, lower, upper, .004);
+  ASSERT_TRUE(sample);
+  auto command = sample->joints;
+  // The last stationary reference has a persistent tracking lag.
+  for (auto& joint : command) joint.velocity = 0.;
+  command[10] = {measured[10] + .182, 0.};
+  // A missing support or an invalid observer cannot authorize re-registration.
+  for (int i = 0; i < 35; ++i) {
+    sample = path.AdvanceLift(target, low, &command, lower, upper, .004);
+    ASSERT_TRUE(sample) << i << " " << path.lift_status;
+    command = sample->joints;
+    EXPECT_STRNE(path.lift_status, "rejoining");
+  }
+  target.allow_tracking_replan = true;
+  bool entered = false;
+  for (int i = 0; i < 900; ++i) {
+    const auto last_xy = sample->rbd.segment<2>(3).eval();
+    sample = path.AdvanceLift(target, low, &command, lower, upper, .004);
+    ASSERT_TRUE(sample) << i << " " << path.lift_status;
+    ASSERT_LE((sample->rbd.segment<2>(3) - last_xy).norm(), .000081);
+    if (std::string(path.lift_status) == "rejoining") {
+      EXPECT_GE(i, 19);
+      entered = true;
+    }
+    for (std::size_t j = 0; j < kJointCount; ++j) {
+      ASSERT_LE(std::abs(sample->joints[j].velocity - command[j].velocity), .160001);
+      ASSERT_LE(std::abs(sample->joints[j].position - command[j].position), .008001);
+      if (i > 500) ASSERT_LT(std::abs(sample->joints[j].position - measured[j]), .12);
+    }
+    command = sample->joints;
+  }
+  EXPECT_TRUE(entered);
+  EXPECT_STREQ(path.lift_status, "tracking_lift");
+  EXPECT_GT(sample->height.forward_shift_m, .002);
+  EXPECT_LT(sample->height.forward_shift_m, .012);
+  EXPECT_GT(sample->rbd(5), low(5));
+  EXPECT_LE(sample->rbd(5), low(5) + .0061);
 }

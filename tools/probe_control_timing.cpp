@@ -108,7 +108,7 @@ void WriteRows(const fs::path& output, const std::vector<Round>& rows, bool io) 
   std::ofstream motors;
   if (io) {
     motors.open(output / "motors.csv");
-    motors << "cycle,motor_index,io_cycle,sdk_start_ns,sdk_return_ns,parsed_or_recovery_end_ns,received,frame_valid,success,motor_error,previous_shadow_write_ns,tx_hex\n";
+    motors << "cycle,motor_index,io_cycle,sdk_start_ns,sdk_return_ns,parsed_or_recovery_end_ns,received,frame_valid,success,motor_error,previous_shadow_write_ns,tx_hex,first_result,first_start_ns,first_wake_ns,first_poll,first_queued,first_bytes,first_errno,retried,drained,last_result,last_start_ns,last_wake_ns,last_poll,last_queued,last_bytes,last_errno\n";
   }
   for (const auto& r : rows) {
     const auto& c = r.control;
@@ -135,7 +135,15 @@ void WriteRows(const fs::path& output, const std::vector<Round>& rows, bool io) 
     if (io) for (std::size_t i = 0; i < r.motors.size(); ++i) {
       const auto& m = r.motors[i];
       motors << r.index << ',' << i << ',' << m.cycle << ',' << m.sdk_start_ns << ',' << m.sdk_return_ns << ',' << m.parsed_ns << ','
-             << m.received << ',' << m.frame_valid << ',' << m.success << ',' << m.motor_error << ',' << r.previous_shadow_write_ns << ',' << Hex(m.tx) << '\n';
+             << m.received << ',' << m.frame_valid << ',' << m.success << ',' << m.motor_error << ',' << r.previous_shadow_write_ns << ',' << Hex(m.tx);
+      const auto emit = [&](const dog::motor_io::Attempt& a) {
+        motors << ',' << static_cast<int>(a.result) << ',' << a.start_ns << ',' << a.wake_ns
+               << ',' << a.poll_result << ',' << int(a.queued) << ',' << int(a.bytes) << ',' << a.error;
+      };
+      emit(m.transport.first);
+      motors << ',' << m.transport.retried << ',' << m.transport.drained;
+      emit(m.transport.last());
+      motors << '\n';
     }
   }
 }

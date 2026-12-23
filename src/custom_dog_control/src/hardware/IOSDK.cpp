@@ -89,6 +89,8 @@ class IOSDK::SerialPortOwnership final {
     }
   }
 
+  int fd() const noexcept { return descriptor_; }
+
   void MakeExclusive() {
     if (::ioctl(descriptor_, TIOCEXCL) != 0) Fail("TIOCEXCL", errno);
     exclusive_ = true;
@@ -208,6 +210,10 @@ void IOSDK::Activate() {
 void IOSDK::Deactivate() {
     CancelStartupAlignment();
     have_valid_feedback_ = false;
+    recovery_allowed_ = false;
+    clean_rounds_ = 0;
+    recovered_rounds_ = 0;
+    last_io_event_ = {};
     if (!active_) {
         return;
     }
@@ -262,7 +268,7 @@ void IOSDK::OpenSerialPorts() {
                       << " leg=" << LEG_NAMES[leg]
                       << " port=" << serial_ports_[leg]
                       << " baud=4000000"
-                      << " receive_timeout_us=2000 (raw SDK/select path)" << std::endl;
+                      << " receive_timeout_us=2000 (nonblocking ppoll, bounded recovery)" << std::endl;
         } catch (const std::exception& e) {
             std::cerr << "[IOSDK][ERROR] 电机串口打开失败"
                       << " leg=" << LEG_NAMES[leg]
@@ -502,11 +508,8 @@ void IOSDK::MarkMotorOffline(int leg, int joint, LowLevelState& state) const {
 bool IOSDK::ExchangeMotor(int leg, int joint, bool internal_alignment_frame) {
     auto& command = motor_commands_[leg * 3 + joint];
     auto& feedback = motor_data_[leg * 3 + joint];
-    // The ARM64 SDK's MotorCmd overload resets the port to a hardcoded 20 ms
-    // timeout on every GO-M8010-6 frame. Its byte overload preserves our 2 ms
-    // select timeout and avoids a per-frame termios reset. BlockYN::NO is
-    // intentional: this SDK uses NO for select-based timed reception; YES
-    // returns before a complete frame and can shift motor IDs by one frame.
+    // Use the SDK packet codec and termios configuration, but keep a
+    // monotonic deadline across partial reads, signals and scheduler delays.
     // SDK bitfields contain reserved bits; do not transmit uninitialized data.
     std::memset(command.get_motor_send_data(), 0, 17);
     command.modify_data(&command);
@@ -550,9 +553,59 @@ bool IOSDK::ExchangeMotor(int leg, int joint, bool internal_alignment_frame) {
     std::copy_n(command.get_motor_send_data(), trace.tx.size(), trace.tx.begin());
     trace.sdk_start_ns = ProbeMonotonicNs();
 #endif
-    const bool received = serials_[leg]->sendRecv(
-        command.get_motor_send_data(), feedback.get_motor_recv_data(),
-        command.hex_len);
+    using motor_io::Result;
+    const int fd = port_ownership_[leg]->fd();
+    auto* tx = command.get_motor_send_data();
+    auto* rx = feedback.get_motor_recv_data();
+    motor_io::Exchange exchange;
+    const auto start = motor_io::NowNs();
+    const auto deadline = start + motor_io::kResponseNs;
+    const int pending = motor_io::Queued(fd);
+    if (pending != 0) {
+        // Never mistake a delayed duplicate for a new reply. Always deliver
+        // a disable request even if the line is already out of sync.
+        ::tcflush(fd, TCIFLUSH);
+        if (command.mode == 0) (void)motor_io::Transfer(fd, tx, rx, start, deadline);
+        exchange.first.result = Result::Stale;
+        exchange.first.queued = motor_io::Count(pending);
+        exchange.first.wake_ns = exchange.first.start_ns = start;
+    } else {
+        // Keep the probe and production acceptance windows identical. A
+        // disable sent after a failure still has its own normal timeout.
+        const auto limit = recovery_allowed_ && recovery_used_.load() && !current_cycle_failures_.load()
+            ? std::min(deadline, recovery_deadline_ns_) : deadline;
+        exchange.first = motor_io::Transfer(fd, tx, rx, start, limit);
+    }
+    const auto& first = exchange.first;
+    const bool missed = first.result == Result::Timeout || first.result == Result::Late;
+    // Reserve time for the remaining motors on this bus. Never extend the
+    // deadline again, repeat a partial write or replay a previous-cycle command.
+    const auto finish_by = std::min(deadline + motor_io::kExtraNs,
+        recovery_deadline_ns_ - (2 - joint) * 300'000);
+    if (missed && recovery_allowed_ && !internal_alignment_frame &&
+        !current_cycle_failures_.load() && motor_io::NowNs() < finish_by) {
+        const int queued = motor_io::Queued(fd);
+        const auto now = motor_io::NowNs();
+        const auto action = motor_io::RecoveryAction(first, queued, finish_by - now, resend_claimed_);
+        if (action != motor_io::Action::Fail) recovery_used_.store(true);
+        if (action == motor_io::Action::ReadQueued) {
+            exchange.drained = true;
+            exchange.second = motor_io::Transfer(fd, nullptr, rx, now, finish_by);
+        } else if (action == motor_io::Action::Resend && !current_cycle_failures_.load()) {
+            exchange.retried = true;
+            exchange.second = motor_io::Transfer(fd, tx, rx, now, finish_by);
+        } else if (action == motor_io::Action::AcceptRead) {
+            // The first read completed across the nominal deadline.
+            exchange.drained = true;
+            exchange.second = first;
+            exchange.second.result = Result::Complete;
+        }
+    }
+    const bool received = exchange.last().result == Result::Complete;
+    if (packet_trace) packet_trace->reserved = exchange.Encode();
+#ifdef CUSTOM_DOG_TIMING_PROBE
+    trace.transport = exchange;
+#endif
     if (packet_trace) {
         packet_trace->sdk_return_ns = diagnostics::TraceSteadyNs();
         std::copy_n(feedback.get_motor_recv_data(), packet_trace->rx.size(),
@@ -561,10 +614,8 @@ bool IOSDK::ExchangeMotor(int leg, int joint, bool internal_alignment_frame) {
 #ifdef CUSTOM_DOG_TIMING_PROBE
     trace.sdk_return_ns = ProbeMonotonicNs();
 #endif
-    // Keep the original short-circuit decode and acceptance criteria. A false
-    // transport result cannot distinguish timeout, short read or failed write.
     if (packet_trace && received) packet_trace->flags |= 2 | 4;
-    const bool decoded = received && feedback.extract_data(&feedback);
+    const bool decoded = received && rx[0] == 0xfd && rx[1] == 0xee && feedback.extract_data(&feedback);
     const bool frame_valid = decoded && feedback.correct &&
         feedback.motor_id == joint && feedback.mode == command.mode &&
         std::isfinite(feedback.q) && std::isfinite(feedback.dq) &&
@@ -586,16 +637,10 @@ bool IOSDK::ExchangeMotor(int leg, int joint, bool internal_alignment_frame) {
         // Capture before a reset can replace the first failure's context.
         packet_trace->parsed_ns = diagnostics::TraceSteadyNs();
     }
-    if (received && !frame_valid) {
-        // The raw SDK accepts any 16 bytes and leaves trailing RX bytes queued.
-        // One stray byte can otherwise shift every following response forever.
-        // Restore synchronization only on this error path, retaining the real
-        // 2 ms timeout. A valid motor-fault response is not a framing failure.
-        serials_[leg]->resetSerial(
-            16, 4000000, 2000, BlockYN::NO, bytesize_t::eightbits,
-            parity_t::parity_none, stopbits_t::stopbits_one,
-            flowcontrol_t::flowcontrol_none);
-    }
+    io_events_[leg * 3 + joint] = {
+        motor_io::Classify(exchange, frame_valid, frame_valid ? feedback.merror : 0),
+        leg * 3 + joint, frame_valid ? static_cast<int>(feedback.merror) : 0};
+    if (!frame_valid) ::tcflush(fd, TCIFLUSH);
 #ifdef CUSTOM_DOG_TIMING_PROBE
     trace.received = received;
     trace.frame_valid = frame_valid;
@@ -634,7 +679,10 @@ void IOSDK::SendReceiveLeg(
 
     for (int joint = 0; joint < 3; ++joint) {
         const int motor_id = leg * 3 + joint;
-        const bool force_allowed = !internal_alignment_frame || StartupForcePacketAllowed();
+        // Once an unrecovered fault is known, do not keep dispatching
+        // force commands to the remaining joints while the round unwinds.
+        const bool force_allowed = internal_alignment_frame ? StartupForcePacketAllowed()
+                                                            : current_cycle_failures_.load() == 0;
         const ActuatorCommand stop;
         PopulateMotorCommand(leg, joint,
             force_allowed ? command.motors[motor_id] : stop,
@@ -740,8 +788,42 @@ void IOSDK::SendReceive(
     LowLevelCommand effective = startup_alignment_.canCalibrate()
         ? command : startup_alignment_.command();
     current_cycle_failures_.store(0, std::memory_order_relaxed);
+    recovery_used_.store(false);
+    resend_claimed_.store(false);
+    io_events_.fill({});
+    recovery_deadline_ns_ = static_cast<std::int64_t>(now * 1e9) + motor_io::kRoundNs;
+    recovery_allowed_ = use_parallel_leg_io_ && !alignment_in_progress &&
+        !calibration_requested && previous_feedback_fresh &&
+        now - last_valid_feedback_seconds_ <= .006 && clean_rounds_ >= motor_io::kCleanRounds;
+#ifndef CUSTOM_DOG_TIMING_PROBE
+    recovery_allowed_ = recovery_allowed_ && calibrated_ &&
+        std::all_of(effective.motors.begin(), effective.motors.end(),
+                    [](const auto& motor) {
+                        return motor.mode == static_cast<std::uint32_t>(ActuatorControlMode::COMPOUND);
+                    });
+#endif
     ExchangeCycle(effective, state, internal_force);
-    double completed = now_seconds();
+    using motor_io::Event;
+    const bool failed = current_cycle_failures_.load() != 0;
+    if (failed) last_io_event_ = {Event::TransportError, -1, 0};
+    for (const auto& status : io_events_) {
+        if (status.event == Event::None) continue;
+        const bool recovered = status.event == Event::LateRecovered || status.event == Event::RetryRecovered;
+        if ((failed && recovered) || (!failed && !recovered)) continue;
+        last_io_event_ = status;
+        if (status.event == Event::DeviceError || status.event == Event::RetryRecovered) break;
+    }
+    const auto checked_ns = motor_io::NowNs();
+    if (recovery_used_.load() && checked_ns > recovery_deadline_ns_ &&
+        current_cycle_failures_.load() == 0) {
+        last_io_event_ = {Event::Deadline, -1, 0};
+        // Even valid individual replies cannot authorize an over-budget recovery.
+        current_cycle_failures_.fetch_add(1);
+        total_failures_.fetch_add(1);
+    }
+    if (recovery_used_.load() && !current_cycle_failures_.load()) ++recovered_rounds_;
+    recovery_allowed_ = false;
+    double completed = static_cast<double>(checked_ns) * 1e-9;
     const bool interrupted = current_cycle_failures_.load() != 0 ||
         startup_cycle_cancelled_.load() || completed - now > 0.020;
     const bool force_expired = startup_cycle_force_expired_.load();
@@ -767,6 +849,8 @@ void IOSDK::SendReceive(
         }
     }
     have_valid_feedback_ = complete_feedback && round_fresh;
+    clean_rounds_ = have_valid_feedback_ && !recovery_used_.load()
+        ? std::min(motor_io::kCleanRounds, clean_rounds_ + 1) : 0;
     // The oldest sample was acquired near the round's start, not its end.
     if (have_valid_feedback_) last_valid_feedback_seconds_ = now;
     // A START received before completion cannot be accepted on the finishing

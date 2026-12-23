@@ -86,6 +86,10 @@ class UnitreeSystemInterface final : public hardware_interface::SystemInterface 
   double startup_alignment_ = 0.0;
   double io_period_ms_ = 0.0;
   double io_timeout_count_ = 0.0;
+  double io_recovered_rounds_ = 0.0;
+  double io_last_event_ = 0.0;
+  double io_event_joint_ = -1.0;
+  double io_motor_error_ = 0.0;
   double safe_damping_ = 1.0;
   std::array<double, kJointCount> effort_limits_{};
   std::chrono::steady_clock::time_point last_command_written_{};

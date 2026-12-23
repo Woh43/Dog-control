@@ -169,6 +169,8 @@ def _configure_cycle_trace(context):
         try:
             path.mkdir(mode=0o700)
             directory = str(path)
+            retention = runpy.run_path(str(Path(__file__).resolve().with_name('trace_retention.py')))
+            atexit.register(retention['finish'], path)
         except OSError as error:
             return [SetLaunchConfiguration('cycle_trace_directory', ''),
                     LogInfo(msg=f'Cycle trace disabled: cannot create {path}: {error}')]
@@ -377,13 +379,13 @@ def generate_launch_description():
             description='Save controller diagnostics beside launch.log'),
         DeclareLaunchArgument(
             'record_bag', default_value='true',
-            description='Replace the previous automatic bag; keep startup and newest splits'),
+            description='Keep the three newest automatic recordings, each with bounded splits'),
         DeclareLaunchArgument(
             'bag_directory',
             default_value=os.environ.get(
                 'CUSTOM_DOG_ROSBAG_DIR',
                 os.path.expanduser('~/.ros/custom_dog/rosbag/latest')),
-            description='Dedicated recorder-owned latest directory; other logs are not removed'),
+            description='Absolute path ending in latest. Reserves siblings previous-1, previous-2, interrupted and .recording'),
         OpaqueFunction(
             function=_configure_controllers,
             args=[controllers, real_override, canonical_urdf]),

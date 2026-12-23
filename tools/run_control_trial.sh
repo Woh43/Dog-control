@@ -46,7 +46,7 @@ export IGN_GAZEBO_SYSTEM_PLUGIN_PATH="/opt/ros/humble/lib:${IGN_GAZEBO_SYSTEM_PL
 sha256sum "$prefix/lib/libcustom_dog_control_nmpc_wbc_controller.so" "$yaml" "$input/joy.json" > "$out/inputs.sha256"
 if [[ "$scenario" != off ]]; then sha256sum "$measurements" >> "$out/inputs.sha256" || exit 1; fi
 printf '%s\n' "$profile" "$scenario" > "$out/profile"
-/usr/bin/python3 - "$yaml" "$out" <<'PY'
+forward_cap=$(/usr/bin/python3 - "$yaml" "$out" <<'PY'
 import sys, yaml
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -59,7 +59,9 @@ config['nmpc_wbc_controller']['ros__parameters']['simulation_control_trace'] = T
 world = ET.parse('src/custom_dog_control/worlds/flat_fortress.sdf')
 world.find('.//real_time_factor').text = '0.28'
 world.write(out/'world.sdf')
+print(config['nmpc_wbc_controller']['ros__parameters']['velocity_limit_x'])
 PY
+)
 setsid ros2 launch custom_dog_control fortress.launch.py gui:=false partition:="$IGN_PARTITION" \
   world:="$out/world.sdf" controllers_file:="$out/controllers.yaml" actuator_model:=motor_pd \
   mpc_frequency_hz:=50 mpc_solver_threads:=3 simulation_imu_rate_hz:=200 legacy_joy_layout:=true \
@@ -73,7 +75,7 @@ cleanup_trial() {
 trap cleanup_trial EXIT
 quiet=()
 if [[ "$(/usr/bin/python3 -c 'import sys,json; print(json.load(open(sys.argv[1]))["standing_trot_enable"])' "$input/joy-source.json")" == False ]]; then quiet+=(--quiet); fi
-/usr/bin/python3 tools/replay_fortress_joy.py "$out/replay" --input-dir "$input" --forward-cap 1.0 \
+/usr/bin/python3 tools/replay_fortress_joy.py "$out/replay" --input-dir "$input" --forward-cap "$forward_cap" \
   --max-horizontal-speed 1.40 --reverse-duration 2.0 --final-hold 1.2 "${quiet[@]}" >"$out/test.log" 2>&1 &
 client=$!
 status=0

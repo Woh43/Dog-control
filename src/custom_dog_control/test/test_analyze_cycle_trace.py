@@ -41,6 +41,16 @@ def controller(n=2):
 
 
 class SchemaTests(unittest.TestCase):
+    def test_transport_tail(self):
+        self.assertTrue(all(x is None for x in M.decode_transport(bytes(7)).values()))
+        row = M.decode_transport([2 | 16, 32, 0, 0xe8, 7, 1, 16])
+        self.assertEqual((row['first_result'], row['first_wake_us'], row['first_over_2ms_us']),
+                         ('timeout', 2024, 24))
+        self.assertTrue(row['retried'])
+        self.assertEqual((row['first_bytes'], row['last_bytes'], row['last_queued']), (0, 16, 16))
+        row = M.decode_transport([3, 7, 0, 1, 8, 3 | (7 << 4), 0])
+        self.assertEqual((row['first_bytes'], row['last_bytes'], row['last_result']), (7, 7, 'partial'))
+
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup); self.root=Path(self.temp.name)
     def test_sizes_and_clean_empty_rotation_segment(self):

@@ -117,6 +117,9 @@ TEST(AbsoluteSwingReference, InvalidConfigurationIsRejectedInsteadOfDisablingRes
 
 TEST(AbsoluteSwingReference, EasedDescentIsMonotoneAndVelocityMatchesPosition) {
   auto config = loadSwingTrajectorySettings(CUSTOM_DOG_CONTROL_NMPC_TASK_FILE, "swing_trajectory_config", false);
+  // An old task omitting the soft profile retains its retimed cubic descent.
+  config.softLandingApexPhase = 0.;
+  config.descentEasing = .60;
   SwingTrajectoryPlanner eased(config, 4);
   config.descentEasing = 0.;
   SwingTrajectoryPlanner original(config, 4);
@@ -145,18 +148,87 @@ TEST(AbsoluteSwingReference, EasedDescentIsMonotoneAndVelocityMatchesPosition) {
   EXPECT_THROW(SwingTrajectoryPlanner(config, 4), std::invalid_argument);
 }
 
-TEST(AbsoluteSwingReference, DefaultTrotClearsTwelveCentimetersAndMeetsStanceAtZeroVerticalSpeed) {
+TEST(AbsoluteSwingReference, EarlyApexTracksItsDerivativeAndBrakesBeforeTheScheduledContact) {
+  TemporaryInfo task("swing_trajectory_config\n{\n liftOffVelocity 0.05\n touchDownVelocity 0.0\n"
+                     " swingHeight 0.12\n swingTimeScale 0.15\n descentEasing 0.0\n softLandingApexPhase 0.42\n}\n");
+  const auto config = loadSwingTrajectorySettings(task.path(), "swing_trajectory_config", false);
+  SwingTrajectoryPlanner planner(config, 4);
+  ASSERT_TRUE(planner.softLandingEnabled());
+  planner.update(TrotSchedule(), .026);
+  for (size_t leg = 0; leg < 4; ++leg) {
+    const double start = (leg == 0 || leg == 3) ? .4 : .2;
+    const auto z = [&](double t) { return planner.getZpositionConstraint(leg, start + t); };
+    const auto v = [&](double t) { return planner.getZvelocityConstraint(leg, start + t); };
+    EXPECT_NEAR(v(1e-10), config.liftOffVelocity, 1e-7);
+    EXPECT_NEAR(z(.084), .146, 1e-12);
+    EXPECT_NEAR(v(.084), 0., 1e-10);
+    for (int i = 1; i < 200; ++i) {
+      const double t = i * .001;
+      EXPECT_GE(z(t), .026 - 1e-12);
+      EXPECT_LE(z(t), .146 + 1e-12);
+      EXPECT_NEAR(v(t), (z(t + 1e-7) - z(t - 1e-7)) / 2e-7, 1e-6);
+      EXPECT_LE(std::abs(v(t)), 2.14);
+      if (i < 84) EXPECT_GT(v(t), 0.);
+      if (i > 84) EXPECT_LT(v(t), 0.);
+    }
+    EXPECT_LT(std::abs(v(.180)), .15);
+    EXPECT_LT(std::abs(v(.184)), .08);
+    EXPECT_NEAR(v(.2 - 1e-6), 0., 1e-10);
+    EXPECT_NEAR((v(.2 - 1e-6) - v(.2 - 2e-6)) / 1e-6, 0., 1e-5);
+    EXPECT_NEAR(z(.2), .026, 1e-12);
+    EXPECT_NEAR(v(.2), 0., 1e-10);
+  }
+}
+
+TEST(AbsoluteSwingReference, SoftLandingUsesTheActualSwingDurationAndTargetPlane) {
+  auto config = SwingConfig();
+  config.softLandingApexPhase = .42;
+  config.touchDownVelocity = 0.;
+  SwingTrajectoryPlanner planner(config, 4);
+  ModeSchedule schedule({.2, .32}, {15, 6, 15});
+  feet_array_t<scalar_array_t> lift, land;
+  lift.fill({.026, .026, .042});
+  land.fill({.026, .042, .042});
+  planner.update(schedule, lift, land);
+  // 120 ms swing is scaled by 0.12/0.15. The final plane is above lift-off.
+  EXPECT_NEAR(planner.getZpositionConstraint(0, .2 + .42 * .12), .042 + .080, 1e-10);
+  EXPECT_NEAR(planner.getZpositionConstraint(0, .32 - 1e-8), .042, 1e-10);
+  EXPECT_NEAR(planner.getZvelocityConstraint(0, .32 - 1e-8), 0., 1e-10);
+  EXPECT_NEAR(planner.getZpositionConstraint(0, 1.5), .042, 1e-10);
+  EXPECT_DOUBLE_EQ(planner.getZvelocityConstraint(0, 1.5), 0.);
+}
+
+TEST(AbsoluteSwingReference, SoftLandingRejectsInvalidApexOrConflictingTiming) {
+  SwingTrajectoryPlanner::Config config;
+  for (double bad : {-1., .39, .51, std::numeric_limits<double>::quiet_NaN()}) {
+    config.softLandingApexPhase = bad;
+    EXPECT_THROW(SwingTrajectoryPlanner(config, 4), std::invalid_argument);
+  }
+  config.softLandingApexPhase = .42;
+  config.descentEasing = .6;
+  EXPECT_THROW(SwingTrajectoryPlanner(config, 4), std::invalid_argument);
+  config.descentEasing = 0.;
+  config.touchDownVelocity = -.01;
+  EXPECT_THROW(SwingTrajectoryPlanner(config, 4), std::invalid_argument);
+}
+
+TEST(AbsoluteSwingReference, DefaultTrotPeaksAtTenCentimetersEarlyAndMeetsStanceAtZeroVerticalSpeed) {
   const auto config = loadSwingTrajectorySettings(
       CUSTOM_DOG_CONTROL_NMPC_TASK_FILE, "swing_trajectory_config", false);
+  EXPECT_DOUBLE_EQ(config.softLandingApexPhase, .42);
+  EXPECT_DOUBLE_EQ(config.descentEasing, 0.);
+  EXPECT_DOUBLE_EQ(config.touchDownVelocity, 0.);
   const auto settings = loadSwingReferenceSettings(CUSTOM_DOG_CONTROL_NMPC_TASK_FILE, "swing_reference", false);
   const double plane = settings.flatGroundFootCenterHeight;
   SwingTrajectoryPlanner planner(config, 4);
   planner.update(TrotSchedule(), plane);
   for (size_t leg = 0; leg < 4; ++leg) {
     const double start = (leg == 0 || leg == 3) ? .4 : .2;
-    EXPECT_NEAR(planner.getZpositionConstraint(leg, start + .10) - plane, .12, 1e-10);
-    EXPECT_NEAR(planner.getZvelocityConstraint(leg, start + .10), 0., 1e-10);
+    const double peak = start + .084;
+    EXPECT_NEAR(planner.getZpositionConstraint(leg, peak) - plane, .10, 1e-10);
+    EXPECT_NEAR(planner.getZvelocityConstraint(leg, peak), 0., 1e-10);
     EXPECT_LT(planner.getZvelocityConstraint(leg, start + .18), 0.);
+    EXPECT_GT(planner.getZvelocityConstraint(leg, start + .18), -.12);
     // Sample inside the swing. Evaluating only the stance side would always return zero.
     EXPECT_NEAR(planner.getZvelocityConstraint(leg, start + .20 - 1e-9), 0., 1e-6);
     EXPECT_NEAR(planner.getZpositionConstraint(leg, start + .20), plane, 1e-10);

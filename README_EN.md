@@ -15,14 +15,14 @@ The sources of truth are [controllers.yaml](src/custom_dog_control/config/contro
 | Main control / WBC and NMPC on Fortress and hardware | 250 Hz / 50 Hz, with two NMPC solver threads |
 | Desktop Run Dog | 250 Hz main control / WBC, 50 Hz NMPC, RViz off; explicit arguments override these defaults |
 | Trot | Default cycle of 0.40 s with 0.20 s of stance and 0.20 s of swing per leg during continuous Trot (50% duty factor) |
-| Planned swing clearance | 0.12 m with zero planned vertical speed at touchdown. Swings shorter than 0.15 s scale down. Actual clearance requires measurement. |
-| Nominal height | 0.34 m from ground to the `base` origin, not underside clearance |
+| Planned swing clearance | 0.10 m at 42% of swing. Horizontal travel ends at 85%, with zero planned speed at touchdown. Swings shorter than 0.15 s scale down. Actual clearance requires measurement. |
+| Nominal height | 0.32 m from ground to the `base` origin, not underside clearance |
 | PD stand-up / settling | Hip/thigh/calf Kp is 200/200/200 N·m/rad on hardware and 66/66/99 N·m/rad in simulation. Kd is 1.2 N·m·s/rad. |
 | MPC_STANCE / TROT joint PD | Hip/thigh/calf Kp is 38.4/38.4/57.6 N·m/rad on hardware and in simulation. Kd is 2.2 N·m·s/rad. |
 | WBC task-space PD | Swing 500/45; base height 80/15; yaw/pitch/roll Kp = 150/100/100, Kd = 30/20/20 |
 | WBC task residual multipliers | Swing 100, base acceleration 1. Hardware contact force uses 0.20 for the vertical component and 0.01 for the tangential components. Simulation uses 0.01 for all components. |
 | Main NMPC weights | Normalized forward linear momentum `Q(0,0)=100`, height `Q(8,8)=2000`; see the task file for full Q/R |
-| Shared velocity limits | Forward stick requests 0.30–1.0 m/s beyond the 8% deadband. Reverse is capped at 0.10 m/s, lateral at ±0.6 m/s and yaw at ±3.0 rad/s |
+| Shared velocity limits | Forward stick requests 0.20–3.0 m/s beyond the 8% deadband. Reverse stick travel requests 0.20–1.0 m/s, lateral at ±0.6 m/s and yaw at ±3.0 rad/s |
 | Model / transmission | 15.15 kg; internal motor ratio 6.33, total calf ratio 12.66; nominal joint torque limits 23.7/23.7/45 N·m |
 | Simulation stress defaults | 100 Hz IMU; 5 ms additional command delay; equal added calf Coulomb friction 0.45 N·m and viscous coefficient 0.0175 N·m·s/rad; zero added hip/thigh friction |
 
@@ -104,7 +104,8 @@ The desktop **Run Dog** entry invokes the controller package's `scripts/run_dog.
 | LT+A / LT+X | Request stand-up/stance after calibration; enable walking from stance, still requiring valid velocity input |
 | LT+B | On hardware, park, return to the START pose under PD, then release. In FAULT, acknowledge only. |
 | LT+Y | Immediate software emergency stop. Latches FAULT and takes priority over LT+B. |
-| Left stick vertical / right stick horizontal / left stick horizontal | Forward / lateral / yaw velocity; centered sticks retain stance |
+| Left stick vertical / horizontal | Forward, reverse or strafe |
+| Right stick horizontal | Turn left or right |
 
 Hardware launches record approximately 10 Hz diagnostics to `control-diagnostics.jsonl` beside `launch.log` in the current ROS log directory. Each segment is capped at 16 MiB, retaining the initial segment and latest three subsequent segments. Set `record_diagnostics:=false` to disable. Logged controller requests may differ from final motor packets.
 

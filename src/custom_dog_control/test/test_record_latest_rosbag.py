@@ -31,7 +31,7 @@ class LatestBagTests(unittest.TestCase):
         for index in range(count):
             (directory / f'bag_{index}.db3').write_bytes(b'closed')
 
-    def test_new_run_replaces_only_owned_latest(self):
+    def test_abandoned_v1_bag_is_cleaned_only_when_owned(self):
         untouched = self.root / 'unrelated.log'
         untouched.write_text('keep')
         with bag.LatestDirectory(self.latest):
@@ -223,6 +223,95 @@ class LatestBagTests(unittest.TestCase):
                         'message_count': 4}]}
         (directory / 'metadata.yaml').write_text(yaml.safe_dump({'rosbag2_bagfile_information': metadata}))
         return directory, metadata
+
+    def stage(self, owned):
+        directory, _ = self.metadata_fixture()
+        staged = directory.rename(owned.staging / 'bag')
+        self.assertEqual(bag.verify_metadata(staged), (4, 2))
+        return staged.stat().st_ino
+
+    def test_only_three_verified_runs_survive_and_failed_writer_does_not_rotate(self):
+        newest = []
+        for _ in range(4):
+            with bag.LatestDirectory(self.latest) as owned:
+                newest.insert(0, self.stage(owned))
+                owned.publish()
+        with bag.LatestDirectory(self.latest) as owned:
+            self.stage(owned)  # Even valid metadata can be left by a failed writer.
+        with bag.LatestDirectory(self.latest) as owned:
+            self.assertFalse((owned.staging / 'bag').exists())
+            self.assertEqual([(slot / 'bag').stat().st_ino for slot in owned.slots], newest[:3])
+            for slot in owned.slots:
+                self.assertEqual(bag.verify_metadata(slot / 'bag'), (4, 2))
+
+    def test_interrupted_verified_control_capture_is_recovered_once(self):
+        with bag.LatestDirectory(self.latest) as owned:
+            old = self.stage(owned)
+            owned.publish()
+            new = self.stage(owned)
+            staged = owned.staging / 'bag'
+            for _, db_path in bag.segment_paths(staged):
+                with sqlite3.connect(db_path) as db:
+                    db.execute("UPDATE topics SET name='/nmpc_wbc_controller/diagnostics'")
+            meta = staged / 'metadata.yaml'
+            meta.write_text(meta.read_text().replace('/imu', '/nmpc_wbc_controller/diagnostics'))
+        for _ in range(2):
+            with bag.LatestDirectory(self.latest) as owned:
+                self.assertEqual((self.latest / 'bag').stat().st_ino, new)
+                self.assertTrue((self.latest / 'bag' / bag.RECOVERED).exists())
+                self.assertEqual((owned.slots[1] / 'bag').stat().st_ino, old)
+                self.assertFalse((owned.slots[2] / 'bag').exists())
+
+    def test_corrupt_or_unclosed_sqlite_is_preserved_without_rotating(self):
+        with bag.LatestDirectory(self.latest) as owned:
+            old = self.stage(owned)
+            owned.publish()
+            self.segments(owned.staging / 'bag', 1)
+        with bag.LatestDirectory(self.latest) as owned:
+            self.assertEqual((owned.interrupted / 'bag/bag_0.db3').read_bytes(), b'closed')
+            self.stage(owned)
+            (owned.staging / 'bag/bag_9.db3-wal').write_bytes(b'unfinished')
+        with bag.LatestDirectory(self.latest) as owned:
+            self.assertEqual((owned.interrupted / 'bag/bag_9.db3-wal').read_bytes(), b'unfinished')
+            self.assertEqual((self.latest / 'bag').stat().st_ino, old)
+            self.assertFalse((owned.slots[1] / 'bag').exists())
+
+    def test_interrupted_rename_resumes_without_losing_another_run(self):
+        newest = []
+        for _ in range(3):
+            with bag.LatestDirectory(self.latest) as owned:
+                newest.insert(0, self.stage(owned))
+                owned.publish()
+        with bag.LatestDirectory(self.latest) as owned:
+            newest.insert(0, self.stage(owned))
+            rename = Path.rename
+
+            def interrupt(source, destination):
+                if source == self.latest / 'bag':
+                    raise OSError('interrupted')
+                return rename(source, destination)
+
+            with patch.object(Path, 'rename', interrupt), self.assertRaises(OSError):
+                owned.publish()
+        with bag.LatestDirectory(self.latest) as owned:
+            self.assertEqual([(slot / 'bag').stat().st_ino for slot in owned.slots], newest[:3])
+            self.assertFalse(owned.ready.exists())
+
+    def test_foreign_or_symlinked_sibling_is_never_rotated(self):
+        with bag.LatestDirectory(self.latest) as owned:
+            original = self.stage(owned)
+            owned.publish()
+        foreign = self.latest.with_name('previous-1')
+        foreign.mkdir()
+        (foreign / 'notes').write_text('keep')
+        with self.assertRaises(ValueError), bag.LatestDirectory(self.latest):
+            pass
+        self.assertEqual((foreign / 'notes').read_text(), 'keep')
+        foreign.rename(self.root / 'saved')
+        foreign.symlink_to(self.root / 'saved')
+        with self.assertRaises(ValueError), bag.LatestDirectory(self.latest):
+            pass
+        self.assertEqual((self.latest / 'bag').stat().st_ino, original)
 
     def test_metadata_is_verified_against_closed_sqlite(self):
         import yaml

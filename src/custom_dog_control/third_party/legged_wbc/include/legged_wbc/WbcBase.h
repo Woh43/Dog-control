@@ -57,7 +57,7 @@ class WbcBase {
   // Apply a separate z/vz target to vertical feedback. A positive motion
   // limit bounds its extra upward acceleration on top of nominal feedback.
   void setStanceHeightReference(std::optional<std::pair<scalar_t, scalar_t>> reference,
-                                scalar_t extraMotionAcceleration = 0.);
+                                scalar_t extraMotionAcceleration = 0., bool parkedTrial = false);
   // Local adapter: optional QP bounds for planned touchdown load transfer.
   void setContactNormalForceUpperBounds(const vector_t& bounds);
   // For a planned support foot, 1 enforces stationary contact and lower
@@ -124,6 +124,7 @@ class WbcBase {
   scalar_t nominalHeightReference_ = 0.0;
   scalar_t maxNominalHeightCorrection_ = 0.0;
   scalar_t extraMotionHeightAcceleration_ = 0.0;
+  bool parkedTrial_ = false;
   scalar_t stanceForwardAcceleration_ = 0.0;
   std::optional<std::pair<scalar_t, scalar_t>> stanceHeightReference_;
   StopLandingReferences stopLandingReferences_{};

@@ -1,4 +1,6 @@
 #pragma once
+
+#include "custom_dog_control/hardware/MotorIoEvent.hpp"
 #include "custom_dog_control/control/AttitudeInnovation.hpp"
 
 #include <array>
@@ -22,10 +24,13 @@
 #include "custom_dog_control/control/JoystickMapping.hpp"
 #include "custom_dog_control/control/HostTotalTorqueCommand.hpp"
 #include "custom_dog_control/control/MotionHeightGuard.hpp"
+#include "custom_dog_control/control/MotionAttitudeGuard.hpp"
 #include "custom_dog_control/control/ProneReturn.hpp"
 #include "custom_dog_control/control/ReverseMotionGuard.hpp"
 #include "custom_dog_control/control/SimulationEffortDelay.hpp"
 #include "custom_dog_control/control/StanceForeAftHold.hpp"
+#include "custom_dog_control/control/StanceSupportGuard.hpp"
+#include "custom_dog_control/control/LocalSupportPlane.hpp"
 #include "custom_dog_control/control/TimingStatistics.hpp"
 #include "custom_dog_control/control/TrotHeightReference.hpp"
 #include "custom_dog_control/diagnostics/CycleTrace.hpp"
@@ -76,6 +81,8 @@ class NmpcWbcController final : public controller_interface::ControllerInterface
   void ReadHardwareState();
   VelocityCommand SelectVelocityCommand(const JoyInput& joy, const VelocityCommand& cmd_vel,
                                         double now_seconds, double dt);
+  struct BrakingRates { double xy, yaw; };
+  BrakingRates RecoveryBrakingRates() const;
   void UpdateLocomotionSupervisor(
       double now_seconds, const VelocityCommand& command, const JoyInput& joy,
       const PolicySample& policy, bool policy_fresh, double dt);
@@ -113,10 +120,11 @@ class NmpcWbcController final : public controller_interface::ControllerInterface
 
   VelocityLimits velocity_limits_;
   double joystick_min_forward_m_s_ = 0.0;
+  double joystick_min_reverse_m_s_ = 0.0;
   VelocityCommandSelector velocity_command_selector_;
   TrotCommandThresholds trot_command_thresholds_;
-  double joystick_deceleration_xy_ = 0.4;
-  double joystick_deceleration_yaw_ = 1.5;
+  double joystick_deceleration_xy_ = 0.65;
+  double joystick_deceleration_yaw_ = 2.0;
   double command_timeout_s_ = 0.30;
   double joy_timeout_s_ = 0.30;
   double max_reference_lead_xy_m_s_ = 0.25;
@@ -150,10 +158,14 @@ class NmpcWbcController final : public controller_interface::ControllerInterface
   bool stop_height_recovery_enabled_ = false;
   bool stance_fore_aft_hold_enabled_ = false;
   StanceForeAftHold stance_fore_aft_hold_;
+  StanceSupportGuard stance_support_guard_;
+  bool parked_recovery_trial_ = false;
   std::optional<GroundSlope> qualified_ground_slope_;
   std::size_t last_wbc_trot_diagonal_ = kStanceMode;
   StanceContactTransfer stop_contact_transfer_;
   StanceGroundPlaneReference stop_ground_plane_;
+  LocalSupportPlane local_support_plane_;
+  std::optional<GroundSlope> local_support_slope_;
   Eigen::Vector3d stop_ground_xy_yaw_ = Eigen::Vector3d::Zero();
   double stop_ground_stamp_s_ = -1.0;
   StanceHeightRecovery stance_height_recovery_;
@@ -195,7 +207,7 @@ class NmpcWbcController final : public controller_interface::ControllerInterface
   std::array<std::array<std::size_t, 5>, kJointCount> command_interface_indices_{};
   std::array<std::array<std::size_t, 5>, kJointCount> state_interface_indices_{};
   std::array<std::size_t, 3> system_command_interface_indices_{};
-  std::array<std::size_t, 6> system_state_interface_indices_{};
+  std::array<std::size_t, 10> system_state_interface_indices_{};
 
   OperatingMode mode_ = OperatingMode::PASSIVE;
   std::string controller_fault_reason_;
@@ -210,6 +222,10 @@ class NmpcWbcController final : public controller_interface::ControllerInterface
   int consecutive_io_failures_ = 0;
   double io_period_ms_ = 0.0;
   double io_timeout_count_ = 0.0;
+  double io_recovered_rounds_ = 0.0;
+  double io_last_event_ = 0.0;
+  double io_event_joint_ = -1.0;
+  double io_motor_error_ = 0.0;
   double control_period_ms_ = 0.0;
   std::uint64_t last_timed_policy_sequence_ = 0;
   std::uint64_t gait_request_policy_sequence_ = 0;
@@ -237,6 +253,7 @@ class NmpcWbcController final : public controller_interface::ControllerInterface
   double attitude_rate_rad_s_ = 0.;
   AttitudeInnovation attitude_innovation_;
   MotionHeightGuard motion_height_guard_;
+  MotionAttitudeGuard attitude_guard_;
   StanceHeightRecovery motion_height_recovery_;
   bool anticipate_trot_height_ = false;
   TrotHeightReference trot_height_reference_;

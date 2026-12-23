@@ -11,8 +11,8 @@ export OMP_NUM_THREADS="${DOG_OMP_NUM_THREADS:-2}"
 source "$(dirname "${BASH_SOURCE[0]}")/lib/workspace.sh"
 dog_source_runtime
 
-# The automatic recorder owns only this dedicated latest directory. Explicit
-# launch bag_directory:=... or environment overrides remain available.
+# Reserve latest, previous-1, previous-2, interrupted and .recording in the bag root.
+# Explicit launch bag_directory:=... or environment overrides remain available.
 export CUSTOM_DOG_ROSBAG_DIR="${CUSTOM_DOG_ROSBAG_DIR:-${DOG_WORKSPACE}/log/rosbag/latest}"
 
 if [[ -z "${UNITREE_ACTUATOR_SDK_ROOT:-}" ]]; then

@@ -9,6 +9,7 @@
 
 #include "custom_dog_control/control/ControlTypes.hpp"
 #include "custom_dog_control/control/ContactTypes.hpp"
+#include "custom_dog_control/control/FootContactObserver.hpp"
 #include "custom_dog_control/control/StanceContactTransfer.hpp"
 #include "custom_dog_control/model/RobotModelConfig.hpp"
 
@@ -52,6 +53,8 @@ struct EstimatorNoise {
   // This predicts foot-center motion from kinematics, not measured sole force
   // or ground velocity. It does not change the configured foot-center height.
   double rolling_foot_radius_m = 0.0;
+  // Always report contact evidence. This option only scales velocity noise.
+  bool contact_velocity_weighting = false;
 };
 
 // 平地接触假设下的线性卡尔曼滤波器：估计基座平移和四足世界位置，
@@ -92,6 +95,11 @@ class KinematicStateEstimator {
     return planned_contact_trust_;
   }
 
+  void InvalidateContactEvidence() { contact_observer_.Invalidate(); }
+  const FootContactObserver::Report& contactEvidence() const {
+    return contact_observer_.report();
+  }
+
   // Mean foot X minus CoM X for a level body. Compute once at configuration.
   double NominalSupportOffset(const std::array<double, kJointCount>& joints) const;
 
@@ -121,7 +129,8 @@ class KinematicStateEstimator {
   ocs2::CentroidalModelInfo info_;
   EstimatorNoise noise_;
   double flat_ground_foot_center_height_m_;
-  std::array<std::size_t, 2> rear_knee_ids_{};
+  std::array<std::size_t, kLegCount> knee_ids_{};
+  FootContactObserver contact_observer_;
   std::array<int, kJointCount> model_joint_slots_{};
 
   StateVector state_ = StateVector::Zero();

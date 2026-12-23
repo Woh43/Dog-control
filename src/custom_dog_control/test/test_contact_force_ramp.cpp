@@ -5,6 +5,9 @@
 #include "custom_dog_control/control/ContactForceReference.hpp"
 #include "custom_dog_control/control/StanceContactTransfer.hpp"
 #include "custom_dog_control/control/StanceForeAftHold.hpp"
+#include "custom_dog_control/control/StanceHeightRecovery.hpp"
+#include "custom_dog_control/control/StanceSupportGuard.hpp"
+#include "custom_dog_control/control/LocalSupportPlane.hpp"
 #include "custom_dog_control/control/StanceLoadBalance.hpp"
 
 namespace custom_dog_control {
@@ -25,17 +28,91 @@ void ObserveQuietStance(StanceGroundPlaneReference& ground, const FootVerticalKi
 }
 }  // namespace
 
+TEST(LocalSupportPlane, AlternatingLoadedPairsCancelBaseHeightDriftAndExpire) {
+  LocalSupportPlane plane;
+  double t = 1.;
+  FootContactObserver::Report evidence;
+  evidence.valid = true;
+  evidence.calf_residual_nm.fill(7.);
+  auto feet = FeetOnPlane(.06, -.04);
+  const auto advance = [&](unsigned mode, int n) {
+    const auto support = ContactFlags(mode);
+    std::array<double, 4> trust{}, load{};
+    for (int i = 0; i < 4; ++i) {
+      evidence.state[i] = support[i] ? FootContactObserver::Consistent : FootContactObserver::Swing;
+      trust[i] = support[i] ? 1. : 0.;
+      load[i] = support[i] ? 70. : 0.;
+    }
+    for (int j = 0; j < n; ++j) {
+      t += .004;
+      plane.Observe(feet, evidence, trust, load, t, 0., 0., .004);
+    }
+  };
+  advance(9, 50);
+  EXPECT_FALSE(plane.slope(t, 0., 0.));
+  for (double& z : feet.height_m) z -= .03;
+  advance(6, 20);
+  const auto slope = plane.slope(t, 0., 0.);
+  ASSERT_TRUE(slope);
+  EXPECT_NEAR((*slope)[0], .06, 1e-9);
+  EXPECT_NEAR((*slope)[1], -.04, 1e-9);
+  EXPECT_FALSE(plane.slope(t, .36, 0.));
+  EXPECT_FALSE(plane.slope(t + .21, 0., 0.));
+  advance(6, 120);
+  EXPECT_FALSE(plane.slope(t, 0., 0.));
+  advance(9, 20);
+  ASSERT_TRUE(plane.slope(t, 0., 0.));
+  evidence.state[1] = FootContactObserver::SlipCandidate;
+  t += .004;
+  plane.Observe(feet, evidence, {1,0,0,1}, {70,0,0,70}, t, 0., 0., .004);
+  EXPECT_FALSE(plane.slope(t, 0., 0.));
+}
+
+TEST(LocalSupportPlane, RejectsWeakUnloadedSteepAndInconsistentFeet) {
+  FootContactObserver::Report evidence;
+  evidence.valid = true;
+  evidence.state.fill(FootContactObserver::Consistent);
+  evidence.calf_residual_nm.fill(5.);
+  auto feet = FeetOnPlane(.05, .01);
+  const auto fit = [&](double load) {
+    LocalSupportPlane plane;
+    for (int i = 1; i <= 30; ++i)
+      plane.Observe(feet, evidence, {1., 1., 1., 0.}, {load, 40., 40., 0.}, .004*i, 0., 0., .004);
+    return plane.slope(.12, 0., 0.);
+  };
+  ASSERT_TRUE(fit(40.));
+  EXPECT_FALSE(fit(0.));
+  evidence.state[0] = FootContactObserver::WeakSupportCandidate;
+  EXPECT_FALSE(fit(40.));
+  evidence.state[0] = FootContactObserver::Consistent;
+  evidence.calf_residual_nm[0] = .2;
+  EXPECT_FALSE(fit(40.));
+  evidence.calf_residual_nm[0] = 4.;
+  feet = FeetOnPlane(.18, .05);
+  EXPECT_FALSE(fit(40.));
+  feet = FeetOnPlane(0., 0.);
+  feet.height_m[0] += .03;
+  LocalSupportPlane plane;
+  for (int i = 1; i <= 30; ++i)
+    plane.Observe(feet, evidence, {1.,1.,1.,1.}, {40.,40.,40.,40.}, .004*i, 0., 0., .004);
+  EXPECT_FALSE(plane.slope(.12, 0., 0.));
+}
+
 TEST(StopTransfer, DescentOnlyDuringFinalSwingDoesNotGrantSupport) {
   StanceContactTransfer transfer;
   PolicySample p;
   p.valid = true;
   p.mode = kTrotFrRlMode;
   p.next_contact_mode = kTrotFlRrMode;
-  p.time_to_contact_change_s = .081;
+  p.time_to_contact_change_s = .101;
   transfer.PrepareLanding(true, p, .004);
   const auto& out = transfer.output();
   EXPECT_EQ(out.descent.mode, kStanceMode);
-  p.time_to_contact_change_s = .08;
+  p.time_to_contact_change_s = .100;
+  transfer.PrepareLanding(true, p, .004);
+  p.time_to_contact_change_s = .096;
+  transfer.PrepareLanding(true, p, .004);
+  EXPECT_GT(out.descent.depth_m, 0.);
   for (int i = 0; i <= 20; ++i) {
     ++p.sequence;
     p.time_to_contact_change_s = .004 * (20 - i);
@@ -147,6 +224,43 @@ TEST(StopTransfer, WeakTripodRedistributesWithinCapsAndConservesNetForce) {
   EXPECT_EQ(limited[8], 63.);
 }
 
+TEST(StopTransfer, StalledLandingUsesOnlyBoundedLocalAssistAndNeverGrantsTrust) {
+  for (const auto mode : {6u, 9u}) {
+    auto feet = FeetOnPlane(0., 0.);
+    feet.com_xy = std::array<double, 2>{-.12, 0.};
+    const int leg = mode == 6 ? 3 : 2;
+    feet.height_m[leg] += .026;
+    feet.height_m[mode == 9 ? 0 : 1] += .052;  // old diagonal disagrees
+    StanceContactTransfer transfer;
+    transfer.Start(mode, std::nullopt, true);
+    const auto& out = transfer.output();
+    auto advance = [&]() {
+      transfer.Advance(feet, .004, false, false);
+      transfer.ObserveSolution(true, {37.,37.,37.,37.}, 148., .004);
+    };
+    for (int i = 0; i < 5; ++i) advance();
+    EXPECT_EQ(out.tracking_assist[leg], 0.);
+    EXPECT_FALSE(out.redistribute);
+    for (int i = 0; i < 24; ++i) advance();
+    ASSERT_EQ(out.priority_leg, leg);
+    EXPECT_TRUE(out.redistribute);
+    EXPECT_DOUBLE_EQ(out.tracking_assist[leg], 1.);
+    EXPECT_EQ(out.contactMode(), mode);
+    EXPECT_EQ(out.wbcContactMode(), mode);
+    EXPECT_FALSE(out.complete);
+    EXPECT_DOUBLE_EQ(out.LandingKp(3*leg, 38., .1), 38.);
+    EXPECT_DOUBLE_EQ(out.LandingKp(3*leg+1, 40., .01), 48.);
+    EXPECT_DOUBLE_EQ(out.LandingKp(3*leg+2, 60., -.2), 65.);
+    EXPECT_DOUBLE_EQ(out.LandingKp(3*leg+2, 199., .01), 200.);
+    EXPECT_DOUBLE_EQ(out.LandingKp(3*(3-leg)+1, 40., .01), 40.);
+    for (int i = 0; i < 100; ++i) advance();
+    EXPECT_DOUBLE_EQ(out.tracking_assist[leg], 0.);
+    EXPECT_FALSE(out.complete);
+    transfer.Reset();
+    EXPECT_DOUBLE_EQ(out.LandingKp(3*leg+2, 60., .02), 60.);
+  }
+}
+
 TEST(StopTransfer, RearBiasedComPrioritizesMissingRearWithoutGrantingSupport) {
   auto feet = FeetOnPlane(0., 0.);
   feet.com_xy = std::array<double, 2>{-.12, .02};
@@ -193,6 +307,115 @@ TEST(StopTransfer, RearBiasedComPrioritizesMissingRearWithoutGrantingSupport) {
   feet.com_xy = std::array<double, 2>{0., 0.};
   transfer.Advance(feet, .004, true, true);
   EXPECT_FALSE(out.priority_leg);
+}
+
+
+TEST(StanceSupportGuard, WeakFootNeedsIndependentFrontRearAndCenterEvidence) {
+  FootContactObserver::Report e;
+  e.valid = true;
+  e.state.fill(FootContactObserver::Consistent);
+  std::array<double, 4> load{.3, 12., 58., 79.};
+  EXPECT_FALSE(StanceSupportGuard::UnloadedFront(e, load, 150.));
+  e.state[0] = FootContactObserver::WeakSupportCandidate;
+  const auto leg = StanceSupportGuard::UnloadedFront(e, load, 150.);
+  ASSERT_EQ(leg, 0u);
+  StanceSupportGuard guard;
+  for (int i = 0; i < 25; ++i) guard.Observe(true, -.12, .08, .08, .055, .004, leg);
+  EXPECT_FALSE(guard.weakFrontLeg());
+  for (int i = 0; i < 16; ++i) guard.Observe(true, -.12, .08, .08, .065, .004, leg);
+  EXPECT_EQ(guard.weakFrontLeg(), 0u);
+  EXPECT_FALSE(guard.ready());
+  guard.Observe(false, -.12, .08, .08, .065, .004, leg);
+  EXPECT_FALSE(guard.weakFrontLeg());
+  e.state[2] = FootContactObserver::SlipCandidate;
+  EXPECT_FALSE(StanceSupportGuard::UnloadedFront(e, load, 150.));
+  e.state[2] = FootContactObserver::Consistent;
+  load[3] = 20.;
+  EXPECT_FALSE(StanceSupportGuard::UnloadedFront(e, load, 150.));
+}
+
+TEST(ParkedLoad, BiasIsLimitedToEquilibriumAndPhysicalBounds) {
+  const StanceFeet feet{{{.26548,-.16121,-.24969}, {.24187,.16204,-.27348},
+                         {-.04784,-.17254,-.2734}, {-.01373,.09998,-.28433}}};
+  const double weight = 148.6215;
+  const auto old = BalanceParkedStance(feet, {150.,150.,150.,150.}, weight);
+  ASSERT_TRUE(old);
+  const auto leg = (*old)[2] < (*old)[5] ? 0u : 1u;
+  for (const auto cap : {150., 5.}) {
+    std::array<double, 4> caps{150.,150.,150.,150.};
+    caps[leg] = cap;
+    const auto balanced = BalanceParkedStance(feet, caps, weight, leg);
+    ASSERT_TRUE(balanced);
+    EXPECT_GT((*balanced)[3 * leg + 2], (*old)[3 * leg + 2]);
+    double sum = 0., mx = 0., my = 0.;
+    for (std::size_t i = 0; i < 4; ++i) {
+      const double fz = (*balanced)[3 * i + 2];
+      EXPECT_GE(fz, .02 * weight - 1e-8);
+      EXPECT_LE(fz, caps[i]);
+      sum += fz;
+      mx += feet[i][1] * fz;
+      my -= feet[i][0] * fz;
+    }
+    EXPECT_NEAR(sum, weight, 1e-8);
+    EXPECT_NEAR(mx, 0., 1e-8);
+    EXPECT_NEAR(my, 0., 1e-8);
+  }
+}
+
+TEST(StanceSupportGuard, RequiresContinuousValidSamplesAndSeparatesWeakSupportFromStart) {
+  StanceSupportGuard guard;
+  auto observe = [&](int count, double front, double offset, double dt = .004) {
+    for (int i = 0; i < count; ++i) guard.Observe(true, 0., .080, front, offset, dt);
+  };
+  observe(24, .20, .075);
+  EXPECT_FALSE(guard.ready());
+  observe(1, .20, .075);
+  EXPECT_TRUE(guard.ready());
+  guard.Observe(true, -.14, .12, .35, .01, .004);
+  EXPECT_FALSE(guard.ready());
+  EXPECT_STREQ(guard.reason(), "pitch");
+  observe(24, .45, .01);
+  observe(1, .45, .01, .021);
+  EXPECT_FALSE(guard.ready());
+  observe(14, .19, .076);
+  EXPECT_FALSE(guard.recovering());
+  observe(1, .25, .09);
+  observe(14, .19, .076);
+  EXPECT_FALSE(guard.recovering());
+  observe(1, .19, .076);
+  EXPECT_TRUE(guard.recovering());
+  observe(30, .21, .08);
+  EXPECT_FALSE(guard.ready());
+  observe(25, .30, .05);
+  EXPECT_TRUE(guard.ready());
+  guard.Observe(false, 0., .12, .4, .01, .004);
+  EXPECT_FALSE(guard.ready());
+  observe(30, .35, std::numeric_limits<double>::quiet_NaN());
+  EXPECT_FALSE(guard.ready());
+}
+
+TEST(StanceSupportGuard, RecoveryCannotInventConfirmedFootAnchors) {
+  StanceHeightRecovery recovery;
+  for (bool confirmed : {false, true}) {
+    recovery.StartAfterParking(.34, 0., confirmed, false);
+    recovery.RequestParkedRecovery();
+    const auto ref = recovery.Advance(.004, .34, .08, .6);
+    ASSERT_TRUE(ref);
+    EXPECT_EQ(ref->anchor_confirmed_support, confirmed);
+  }
+}
+
+TEST(StanceForeAftHold, ParkingCorrectionRequiresAgreementWithCenter) {
+  StanceForeAftHold hold;
+  auto feet = FeetOnPlane(0., 0.);
+  hold.Capture(feet, .80, 0., 0.);
+  for (auto& p : feet.horizontal_m) p[0] += .02;
+  for (int i = 0; i < 120; ++i) hold.Update(feet, .78, 0., 0., true, .004, true, -.03);
+  EXPECT_DOUBLE_EQ(hold.acceleration(), 0.);
+  for (int i = 0; i < 120; ++i) hold.Update(feet, .78, 0., 0., true, .004, true, .05);
+  EXPECT_NEAR(hold.acceleration(), .20, 1e-12);
+  hold.Capture(feet, .78, 0., 0.);
+  EXPECT_DOUBLE_EQ(hold.acceleration(), 0.);
 }
 
 TEST(StanceForeAftHold, OnlyCommonDriftCanRequestBoundedBodyCorrection) {
@@ -931,21 +1154,21 @@ TEST(TrotAllocation, AbnormalPolicyCannotDemandUnlimitedSupport) {
 
 TEST(ReverseRearm, NeutralMustFollowPhysicalRecoveryAndBeFresh) {
   ReverseMotionGuard guard;
-  guard.ObserveStance(.34,.2,true,.004);
+  guard.ObserveStance(.34,.2,true,.004, .34);
   for (int i=0;i<20;++i) guard.Update(.326,true,-.05,-.05,.2,.004);
   ASSERT_TRUE(guard.braking());
   guard.RequireNeutral();
   guard.FinishStop();
   for (int i=0;i<100;++i) {
-    guard.ObserveStance(.332,.2,true,.004);
+    guard.ObserveStance(.332,.2,true,.004, .34);
     EXPECT_FALSE(guard.ObserveNeutral(i*.004,true,0.));
   }
   EXPECT_TRUE(guard.reverseInhibited());
   EXPECT_TRUE(guard.AllowsOtherMotion());
   EXPECT_NEAR(*guard.recoveryThreshold(),.335,1e-9);
-  guard.ObserveStance(.34,.91,true,.004);
+  guard.ObserveStance(.34,.91,true,.004, .34);
   EXPECT_TRUE(guard.reverseInhibited());
-  guard.ObserveStance(.34,.3,true,.004);
+  for (int i=0;i<20;++i) guard.ObserveStance(.34,.3,true,.004, .34);
   ASSERT_TRUE(guard.waitingNeutral());
   for (int i=0;i<40;++i) EXPECT_FALSE(guard.ObserveNeutral(1.,true,0.));
   EXPECT_FALSE(guard.ObserveNeutral(1.12,false,0.));
@@ -954,4 +1177,78 @@ TEST(ReverseRearm, NeutralMustFollowPhysicalRecoveryAndBeFresh) {
   EXPECT_TRUE(guard.ObserveNeutral(2.1,true,0.));
   EXPECT_FALSE(guard.reverseBlocked());
 }
+
+TEST(LocalSupportPlane, UnloadedFrontIsComparedWithTheOtherThreeFeet) {
+  LocalSupportPlane plane;
+  FootContactObserver::Report evidence;
+  evidence.valid = true;
+  evidence.calf_residual_nm = {.02, 3.1, 12.5, 17.7};
+  evidence.state.fill(FootContactObserver::Consistent);
+  evidence.state[0] = FootContactObserver::WeakSupportCandidate;
+  auto feet = FeetOnPlane(.06225, -.03);
+  feet.height_m[0] += .0017;
+  ASSERT_NEAR(feet.height_m[0] - feet.height_m[2], .0266, 1e-9);
+  for (int i = 1; i <= 30; ++i)
+    plane.Observe(feet, evidence, {1.,1.,1.,1.}, {.3,12.,58.,79.}, .004*i, 0., 0., .004);
+  ASSERT_TRUE(plane.gaps());
+  EXPECT_NEAR((*plane.gaps())[0], .0017, 1e-9);
+  feet.height_m[0] += .030;
+  plane.Observe(feet, evidence, {1.,1.,1.,1.}, {.3,12.,58.,79.}, .124, 0., 0., .004);
+  ASSERT_TRUE(plane.gaps());
+  EXPECT_NEAR((*plane.gaps())[0], .0317, 1e-9);
+  evidence.state[1] = FootContactObserver::SlipCandidate;
+  plane.Observe(feet, evidence, {1.,1.,1.,1.}, {.3,12.,58.,79.}, .128, 0., 0., .004);
+  EXPECT_FALSE(plane.gaps());
+}
 }  // namespace custom_dog_control
+
+TEST(ParkingReplay, StableTripodBoundaryRequiresIndependentEvidenceAndCompletedLoadRamp) {
+  using namespace custom_dog_control;
+  // FR remained ~8.1 mm above the three-foot plane with 7.43 N of QP
+  // probe load and 0.085 rad of calf error at 15:05:37.
+  for (int fault = 0; fault < 6; ++fault) {
+    StanceContactTransfer transfer;
+    transfer.Start(kTrotFlRrMode, std::nullopt, true);
+    FootVerticalKinematics feet;
+    feet.valid = feet.horizontal_valid = true;
+    feet.horizontal_m = {{{.2,-.15},{.2,.15},{-.2,-.15},{-.2,.15}}};
+    feet.height_m = {fault == 1 ? .020 : .0181, .010, 0., 0.};
+    if (fault == 2) feet.velocity_mps[0] = .045;
+    bool assisted = false;
+    for (int i = 0; i < 150; ++i) {
+      transfer.Advance(feet, .004, true, true);
+      const auto& state = transfer.output();
+      const bool probe = state.probe_fraction[0] >= .05;
+      const double load = fault == 3 ? 0. : state.load_fraction[0] > .5 ? 24. : probe ? 7.43 : 0.;
+      transfer.ObserveSolution(true, {load,50.,49.,48.}, 148.62, .004,
+                               {.085,0.,0.,0.}, {fault != 4 && (fault != 5 || i % 10 != 0),false,false,false});
+      const double kp = state.LandingKp(2, 57.6, .085);
+      EXPECT_LE((kp - 57.6) * .085, 1.000001);
+      EXPECT_DOUBLE_EQ(state.LandingKp(0, 38.4, .085), 38.4);
+      assisted |= kp > 57.6;
+      if (i < 60 || fault) EXPECT_DOUBLE_EQ(state.load_fraction[0], 0.);
+      if (state.complete) break;
+    }
+    EXPECT_EQ(transfer.output().complete, fault == 0);
+    if (!fault) EXPECT_TRUE(assisted);
+  }
+}
+
+TEST(ParkingReplay, AttitudeWarningRebalancesOnlyExistingSupportBeforeQpDeficit) {
+  using namespace custom_dog_control;
+  StanceContactTransfer transfer;
+  transfer.Start(kTrotFrRlMode, std::nullopt, true);
+  FootVerticalKinematics feet;
+  feet.valid = feet.horizontal_valid = true;
+  feet.horizontal_m = {{{.2,-.15},{.2,.15},{-.2,-.15},{-.2,.15}}};
+  feet.com_xy = std::array<double, 2>{};
+  feet.height_m = {0., .038, .0175, 0.};
+  transfer.Advance(feet, .004, false, false, true);
+  EXPECT_TRUE(transfer.output().attitude_rebalance);
+  EXPECT_TRUE(transfer.output().redistribute);
+  EXPECT_TRUE(transfer.output().feet_relative_to_com);
+  EXPECT_EQ(transfer.output().wbcContactMode(), kTrotFrRlMode);
+  EXPECT_FALSE(transfer.output().complete);
+  transfer.Reset();
+  EXPECT_FALSE(transfer.output().attitude_rebalance);
+}

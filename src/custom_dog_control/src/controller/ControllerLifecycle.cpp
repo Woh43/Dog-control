@@ -77,8 +77,10 @@ controller_interface::CallbackReturn NmpcWbcController::on_init() {
     auto_declare<bool>("wbc_smooth_static_force", false);
     auto_declare<bool>("reverse_neutral_rearm", false);
     auto_declare<bool>("posture_recovery", false);
+    auto_declare<bool>("parked_recovery_trial", false);
     auto_declare<bool>("stance_recenter", false);
     auto_declare<bool>("smooth_swing_xy", false);
+    auto_declare<double>("rear_touchdown_backshift_m", 0.0);
     auto_declare<double>("imu_innovation_limit_deg_s", 0.0);
     auto_declare<bool>("wbc_anticipate_trot_height", false);
     auto_declare<double>("wbc_max_contact_force_feedback_az_mps2", 0.0);
@@ -135,6 +137,7 @@ controller_interface::CallbackReturn NmpcWbcController::on_init() {
     auto_declare<double>("wbc_nominal_height_correction_limit_mps2", 0.0);
     auto_declare<double>("estimator_planned_contact_delay_s", 0.0);
     auto_declare<double>("estimator_planned_contact_ramp_s", 0.0);
+    auto_declare<bool>("estimator_contact_velocity_weighting", false);
     // Optional flat-ground no-slip sphere model, disabled for all deployments
     // unless explicitly configured. This is not a measured contact signal.
     auto_declare<double>("estimator_rolling_foot_radius_m", 0.0);
@@ -155,16 +158,17 @@ controller_interface::CallbackReturn NmpcWbcController::on_init() {
     auto_declare<double>("simulation_passive_hip_kp", 20.0);
     auto_declare<double>("simulation_passive_leg_kp", 60.0);
     auto_declare<double>("simulation_passive_kd", 3.0);
-    auto_declare<double>("velocity_limit_x", 2.0);
+    auto_declare<double>("velocity_limit_x", 3.0);
     auto_declare<double>("joystick_min_forward_m_s", 0.0);
+    auto_declare<double>("joystick_min_reverse_m_s", 0.0);
     auto_declare<double>("velocity_limit_x_reverse", 0.10);
     auto_declare<double>("velocity_limit_y", 1.2);
-    auto_declare<double>("velocity_limit_yaw", 2.0);
+    auto_declare<double>("velocity_limit_yaw", 3.0);
     auto_declare<double>("acceleration_limit_xy", 1.0);
     auto_declare<double>("acceleration_limit_x_reverse", 0.12);
     auto_declare<double>("acceleration_limit_yaw", 1.5);
-    auto_declare<double>("joystick_deceleration_xy", 0.4);
-    auto_declare<double>("joystick_deceleration_yaw", 1.5);
+    auto_declare<double>("joystick_deceleration_xy", joystick_deceleration_xy_);
+    auto_declare<double>("joystick_deceleration_yaw", joystick_deceleration_yaw_);
     auto_declare<double>("joint_limit_tolerance_rad", 0.005);
     const auto& defaults = kDefaultNominalJointPositions;
     auto_declare<std::vector<double>>(
@@ -344,6 +348,11 @@ controller_interface::CallbackReturn NmpcWbcController::on_configure(
         !std::isfinite(reverse_acceleration) || reverse_acceleration <= 0.0) {
       throw std::invalid_argument("Reverse speed must be finite and nonnegative and reverse acceleration positive");
     }
+    joystick_min_reverse_m_s_ = node->get_parameter("joystick_min_reverse_m_s").as_double();
+    if (!std::isfinite(joystick_min_reverse_m_s_) || joystick_min_reverse_m_s_ < 0. ||
+        joystick_min_reverse_m_s_ > reverse_speed) {
+      throw std::invalid_argument("Require finite 0 <= joystick_min_reverse_m_s <= velocity_limit_x_reverse");
+    }
     velocity_limits_.vx_reverse = reverse_speed;
     velocity_limits_.acceleration_x_reverse = reverse_acceleration;
     velocity_limits_.vy = node->get_parameter("velocity_limit_y").as_double();
@@ -439,6 +448,7 @@ controller_interface::CallbackReturn NmpcWbcController::on_configure(
     backend_config.redistribute_trot_load = node->get_parameter("wbc_redistribute_trot_load").as_bool();
     backend_config.smooth_static_force = node->get_parameter("wbc_smooth_static_force").as_bool();
     posture_recovery_ = node->get_parameter("posture_recovery").as_bool();
+    parked_recovery_trial_ = !IsRealHardware() && node->get_parameter("parked_recovery_trial").as_bool();
     guarded_rearm_ = node->get_parameter("reverse_neutral_rearm").as_bool();
     const double rate = node->get_parameter("imu_innovation_limit_deg_s").as_double();
     if (!std::isfinite(rate) || rate < 0. || rate > 180.) throw std::invalid_argument("invalid AHRS correction rate");
@@ -462,6 +472,7 @@ controller_interface::CallbackReturn NmpcWbcController::on_configure(
         node->get_parameter("wbc_joint_velocity_acceleration_limit").as_double();
     stance_recenter_ = node->get_parameter("stance_recenter").as_bool();
     backend_config.smooth_swing_xy = node->get_parameter("smooth_swing_xy").as_bool();
+    backend_config.rear_touchdown_backshift_m = node->get_parameter("rear_touchdown_backshift_m").as_double();
     backend_config.stance_reference_smoothing =
         node->get_parameter("wbc_stance_reference_smoothing").as_bool();
     backend_config.nominal_joint_reference =
@@ -520,6 +531,8 @@ controller_interface::CallbackReturn NmpcWbcController::on_configure(
     if (!validation.ok) throw std::runtime_error(validation.Summary());
     const auto validation_summary = validation.Summary();
     EstimatorNoise estimator_noise;
+    estimator_noise.contact_velocity_weighting =
+        node->get_parameter("estimator_contact_velocity_weighting").as_bool();
     estimator_noise.planned_contact_delay_s =
         node->get_parameter("estimator_planned_contact_delay_s").as_double();
     estimator_noise.planned_contact_ramp_s =
@@ -678,6 +691,7 @@ controller_interface::CallbackReturn NmpcWbcController::on_activate(
   reverse_motion_guard_.Reset();
   attitude_innovation_.Reset();
   motion_height_guard_.Reset();
+  attitude_guard_.Reset();
   trot_height_reference_.Reset();
   motion_height_recovery_.Reset();
   recovery_velocity_ = {};
@@ -691,9 +705,12 @@ controller_interface::CallbackReturn NmpcWbcController::on_activate(
   last_wbc_trot_diagonal_ = kStanceMode;
   stop_contact_transfer_.Reset();
   stop_ground_plane_.Reset();
+  local_support_plane_.Reset();
+  local_support_slope_.reset();
   stop_ground_stamp_s_ = -1.0;
   stance_height_recovery_.Reset();
   stance_fore_aft_hold_.Reset();
+  stance_support_guard_.Reset();
   qualified_ground_slope_.reset();
   gait_condition_since_seconds_ = -1.0;
   last_gait_dwell_started_ros_s_ = -1.0;

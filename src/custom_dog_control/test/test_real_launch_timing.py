@@ -97,14 +97,34 @@ class RealLaunchTimingTest(unittest.TestCase):
         self.assertEqual(controller['hardware_mode'], 'real')
         self.assertFalse(controller['fault_on_effort_limit'])
         self.assertTrue(controller['legacy_joy_layout'])
-        self.assertEqual(controller['joystick_min_forward_m_s'], .30)
-        self.assertEqual(controller['velocity_limit_x'], 1.)
-        self.assertEqual(controller['velocity_limit_x_reverse'], .10)
+        self.assertEqual(controller['joystick_min_forward_m_s'], .20)
+        self.assertEqual(controller['joystick_deceleration_xy'], .65)
+        self.assertEqual(controller['joystick_deceleration_yaw'], 2.0)
+        self.assertEqual(controller['velocity_limit_x_reverse'], 1.0)
+        self.assertEqual(controller['joystick_min_reverse_m_s'], .20)
+        self.assertEqual([controller[f'acceleration_limit_{axis}'] for axis in ('xy', 'x_reverse', 'yaw')],
+                         [.4, .24, 2.0])
         self.assertEqual(controller['trot_entry_speed_m_s'], 0.020)
         self.assertEqual(controller['trot_exit_speed_m_s'], 0.015)
         self.assertEqual(controller['trot_exit_dwell_s'], 0.30)
         self.assertEqual([controller[f'velocity_limit_{axis}'] for axis in ('x', 'y', 'yaw')],
-                         [1.0, 0.6, 3.0])
+                         [3.0, 0.6, 3.0])
+
+    def test_run_dog_joystick_limits_are_independent_of_simulation(self):
+        common = yaml.safe_load((PACKAGE / 'config/controllers.yaml').read_text())
+        common['nmpc_wbc_controller']['ros__parameters'].update(
+            legacy_joy_layout=False, joystick_min_forward_m_s=0.0,
+            velocity_limit_x=2.0, velocity_limit_x_reverse=0.2,
+            velocity_limit_y=1.2, velocity_limit_yaw=1.0)
+        profile = self.log_dir / 'simulation.yaml'
+        profile.write_text(yaml.safe_dump(common))
+        self.context.launch_configurations['trot_stop_recovery'] = 'true'
+        _, controller = self.configure(common_file=profile)
+        self.assertTrue(controller['legacy_joy_layout'])
+        self.assertEqual(controller['joystick_min_forward_m_s'], .20)
+        self.assertEqual([controller[f'velocity_limit_{axis}']
+                          for axis in ('x', 'x_reverse', 'y', 'yaw')],
+                         [3.0, 1.0, .6, 3.0])
 
     def test_custom_controller_yaml_can_disable_soft_friction_cone_and_select_private_task(self):
         common = yaml.safe_load((PACKAGE / 'config/controllers.yaml').read_text())
@@ -138,11 +158,12 @@ class RealLaunchTimingTest(unittest.TestCase):
 
     def test_stand_and_nmpc_share_rearward_stance(self):
         _, controller = self.configure()
-        nominal = [0., .777080571972, -1.449935570827] * 4
-        self.assertEqual(controller['nominal_height_m'], .34)
+        nominal = [0., .848642630032, -1.587837621853] * 4
+        self.assertEqual(controller['nominal_height_m'], .32)
         self.assertEqual(controller['nominal_joint_positions'], nominal)
         self.assertIs(controller['stance_recenter'], True)
         self.assertIs(controller['smooth_swing_xy'], True)
+        self.assertAlmostEqual(controller['rear_touchdown_backshift_m'], 0.030)
         for filename, key, offset in [('reference.info', 'defaultJointState', 0),
                                       ('task.info', 'initialState', 12)]:
             settings = (PACKAGE / 'config/nmpc' / filename).read_text()

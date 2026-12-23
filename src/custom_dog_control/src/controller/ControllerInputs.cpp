@@ -68,7 +68,8 @@ void NmpcWbcController::JoyCallback(
     const sensor_msgs::msg::Joy::SharedPtr message) {
   JoyInput input = MapJoystickInput(
       message->axes, message->buttons, velocity_limits_, legacy_joy_layout_,
-      legacy_joy_y_right_, get_node()->get_clock()->now().seconds(), joystick_min_forward_m_s_);
+      legacy_joy_y_right_, get_node()->get_clock()->now().seconds(), joystick_min_forward_m_s_,
+      joystick_min_reverse_m_s_);
   const auto& source_stamp = message->header.stamp;
   if (source_stamp.sec >= 0 && source_stamp.nanosec < 1000000000U) {
     input.source_stamp_seconds = source_stamp.sec + 1e-9 * source_stamp.nanosec;
@@ -143,9 +144,12 @@ VelocityCommand NmpcWbcController::SelectVelocityCommand(
     // uses the joystick ramp. Rebase braking only once locomotion is active.
     const auto& submitted = mode_ == OperatingMode::MPC_TROT
                                 ? last_submitted_velocity_ : limited_command_;
+    const bool allow_floor = attitude_guard_.allowForwardFloor() && !motion_height_guard_.active() &&
+        !reverse_motion_guard_.braking();
     limited_command_.vx = SlewJoystickAxis(previous_vx, target_vx, submitted.vx,
         longitudinal_acceleration, joystick_deceleration_xy_, dt,
-        velocity_limits_.acceleration_x_reverse, joystick_min_forward_m_s_);
+        velocity_limits_.acceleration_x_reverse,
+        allow_floor ? joystick_min_forward_m_s_ : 0., allow_floor ? joystick_min_reverse_m_s_ : 0.);
     limited_command_.vy = SlewJoystickAxis(limited_command_.vy, target.vy, submitted.vy,
         velocity_limits_.acceleration_xy, joystick_deceleration_xy_, dt);
     limited_command_.yaw = SlewJoystickAxis(limited_command_.yaw, target.yaw, submitted.yaw,

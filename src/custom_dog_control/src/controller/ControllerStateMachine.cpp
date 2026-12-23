@@ -41,7 +41,9 @@ void NmpcWbcController::TransitionTo(
     prone_return_.Cancel();
   }
   stance_fore_aft_hold_.Reset();
-  if (stance_fore_aft_hold_enabled_ && previous == OperatingMode::STAND_UP &&
+  stance_support_guard_.Reset();
+  const bool parked = previous == OperatingMode::MPC_TROT && stance_height_recovery_.parked();
+  if (stance_fore_aft_hold_enabled_ && (previous == OperatingMode::STAND_UP || parked) &&
       next == OperatingMode::MPC_STANCE && estimate_.valid) {
     stance_fore_aft_hold_.Capture(estimate_.foot_vertical, estimate_.position.x(),
                                  estimate_.position.y(), estimate_.euler_zyx.x());
@@ -50,6 +52,8 @@ void NmpcWbcController::TransitionTo(
     trot_height_reference_.Reset();
     stop_contact_transfer_.Reset();
     stop_ground_plane_.Reset();
+    local_support_plane_.Reset();
+    local_support_slope_.reset();
     qualified_ground_slope_.reset();
     stop_ground_stamp_s_ = -1.0;
     last_wbc_trot_diagonal_ = kStanceMode;
@@ -60,6 +64,7 @@ void NmpcWbcController::TransitionTo(
     simulation_effort_delay_.Reset();
     reverse_motion_guard_.Reset();
     motion_height_guard_.Reset();
+    attitude_guard_.Reset();
     motion_height_recovery_.Reset();
     recovery_velocity_ = {};
   }
@@ -175,7 +180,13 @@ void NmpcWbcController::UpdateLocomotionSupervisor(
     return std::abs(ramp) > enter && std::abs(raw) >= exit && raw * ramp > 0.0;
   };
   const auto& gates = trot_command_thresholds_;
-  const bool wants_trot = trot_enabled_ && intent.active &&
+  // Validate the current pose again before using the previous WBC sample.
+  // Once unloading has begun, the front QP load is no longer a stance test.
+  const bool start_permitted = !posture_recovery_ || mode_ != OperatingMode::MPC_STANCE ||
+      (estimate_.valid && estimate_.foot_vertical.valid && dt > 0. && dt <= .020 &&
+       StanceSupportGuard::GeometrySafe(estimate_.euler_zyx.y(), estimate_.foot_vertical.rear_knee_clearance_m) &&
+       (gait_transition_ == GaitTransition::STARTING_TROT || stance_support_guard_.ready()));
+  const bool wants_trot = start_permitted && !attitude_guard_.active() && trot_enabled_ && intent.active &&
       (live_axis(command.vx, intent.vx, gates.entry_speed_m_s, gates.exit_speed_m_s) ||
        live_axis(command.vy, intent.vy, gates.entry_speed_m_s, gates.exit_speed_m_s) ||
        live_axis(command.yaw, intent.yaw, gates.entry_yaw_rate_rad_s, gates.exit_yaw_rate_rad_s));
@@ -221,6 +232,14 @@ void NmpcWbcController::UpdateLocomotionSupervisor(
       if (stop_contact_transfer_enabled_ &&
           (stop_contact_transfer_.output().active || IsTrotMode(last_wbc_trot_diagonal_))) {
         if (!stop_contact_transfer_.output().active) {
+          // Freeze the most recent corroborated local gradient for the
+          // transfer. Never learn it from the feet currently being tested.
+          if (const auto local = local_support_plane_.slope(
+                  now_seconds, estimate_.position.x(), estimate_.position.y())) {
+            qualified_ground_slope_ = local;
+            stop_ground_xy_yaw_ << estimate_.position.head<2>(), estimate_.euler_zyx.x();
+            stop_ground_stamp_s_ = now_seconds;
+          }
           stop_contact_transfer_.Start(last_wbc_trot_diagonal_, qualified_ground_slope_, posture_recovery_);
         }
         const bool quiet_for_probe = estimate_.valid &&
@@ -232,7 +251,9 @@ void NmpcWbcController::UpdateLocomotionSupervisor(
         const bool attitude_ok = estimate_.valid && consecutive_wbc_failures_ == 0 &&
             estimate_.euler_zyx.allFinite() && estimate_.euler_zyx.tail<2>().cwiseAbs().maxCoeff() <= .25 &&
             estimate_.angular_velocity_world.norm() <= .35;
-        stop_contact_transfer_.Advance(estimate_.foot_vertical, dt, quiet_for_probe, attitude_ok);
+        const bool rebalance = estimate_.valid && attitude_guard_.rebalanceTransfer(
+            estimate_.euler_zyx.z(), estimate_.euler_zyx.y(), estimate_.angular_velocity_world.head<2>().norm());
+        stop_contact_transfer_.Advance(estimate_.foot_vertical, dt, quiet_for_probe, attitude_ok, rebalance);
         // Keep WBC on the confirmed supports until the remaining feet qualify.
         if (!stop_contact_transfer_.output().complete) return;
       }
@@ -243,7 +264,7 @@ void NmpcWbcController::UpdateLocomotionSupervisor(
         stance_height_recovery_.StartAfterParking(height_m, vertical_speed_mps,
             stop_contact_transfer_.output().complete,
             motion_height_guard_.active() || motion_height_guard_.BelowRecoveryHeight(height_m) ||
-            (guarded_rearm_ && reverse_motion_guard_.reverseInhibited() &&
+            (reverse_motion_guard_.reverseInhibited() &&
              height_m < reverse_motion_guard_.recoveryThreshold().value_or(height_m)));
       }
       last_gait_confirmation_ros_s_ = now_seconds;
@@ -268,7 +289,7 @@ void NmpcWbcController::UpdateLocomotionSupervisor(
     return;
   }
 
-  if (reverse_motion_guard_.braking() || motion_height_guard_.stopping()) {
+  if (reverse_motion_guard_.braking() || motion_height_guard_.stopping() || attitude_guard_.stopping()) {
     // Switch to permanent stance at the next gait event after braking.
     // Skip the normal stick dwell once the governed target has reached zero.
     if (policy_fresh && command.vx == 0.0 && command.vy == 0.0 && command.yaw == 0.0) {
@@ -281,7 +302,7 @@ void NmpcWbcController::UpdateLocomotionSupervisor(
   // A live input can cancel the neutral dwell before the asynchronous
   // STANCE request. Once sent, wait for safe support rather than racing it.
   const auto& submitted = last_submitted_velocity_;
-  const bool resumed_before_request = trot_enabled_ && !motion_height_guard_.active() &&
+  const bool resumed_before_request = trot_enabled_ && !motion_height_guard_.active() && !attitude_guard_.active() &&
       gait_condition_since_seconds_ >= 0.0 && policy_fresh && intent.active &&
       ExceedsTrotEntryThreshold(intent, trot_command_thresholds_) &&
       intent.vx * submitted.vx >= 0.0 && intent.vy * submitted.vy >= 0.0 &&
@@ -496,19 +517,27 @@ bool NmpcWbcController::ApplyStateMachine(
            last_submitted_velocity_, trot_command_thresholds_)));
   // A renewed command can cancel the dwell. Finish only the landing already
   // in progress to avoid stepping the joint target back up mid-swing.
+  const bool braking_to_stop = reverse_motion_guard_.braking() || motion_height_guard_.stopping() ||
+      attitude_guard_.stopping();
+  const double remaining = policy.time_to_contact_change_s;
+  const auto brake = RecoveryBrakingRates();
+  const bool braking_lands_this_step = braking_to_stop && remaining >= 0. &&
+      std::max(std::abs(recovery_velocity_.vx), std::abs(recovery_velocity_.vy)) <= brake.xy * remaining &&
+      std::abs(recovery_velocity_.yaw) <= brake.yaw * remaining;
   const bool finishing_swing = IsTrotMode(policy.mode) &&
       stop_contact_transfer_.output().descent.mode == policy.mode;
   stop_contact_transfer_.PrepareLanding(
       posture_recovery_ && stop_contact_transfer_enabled_ && policy_available && estimate_.valid &&
       mode_ == OperatingMode::MPC_TROT &&
-      (gait_transition_ == GaitTransition::STOPPING_TROT || pending_stop || finishing_swing), policy, dt);
+      (gait_transition_ == GaitTransition::STOPPING_TROT || pending_stop ||
+       braking_lands_this_step || finishing_swing), policy, dt);
   if (!policy_available || measured_rbd_state_.size() == 0) {
     return false;
   }
   const bool stable_stance = mode_ == OperatingMode::MPC_STANCE &&
       gait_transition_ == GaitTransition::NONE && policy.mode == kStanceMode &&
       !IsTrotMode(policy.next_contact_mode);
-  if (guarded_rearm_ && reverse_motion_guard_.reverseInhibited()) {
+  if (reverse_motion_guard_.reverseInhibited()) {
     stance_height_recovery_.ObserveReverseSag(stable_stance && estimate_.valid,
         estimate_.position.z() < reverse_motion_guard_.recoveryThreshold().value_or(0.));
   }
@@ -533,6 +562,17 @@ bool NmpcWbcController::ApplyStateMachine(
         gait_transition_ == GaitTransition::NONE, motion_height_guard_.active(), dt);
     if (early) recovery = early;
   }
+  if (recovery && recovery->parked_four_support) {
+    recovery->parked_recovery_trial = parked_recovery_trial_;
+    const auto& evidence = estimator_->contactEvidence();
+    recovery->allow_tracking_replan = evidence.valid &&
+        std::all_of(evidence.state.begin(), evidence.state.end(), [](int state) {
+          return state == FootContactObserver::Consistent || state == FootContactObserver::WeakSupportCandidate;
+        });
+    recovery->weak_front_leg = stance_support_guard_.weakFrontLeg();
+    recovery->weak_front_support = stance_support_guard_.recovering() &&
+        stance_support_guard_.frontRatio() >= .05 && stance_support_guard_.frontRatio() < .25;
+  }
   if (recovery && recovery->anchor_confirmed_support) {
     recovery->recenter = stance_recenter_;
     recovery->nominal_support_offset_m = nominal_support_offset_m_;
@@ -541,7 +581,20 @@ bool NmpcWbcController::ApplyStateMachine(
                              stop_contact_transfer_.output(), recovery,
                              stable_stance ? stance_fore_aft_hold_.acceleration() : 0.);
   if (posture_recovery_ && stop_contact_transfer_.output().active) {
-    stop_contact_transfer_.ObserveSolution(wbc.valid, wbc.qp_fz_n, backend_->modelInfo().robotMass * 9.81, dt);
+    std::array<double, kLegCount> tracking_error{};
+    std::array<bool, kLegCount> quiet_residual{};
+    const auto& report = estimator_->contactEvidence();
+    if (wbc.valid) {
+      for (std::size_t leg = 0; leg < kLegCount; ++leg) {
+        const auto i = leg * kJointsPerLeg;
+        quiet_residual[leg] = report.valid && std::abs(report.xy_mps[leg]) <= .060 &&
+            std::isfinite(report.calf_residual_nm[leg]) && std::abs(report.calf_residual_nm[leg]) > 3.;
+        tracking_error[leg] = std::max(std::abs(wbc.command.position[i + 1] - joints_state_.position[i + 1]),
+                                       std::abs(wbc.command.position[i + 2] - joints_state_.position[i + 2]));
+      }
+    }
+    stop_contact_transfer_.ObserveSolution(wbc.valid, wbc.qp_fz_n, backend_->modelInfo().robotMass * 9.81,
+                                           dt, tracking_error, quiet_residual);
   }
   if (!wbc.valid) {
     prone_return_.Ready(false, dt);

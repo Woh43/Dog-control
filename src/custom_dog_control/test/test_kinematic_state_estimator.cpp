@@ -147,7 +147,7 @@ class KinematicStateEstimatorTest : public testing::Test {
 
 TEST_F(KinematicStateEstimatorTest, NominalSupportOffsetFollowsConfiguredPose) {
   KinematicStateEstimator estimator(robot_.pin, robot_.info);
-  EXPECT_NEAR(estimator.NominalSupportOffset(kDefaultNominalJointPositions), -.010135575127, 1e-8);
+  EXPECT_NEAR(estimator.NominalSupportOffset(kDefaultNominalJointPositions), -.009664960576, 1e-8);
   // A custom pose with the feet 50 mm behind the axes still needs its own COM offset.
   EXPECT_NEAR(estimator.NominalSupportOffset(Pose(.859621514974, -1.425973755064).position),
               -.038850179185, 1e-8);
@@ -782,6 +782,135 @@ TEST_F(KinematicStateEstimatorTest, InvalidRollingFootRadiusIsRejected) {
     noise.rolling_foot_radius_m = valid;
     EXPECT_NO_THROW(KinematicStateEstimator(robot_.pin, robot_.info, noise));
   }
+}
+
+class FootContactObserverTest : public testing::Test {
+ protected:
+  using O = FootContactObserver;
+  O observer;
+  std::array<O::Sample, kLegCount> feet{};
+  std::array<bool, kLegCount> planned = ContactFlags(kStanceMode);
+  O::Values trust{1., 1., 1., 1.};
+
+  void Step(int n, bool apply = true, bool transfer = false) {
+    for (int i = 0; i < n; ++i) observer.Update(feet, planned, trust, kPeriod, apply, transfer);
+  }
+};
+
+TEST_F(FootContactObserverTest, EarlyCandidateRequiresLiftDescentAndSettlingAndCannotAddSupport) {
+  planned[0] = false;
+  trust[0] = 0.;
+  Step(20);
+  EXPECT_EQ(observer.report().state[0], O::Swing);
+  feet[0].gap_m = .07;
+  Step(4);
+  feet[0].vz_mps = -.7;
+  Step(2);
+  feet[0] = {};
+  Step(3);
+  EXPECT_EQ(observer.report().early[0], 0u);
+  Step(10);
+  EXPECT_EQ(observer.report().state[0], O::EarlyCandidate);
+  EXPECT_EQ(observer.report().early[0], 1u);
+  EXPECT_EQ(observer.report().velocity_noise_scale[0], 1.);
+  Step(1, true, true);
+  EXPECT_EQ(observer.report().state[0], O::LandingPending);
+  EXPECT_EQ(trust[0], 0.);
+}
+
+TEST_F(FootContactObserverTest, IsolatedFootMotionHasBoundedEffectAndNeedsPeerAndPersistence) {
+  feet[1].vz_mps = -.8;
+  Step(3);
+  EXPECT_EQ(observer.report().velocity_noise_scale[1], 1.);
+  observer.Update(feet, planned, trust, .025, true);
+  EXPECT_FALSE(observer.report().valid);
+  Step(3);
+  EXPECT_EQ(observer.report().missing[1], 0u);
+  Step(5);
+  EXPECT_EQ(observer.report().missing[1], 1u);
+  EXPECT_EQ(observer.report().velocity_noise_scale[1], 4.);
+  feet[1] = {};
+  Step(1);
+  EXPECT_GT(observer.report().velocity_noise_scale[1], 1.);
+  Step(8);
+  EXPECT_EQ(observer.report().velocity_noise_scale[1], 1.);
+  for (auto& f : feet) f.xy_mps = .9;
+  Step(8);
+  EXPECT_EQ(observer.report().slip[1], 0u);
+  EXPECT_EQ(observer.report().state[1], O::Unknown);
+  feet[2] = {};
+  trust[2] = .5;
+  Step(8);
+  EXPECT_EQ(observer.report().slip[1], 0u);
+  trust[2] = 1.;
+  Step(8);
+  EXPECT_EQ(observer.report().state[1], O::SlipCandidate);
+  EXPECT_EQ(observer.report().velocity_noise_scale[1], 4.);
+  observer.Reset();
+  Step(8, false);
+  EXPECT_EQ(observer.report().slip[1], 1u);
+  EXPECT_EQ(observer.report().velocity_noise_scale[1], 1.);
+}
+
+TEST_F(FootContactObserverTest, StaticHeightOrEffortAloneCannotDownweightVelocity) {
+  feet[0].gap_m = .05;
+  Step(16);
+  EXPECT_EQ(observer.report().state[0], O::MissingCandidate);
+  EXPECT_EQ(observer.report().velocity_noise_scale[0], 1.);
+  feet[0].vz_mps = -.8;
+  Step(1);
+  EXPECT_EQ(observer.report().velocity_noise_scale[0], 1.);
+  feet[0].vz_mps = 0.;
+  feet[0].gap_m = .018;
+  feet[1].calf_residual_nm = 5.;
+  Step(20);
+  EXPECT_EQ(observer.report().weak[0], 0u);
+  feet[2].calf_residual_nm = 12.;
+  feet[0].calf_residual_nm = std::numeric_limits<double>::quiet_NaN();
+  Step(20);
+  EXPECT_EQ(observer.report().weak[0], 0u);
+  feet[0].calf_residual_nm = .4;
+  planned[0] = false;
+  trust[0] = 0.;
+  Step(20, true, true);
+  EXPECT_EQ(observer.report().state[0], O::WeakSupportCandidate);
+  EXPECT_EQ(observer.report().velocity_noise_scale[0], 1.);
+  EXPECT_EQ(observer.report().weak[0], 1u);
+  feet[0].gap_m = std::numeric_limits<double>::quiet_NaN();
+  Step(1);
+  EXPECT_FALSE(observer.report().valid);
+  EXPECT_EQ(observer.report().state[0], O::Unknown);
+  observer.Reset();
+  EXPECT_EQ(observer.report().weak[0], 0u);
+}
+
+TEST_F(KinematicStateEstimatorTest, FootVelocityInnovationAffectsOnlyPlannedEstimator) {
+  EstimatorNoise noise;
+  noise.contact_velocity_weighting = true;
+  KinematicStateEstimator weighted(robot_.pin, robot_.info, noise);
+  KinematicStateEstimator baseline(robot_.pin, robot_.info);
+  auto joints = Pose();
+  const auto imu = RestingImu();
+  const auto all = ContactFlags(kStanceMode);
+  for (int i = 0; i < 80; ++i) {
+    ASSERT_TRUE(weighted.Update(joints, imu, all, kPeriod).valid);
+    ASSERT_TRUE(baseline.Update(joints, imu, all, kPeriod).valid);
+  }
+  joints.velocity[1] = 2.8;
+  EstimatedState active, passive;
+  for (int i = 0; i < 10; ++i) {
+    active = weighted.Update(joints, imu, all, kPeriod);
+    passive = baseline.Update(joints, imu, all, kPeriod);
+  }
+  EXPECT_GT(weighted.contactEvidence().velocity_noise_scale[0], 1.);
+  EXPECT_EQ(baseline.contactEvidence().velocity_noise_scale[0], 1.);
+  EXPECT_LT(active.velocity_world.norm(), passive.velocity_world.norm());
+  EXPECT_EQ(weighted.plannedContactTrust(), baseline.plannedContactTrust());
+  ContactSupport support;
+  support.contact = all;
+  ASSERT_TRUE(weighted.Update(joints, imu, support, kPeriod).valid);
+  EXPECT_FALSE(weighted.contactEvidence().valid);
+  EXPECT_EQ(weighted.contactEvidence().velocity_noise_scale[0], 1.);
 }
 
 }  // namespace

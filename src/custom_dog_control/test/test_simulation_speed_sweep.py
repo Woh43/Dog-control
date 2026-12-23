@@ -120,8 +120,9 @@ class SpeedSweepMeasurements(unittest.TestCase):
                                motion_guard=SimpleNamespace(set_command=lambda x, y: None),
                                joy_publisher=SimpleNamespace(publish=messages.append))
         FortressAcceptance.publish_legacy_joy(node, 1.0, -.6, 1.5, 2)
-        self.assertAlmostEqual(messages[0].axes[0], -.54)
-        self.assertEqual(list(messages[0].axes[1:]), [-1., 1., 1., 0., -1.])
+        self.assertEqual(list(messages[0].axes[:3]), [1., -1., 1.])
+        self.assertAlmostEqual(messages[0].axes[3], -.54)
+        self.assertEqual(list(messages[0].axes[4:]), [0., -1.])
         self.assertEqual(messages[0].buttons[2], 1)
         FortressAcceptance.publish_legacy_joy(node, .05, 0., 0., None)
         self.assertAlmostEqual(messages[1].axes[1], -.126)
@@ -135,7 +136,7 @@ class SpeedSweepMeasurements(unittest.TestCase):
 
     def test_legacy_joy_uses_reverse_limit_only_for_negative_vx(self):
         messages = []
-        node = SimpleNamespace(joy_limits=(1.0, .6, 3.0), joy_reverse_limit=.1,
+        node = SimpleNamespace(joy_limits=(1.0, .6, 3.0), joy_reverse_limit=.1, joy_reverse_min=0.,
                                motion_guard=SimpleNamespace(set_command=lambda x, y: None),
                                joy_publisher=SimpleNamespace(publish=messages.append))
         FortressAcceptance.publish_legacy_joy(node, -.10, 0., 0., None)
@@ -144,6 +145,14 @@ class SpeedSweepMeasurements(unittest.TestCase):
         self.assertAlmostEqual(messages[1].axes[1], .54)
         with self.assertRaisesRegex(ValueError, "range"):
             FortressAcceptance.publish_legacy_joy(node, -.11, 0., 0., None)
+        node.joy_reverse_limit, node.joy_reverse_min = 1., .2
+        for speed in (.20, .60, 1.):
+            FortressAcceptance.publish_legacy_joy(node, -speed, 0., 0., None)
+            u = (messages[-1].axes[1] - .08) / .92
+            self.assertGreater(u, 0.)
+            self.assertAlmostEqual(.20 + .80 * u, speed, places=5)
+        with self.assertRaisesRegex(ValueError, "range"):
+            FortressAcceptance.publish_legacy_joy(node, -.1, 0., 0., None)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Bounded native rosbag recording; never opens hardware or sends commands.
 
-Only an owned directory named ``latest`` is replaced. The readable bag is its
-``bag`` child. Keep segment zero and the latest seven segments. 64 MiB is a
+Keep the three newest verified recordings under latest, previous-1 and
+previous-2. Recover closed SQLite splits from .recording/bag under the lock.
+Retain the latest unverified interruption in interrupted/bag. Keep segment
+zero and the latest seven segments per run. 64 MiB is a
 split trigger, not an exact filesystem cap: a write/cache batch can cross it,
 and a closed segment can await the 250 ms cleanup poll. Native SQLite/DDS and
 metadata add overhead; the 4 MiB cache uses two buffers (up to 8 MiB).
@@ -25,6 +27,7 @@ import sys
 import time
 
 
+RECOVERED = '.recovered'
 OWNER = '.custom_dog_latest_rosbag.json'
 TOOL = 'custom_dog_control.record_latest_rosbag'
 SEGMENT = re.compile(r'bag_(\d+)\.db3')
@@ -56,10 +59,14 @@ def safe_path(value):
 
 
 class LatestDirectory:
-    """Hold a parent lock while replacing/recording/finalizing our own run."""
+    """Keep previous good bags intact until the native recorder has closed and verified its output."""
 
     def __init__(self, value):
         self.path = safe_path(value)
+        self.slots = (self.path, self.path.with_name('previous-1'), self.path.with_name('previous-2'))
+        self.staging = self.path.with_name('.recording')
+        self.ready = self.staging / '.promote'
+        self.interrupted = self.path.with_name('interrupted')
         self.fd = None
 
     def __enter__(self):
@@ -78,35 +85,164 @@ class LatestDirectory:
             self.__exit__(None, None, None)
             raise
 
-    def prepare(self):
+    def _check(self, directory, create=False):
+        # Preserve the v1 marker on latest, including bags from older launches.
         marker = {'tool': TOOL, 'version': 1, 'output_dir': str(self.path)}
-        if self.path.exists():
-            if not self.path.is_dir() or self.path.stat().st_uid != os.getuid():
-                raise ValueError('latest 不是当前用户的专用目录')
-            owner = self.path / OWNER
-            if (owner.is_symlink() or not owner.is_file() or
-                    owner.stat().st_uid != os.getuid() or owner.stat().st_size > 4096 or
-                    json.loads(owner.read_text()) != marker):
-                raise ValueError('拒绝删除没有本工具 owner marker 的 latest')
-            for child in self.path.iterdir():
-                if child.is_symlink() or child.name not in (OWNER, 'bag'):
-                    raise ValueError(f'latest 含非本工具文件，拒绝清理：{child}')
-                if child.name == 'bag':
-                    if not child.is_dir():
-                        raise ValueError('bag 不是普通目录')
-                    for item in child.iterdir():
-                        allowed = (item.name in ('metadata.yaml', 'metadata.yaml.tmp') or
-                                   re.fullmatch(r'bag_\d+\.db3(?:-(?:journal|wal|shm))?', item.name))
-                        if item.is_symlink() or not item.is_file() or not allowed:
-                            raise ValueError(f'bag 含未知文件，拒绝清理：{item}')
-            if not shutil.rmtree.avoids_symlink_attacks:
-                raise RuntimeError('当前平台不能安全清理目录')
-            shutil.rmtree(self.path)
-            report('已删除上一份本工具 latest；其他日志保留。')
-        self.path.mkdir()
-        with (self.path / OWNER).open('x', encoding='utf-8') as stream:
-            json.dump(marker, stream)
-            stream.write('\n')
+        if directory != self.path:
+            marker.update(version=2, slot=directory.name)
+        if directory.is_symlink():
+            raise ValueError(f'拒绝符号链接：{directory}')
+        if not directory.exists():
+            if create:
+                directory.mkdir()
+                with (directory / OWNER).open('x', encoding='utf-8') as stream:
+                    json.dump(marker, stream)
+                    stream.write('\n')
+            return
+        if not directory.is_dir() or directory.stat().st_uid != os.getuid():
+            raise ValueError(f'非当前用户的录包目录：{directory}')
+        owner = directory / OWNER
+        if (owner.is_symlink() or not owner.is_file() or owner.stat().st_uid != os.getuid()
+                or owner.stat().st_size > 4096 or json.loads(owner.read_text()) != marker):
+            raise ValueError(f'拒绝清理无有效所属标记的目录：{directory}')
+        for child in directory.iterdir():
+            if child == owner:
+                continue
+            if (child == self.ready and not child.is_symlink() and child.is_file()
+                    and child.stat().st_uid == os.getuid() and child.stat().st_size == 0):
+                continue
+            if (child.name != 'bag' or child.is_symlink() or not child.is_dir()
+                    or child.stat().st_uid != os.getuid()):
+                raise ValueError(f'录包目录含未知文件：{child}')
+            for item in child.iterdir():
+                allowed = (item.name in ('metadata.yaml', 'metadata.yaml.tmp', RECOVERED) or
+                           re.fullmatch(r'bag_\d+\.db3(?:-(?:journal|wal|shm))?', item.name))
+                if (not allowed or item.is_symlink() or not item.is_file()
+                        or item.stat().st_uid != os.getuid()):
+                    raise ValueError(f'bag 含未知文件，拒绝清理：{item}')
+
+    def prepare(self):
+        if not shutil.rmtree.avoids_symlink_attacks:
+            raise RuntimeError('当前平台不能安全清理目录')
+        for directory in (*self.slots, self.staging):
+            self._check(directory)
+        self._check(self.path, create=True)
+        self._check(self.staging, create=True)
+        # Interrupted v1 runs used latest directly. Never count an incomplete
+        # or empty capture as one of the three successful recordings.
+        latest = self.path / 'bag'
+        if latest.exists() and not (latest / 'metadata.yaml').exists():
+            self.quarantine(latest)
+        staged = self.staging / 'bag'
+        if staged.exists() and self.ready.exists():
+            # Only a verified recording can start rotation.
+            # A process interruption between renames leaves the marker here.
+            if verify_metadata(staged)[0] == 0:
+                raise ValueError('待恢复的录包为空')
+            self.publish()
+        elif staged.exists():
+            self.recover_staging()
+        self.ready.unlink(missing_ok=True)
+
+    def quarantine(self, source):
+        """Keep a single unverified raw capture outside the verified ring."""
+        safe_path(self.path)
+        if source not in (self.staging / 'bag', self.path / 'bag'):
+            raise ValueError('拒绝移动未管理的目录')
+        self._check(source.parent)
+        self._check(self.interrupted, create=True)
+        raw = self.interrupted / 'bag'
+        if source.stat().st_dev != self.interrupted.stat().st_dev:
+            raise ValueError('异常录包目录必须位于同一文件系统')
+        if raw.exists():
+            shutil.rmtree(raw)
+        source.rename(raw)
+        report(f'异常录包原始分片已保留在 {raw}，未替换有效录包。')
+
+    def recover_staging(self):
+        """Called only under the inherited lock, after the writer has exited."""
+        safe_path(self.path)
+        self._check(self.staging)
+        staged = self.staging / 'bag'
+        if self.ready.exists() or not staged.exists():
+            return
+        paths = segment_paths(staged)
+        if not paths and not any(staged.iterdir()):
+            self.discard_staging()
+            return
+        try:
+            if not paths or paths[0][0] != 0 or any(
+                    child.name.endswith(('-wal', '-shm', '-journal')) for child in staged.iterdir()):
+                raise ValueError('缺失首片或存在未关闭的 SQLite 日志')
+            # Do not let an aborted startup displace a useful control run.
+            has_control = False
+            nonempty = False
+            for _, path in paths:
+                with closing(sqlite3.connect(path.as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+                    if db.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
+                        raise ValueError('SQLite 分片校验失败')
+                    nonempty |= db.execute('SELECT 1 FROM messages LIMIT 1').fetchone() is not None
+                    has_control |= db.execute(
+                        'SELECT 1 FROM messages m JOIN topics t ON m.topic_id=t.id '
+                        'WHERE t.name=? LIMIT 1', ('/nmpc_wbc_controller/diagnostics',)).fetchone() is not None
+            if not nonempty:
+                self.discard_staging()
+                return
+            if not has_control:
+                raise ValueError('未发现控制器诊断消息')
+            try:
+                count, files = verify_metadata(staged)
+            except Exception:
+                # Recover from SIGKILL or a truncated metadata write. Only
+                # rebuild the index, never alter sensor rows or drop splits.
+                from rosbag2_py import Reindexer, StorageOptions
+                for name in ('metadata.yaml', 'metadata.yaml.tmp'):
+                    (staged / name).unlink(missing_ok=True)
+                Reindexer().reindex(StorageOptions(uri=str(staged), storage_id='sqlite3'))
+                complete_reindexed_metadata(staged)
+                count, files = verify_metadata(staged)
+            if not count:
+                raise ValueError('异常录包索引为空')
+            (staged / RECOVERED).touch(mode=0o600)
+        except Exception as error:
+            report(f'无法验证异常录包，保留原始分片。原因为 {error}')
+            self.quarantine(staged)
+            return
+        # Never treat a failed rename as an index error. The promotion
+        # marker is needed to resume a partially completed rotation.
+        self.publish()
+        report(f'已恢复异常录包 {self.path / "bag"}，共 {files} 片、{count} 条，尾部可能缺帧。')
+
+    def discard_staging(self):
+        """Remove only a closed, uncommitted recording owned by this recorder."""
+        self._check(self.staging)
+        if self.ready.exists():
+            raise ValueError('正在轮换的录包不能清除')
+        shutil.rmtree(self.staging / 'bag')
+
+    def publish(self):
+        """Promote a verified nonempty bag by renaming directories on this filesystem."""
+        safe_path(self.path)
+        for directory in (*self.slots, self.staging):
+            self._check(directory)
+        staged = self.staging / 'bag'
+        if not (staged / 'metadata.yaml').is_file() or not segment_paths(staged):
+            raise ValueError('尚无封存完成的录包')
+        existing = [slot / 'bag' for slot in self.slots if (slot / 'bag').exists()]
+        # Make all needed destination containers before expiring anything.
+        for slot in self.slots[:len(existing) + 1]:
+            self._check(slot, create=True)
+            if slot.stat().st_dev != staged.stat().st_dev:
+                raise ValueError('录包轮换目录必须在同一文件系统')
+        self.ready.touch(mode=0o600)
+        if len(existing) == len(self.slots):
+            shutil.rmtree(existing.pop())
+        for index, source in reversed(list(enumerate(existing, 1))):
+            destination = self.slots[index] / 'bag'
+            if source != destination:
+                source.rename(destination)
+        staged.rename(self.path / 'bag')
+        self.ready.unlink()
 
     def __exit__(self, *_):
         if self.fd is not None:
@@ -264,7 +400,7 @@ def finalize(bag, retention):
     except Exception:
         metadata.unlink(missing_ok=True)
         raise
-    report(f'已正常封存：{bag}；{files} 个分片，{count} 条消息。')
+    return count, files
 
 
 def lower_priority():
@@ -334,14 +470,14 @@ def main(argv=None):
         qos = args.qos_profile_overrides_path.resolve(strict=True)
         if executable is None or not qos.is_file():
             raise ValueError('缺少 ros2 或 QoS 配置文件')
-        # Preflight before removing a prior valid run. This import creates no node.
+        # Check the repair dependency before launching the native writer.
         from rosbag2_py import Reindexer, StorageOptions  # noqa: F401
         lower_priority()
         with LatestDirectory(args.output_dir) as owned:
-            bag = owned.path / 'bag'
+            bag = owned.staging / 'bag'
             retention = SegmentRetention(bag, args.max_segments)
-            report(f'输出：{bag}；仅保留本次运行，首片及最近 {args.max_segments - 1} 片。')
-            report(f'分片触发 {args.max_bag_size} 字节；默认约512MiB加写批次/轮询边界和元数据开销，'
+            report(f'输出：{bag}；保留最近三次有效录包，每次保留首片及最近 {args.max_segments - 1} 片。')
+            report(f'分片触发 {args.max_bag_size} 字节；每次默认约512MiB加写批次/轮询边界和元数据开销，'
                    '不是硬磁盘配额。4MiB双缓冲最多约8MiB；不压缩，不发送控制指令。')
             process = subprocess.Popen(recorder_command(executable, bag, qos, args.max_bag_size),
                                        start_new_session=True, pass_fds=(owned.fd,))
@@ -364,7 +500,20 @@ def main(argv=None):
                 if process.returncode != 0:
                     failed = True
                     report(f'原生录包退出状态：{process.returncode}')
-                finalize(bag, retention)
+                if not failed:
+                    try:
+                        count, files = finalize(bag, retention)
+                    except Exception as error:
+                        failed = True
+                        report(f'原生封存异常，尝试恢复。原因为 {error}')
+                if failed:
+                    owned.recover_staging()
+                elif count:
+                    owned.publish()
+                    report(f'已正常封存：{owned.path / "bag"}；{files} 个分片，{count} 条消息。')
+                else:
+                    owned.discard_staging()
+                    report('本次无消息，保留此前录包。')
     except Exception as error:
         failed = True
         report(f'记录器退出：{error}；未停止或复位控制器。')

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "custom_dog_control/hardware/ActuatorTypes.hpp"
+#include "custom_dog_control/hardware/MotorTransport.hpp"
 #include "custom_dog_control/hardware/Calibration.hpp"
 #include "custom_dog_control/hardware/StartupAlignment.hpp"
 #include "custom_dog_control/diagnostics/CycleTraceTypes.hpp"
@@ -24,6 +25,7 @@ namespace custom_dog_control {
 // Standalone zero-output timing executable only. Never enabled for the installed
 // plugin: these timestamps bracket host SDK calls, not physical UART edges.
 struct MotorTimingProbeRecord {
+  motor_io::Exchange transport;
   std::uint64_t cycle = 0;
   std::int64_t sdk_start_ns = 0;
   std::int64_t sdk_return_ns = 0;
@@ -81,6 +83,8 @@ class IOSDK final {
   }
   bool IsCalibrated() const { return calibrated_; }
   bool CommunicationOk() const { return last_cycle_failures_.load() == 0; }
+  const motor_io::Status& LastIoEvent() const { return last_io_event_; }
+  std::uint64_t RecoveredRounds() const { return recovered_rounds_; }
   int LastCycleFailures() const { return last_cycle_failures_.load(); }
   std::uint64_t TotalFailures() const { return total_failures_.load(); }
   const std::array<float, kJointCount>& CalibrationOffsets() const {
@@ -155,6 +159,16 @@ class IOSDK final {
   std::array<float, kJointCount> motor_directions_{};
   std::array<double, kJointsPerLeg> calibration_pose_{};
   StartupAlignment startup_alignment_;
+  // Written before dispatch. Only the first empty transaction in a healthy
+  // parallel round may take this token. No previous feedback is substituted.
+  bool recovery_allowed_ = false;
+  std::int64_t recovery_deadline_ns_ = 0;
+  std::atomic<bool> recovery_used_{false};
+  unsigned clean_rounds_ = 0;
+  std::atomic<bool> resend_claimed_{false};
+  std::array<motor_io::Status, 12> io_events_{};
+  motor_io::Status last_io_event_{};
+  std::uint64_t recovered_rounds_ = 0;
   bool have_valid_feedback_ = false;
   double last_valid_feedback_seconds_ = 0.0;
   // Written before worker dispatch and unchanged until the completion barrier.

@@ -58,7 +58,7 @@ KinematicStateEstimator::KinematicStateEstimator(
   const auto& model = pinocchio_interface_.getModel();
   for (std::size_t i = 0; i < kJointCount; ++i) {
     const auto joint_id = model.getJointId(std::string(kJointNames[i]));
-    if (i == 8 || i == 11) rear_knee_ids_[i / kJointsPerLeg - 2] = joint_id;
+    if (i % kJointsPerLeg == 2) knee_ids_[i / kJointsPerLeg] = joint_id;
     model_joint_slots_[i] = model.joints[joint_id].idx_q() - 6;
   }
   for (std::size_t leg = 0; leg < kLegCount; ++leg) {
@@ -104,8 +104,8 @@ void KinematicStateEstimator::PopulateSupportGeometry(FootVerticalKinematics& fe
   // spherical sole defines a local flat floor, not an observed collision.
   const double floor = *std::min_element(feet.height_m.begin(), feet.height_m.end()) -
       flat_ground_foot_center_height_m_;
-  feet.rear_knee_clearance_m = std::min(data.oMi[rear_knee_ids_[0]].translation().z(),
-      data.oMi[rear_knee_ids_[1]].translation().z()) - .022 - floor;
+  feet.rear_knee_clearance_m = std::min(data.oMi[knee_ids_[2]].translation().z(),
+      data.oMi[knee_ids_[3]].translation().z()) - .022 - floor;
 }
 
 void KinematicStateEstimator::Reset(double nominal_height_m) {
@@ -118,6 +118,7 @@ void KinematicStateEstimator::Reset(double nominal_height_m) {
   previous_planned_contacts_.fill(false);
   planned_contact_age_s_.fill(0.0);
   planned_contact_trust_.fill(0.0);
+  contact_observer_.Reset();
 }
 
 void KinematicStateEstimator::AdvancePlannedContactTrust(
@@ -314,42 +315,6 @@ EstimatedState KinematicStateEstimator::UpdateImpl(
   input.block<3, 3>(0, 0) = 0.5 * dt * dt * Eigen::Matrix3d::Identity();
   input.block<3, 3>(3, 0) = dt * Eigen::Matrix3d::Identity();
 
-  StateMatrix process_noise = StateMatrix::Zero();
-  process_noise.block<3, 3>(0, 0) =
-      noise_.imu_position * dt / 20.0 * Eigen::Matrix3d::Identity();
-  process_noise.block<3, 3>(3, 3) =
-      noise_.imu_velocity * dt * 9.81 / 20.0 * Eigen::Matrix3d::Identity();
-  process_noise.block<12, 12>(6, 6) =
-      noise_.foot_process_position * dt *
-      Eigen::Matrix<double, 12, 12>::Identity();
-
-  // 支撑足速度观测：v_base = v_center - v_foot_relative；默认点足 v_center=0。
-  // 摆动/触地延迟仍由原协方差降低权重；未知支撑高度不构成高度观测。
-  ObservationCovariance measurement_noise = ObservationCovariance::Zero();
-  ObservationVector measurement = ObservationVector::Zero();
-  auto observation = observation_model_;
-  for (std::size_t leg = 0; leg < kLegCount; ++leg) {
-    // Preserve the exact legacy arithmetic at trust 0/1. One confidence drives
-    // position, velocity, height and foot-process covariance consistently.
-    const double scale = contact_trust[leg] >= 1.0 ? 1.0 :
-        (contact_trust[leg] <= 0.0 ? noise_.swing_covariance_scale :
-         1.0 + (1.0 - contact_trust[leg]) * (noise_.swing_covariance_scale - 1.0));
-    process_noise.block<3, 3>(6 + 3 * leg, 6 + 3 * leg) *= scale;
-    measurement_noise.block<3, 3>(3 * leg, 3 * leg) =
-        scale * noise_.foot_sensor_position * Eigen::Matrix3d::Identity();
-    measurement_noise.block<3, 3>(12 + 3 * leg, 12 + 3 * leg) =
-        scale * noise_.foot_sensor_velocity * Eigen::Matrix3d::Identity();
-    measurement_noise(24 + leg, 24 + leg) =
-        scale * noise_.foot_height;
-    measurement.segment<3>(3 * leg) = -foot_in_world_at_origin[leg];
-    measurement.segment<3>(12 + 3 * leg) = center_velocity[leg] - foot_velocity_at_origin[leg];
-    measurement(24 + leg) = support.foot_center_height[leg];
-    if (contact_trust[leg] <= 0.0 || !support.height_valid[leg]) {
-      observation.row(24 + leg).setZero();
-      measurement(24 + leg) = 0.;
-    }
-  }
-
   const Eigen::Vector3d acceleration_body(
       imu.linear_acceleration[0], imu.linear_acceleration[1],
       imu.linear_acceleration[2]);
@@ -365,6 +330,72 @@ EstimatedState KinematicStateEstimator::UpdateImpl(
     if (support.contact[leg])
       predicted_state.segment<3>(6 + 3 * leg) += dt * center_velocity[leg];
   }
+  if (use_planned_trust) {
+    std::array<FootContactObserver::Sample, kLegCount> samples{};
+    for (std::size_t leg = 0; leg < kLegCount; ++leg) {
+      // Use the IMU prior, not a posterior already pulled towards zero
+      // velocity by the very stance assumption being tested.
+      const Eigen::Vector3d residual = predicted_state.segment<3>(3) +
+          foot_velocity_at_origin[leg] - center_velocity[leg];
+      const auto id = knee_ids_[leg];
+      const auto& inertia = model.inertias[id];
+      // The foot is rigidly attached to the calf. For this one-DoF joint
+      // the gravity term is m*g times the CoM's vertical Jacobian entry.
+      const Eigen::Vector3d axis = data.joints[id].S().matrix().bottomRows<3>().col(0);
+      const double gravity_nm = 9.81 * inertia.mass() *
+          (data.oMi[id].rotation() * axis.cross(inertia.lever())).z();
+      samples[leg] = {predicted_state.z() + foot_in_world_at_origin[leg].z() -
+                          flat_ground_foot_center_height_m_,
+                      residual.z(), residual.head<2>().norm(),
+                      joints.effort[leg * kJointsPerLeg + 2] - gravity_nm};
+    }
+    contact_observer_.Update(samples, planned_contacts, contact_trust, dt,
+                             noise_.contact_velocity_weighting, transfer_trust != nullptr);
+  } else {
+    // Never carry a kinematic event across an explicit support override.
+    contact_observer_.Reset();
+  }
+
+  StateMatrix process_noise = StateMatrix::Zero();
+  process_noise.block<3, 3>(0, 0) =
+      noise_.imu_position * dt / 20.0 * Eigen::Matrix3d::Identity();
+  process_noise.block<3, 3>(3, 3) =
+      noise_.imu_velocity * dt * 9.81 / 20.0 * Eigen::Matrix3d::Identity();
+  process_noise.block<12, 12>(6, 6) =
+      noise_.foot_process_position * dt *
+      Eigen::Matrix<double, 12, 12>::Identity();
+
+  // 支撑足速度观测：v_base = v_center - v_foot_relative；默认点足 v_center=0。
+  // 摆动/触地延迟仍由原协方差降低权重；未知支撑高度不构成高度观测。
+  ObservationCovariance measurement_noise = ObservationCovariance::Zero();
+  ObservationVector measurement = ObservationVector::Zero();
+  auto observation = observation_model_;
+  for (std::size_t leg = 0; leg < kLegCount; ++leg) {
+    // Keep the scheduled covariance for every row. Only velocity can
+    // receive an additional bounded innovation-dependent multiplier.
+    const double scale = contact_trust[leg] >= 1.0 ? 1.0 :
+        (contact_trust[leg] <= 0.0 ? noise_.swing_covariance_scale :
+         1.0 + (1.0 - contact_trust[leg]) * (noise_.swing_covariance_scale - 1.0));
+    process_noise.block<3, 3>(6 + 3 * leg, 6 + 3 * leg) *= scale;
+    measurement_noise.block<3, 3>(3 * leg, 3 * leg) =
+        scale * noise_.foot_sensor_position * Eigen::Matrix3d::Identity();
+    measurement_noise.block<3, 3>(12 + 3 * leg, 12 + 3 * leg) =
+        scale * noise_.foot_sensor_velocity * Eigen::Matrix3d::Identity();
+    if (use_planned_trust) {
+      measurement_noise.block<3, 3>(12 + 3 * leg, 12 + 3 * leg) *=
+          contact_observer_.report().velocity_noise_scale[leg];
+    }
+    measurement_noise(24 + leg, 24 + leg) =
+        scale * noise_.foot_height;
+    measurement.segment<3>(3 * leg) = -foot_in_world_at_origin[leg];
+    measurement.segment<3>(12 + 3 * leg) = center_velocity[leg] - foot_velocity_at_origin[leg];
+    measurement(24 + leg) = support.foot_center_height[leg];
+    if (contact_trust[leg] <= 0.0 || !support.height_valid[leg]) {
+      observation.row(24 + leg).setZero();
+      measurement(24 + leg) = 0.;
+    }
+  }
+
   const StateMatrix predicted_covariance =
       transition * covariance_ * transition.transpose() + process_noise;
   const ObservationCovariance innovation_covariance =

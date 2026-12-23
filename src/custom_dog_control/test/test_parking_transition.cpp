@@ -158,7 +158,48 @@ class ParkingTransitionTest : public ::testing::Test {
     EXPECT_EQ(controller.mode_, OperatingMode::MPC_TROT);
   }
 
+  void CheckStanceStart() {
+    controller.posture_recovery_ = true;
+    auto& feet = controller.estimate_.foot_vertical;
+    feet.rear_knee_clearance_m = .012;
+    joy.requested_mode = JoystickModeRequest::TROT;
+    command.vx = .1;
+    command.active = true;
+    auto observe = [&](int cycles, double front) {
+      for (int i = 0; i < cycles; ++i) {
+        controller.stance_support_guard_.Observe(true, 0., feet.rear_knee_clearance_m, front, .09, dt);
+        Step();
+      }
+    };
+    observe(70, .4);
+    EXPECT_EQ(controller.gait_transition_, Phase::NONE);
+    feet.rear_knee_clearance_m = .12;
+    observe(70, .10);
+    EXPECT_EQ(controller.gait_transition_, Phase::NONE);
+    EXPECT_EQ(controller.mode_, OperatingMode::MPC_STANCE);
+    EXPECT_TRUE(controller.stance_support_guard_.recovering());
+    observe(24, .4);
+    EXPECT_FALSE(controller.stance_support_guard_.ready());
+    observe(41, .4);
+    ASSERT_EQ(controller.gait_transition_, Phase::STARTING_TROT);
+    // Reject a low knee even after a qualified request. A racing diagonal
+    // must still use the contact transfer rather than reuse old anchors.
+    feet.rear_knee_clearance_m = .05;
+    Step();
+    EXPECT_EQ(controller.gait_transition_, Phase::NONE);
+    policy.mode = kTrotFrRlMode;
+    ++policy.sequence;
+    Step();
+    EXPECT_EQ(controller.gait_transition_, Phase::STOPPING_TROT);
+  }
+
   void RequestStart() {
+    if (controller.posture_recovery_) {
+      controller.estimate_.foot_vertical.rear_knee_clearance_m = .12;
+      // Step exercises only the supervisor, so supply the preceding WBC history.
+      for (int i = 0; i < 26; ++i)
+        controller.stance_support_guard_.Observe(true, 0., .12, .4, .01, dt);
+    }
     joy.requested_mode = JoystickModeRequest::TROT;
     command.vx = .1;
     command.active = true;
@@ -183,10 +224,40 @@ class ParkingTransitionTest : public ::testing::Test {
     ASSERT_EQ(controller.mode_, OperatingMode::MPC_STANCE);
     ASSERT_EQ(controller.gait_transition_, Phase::NONE);
     ASSERT_TRUE(controller.stance_height_recovery_.active());
-    for (int i = 0; i < 38; ++i) {
-      controller.stance_height_recovery_.ObserveParkedTilt(true, .075, dt);
+    auto& recovery = controller.stance_height_recovery_;
+    for (int i = 0; i < 74; ++i) recovery.ObserveParkedTilt(true, .018, dt);
+    EXPECT_FALSE(recovery.Advance(dt, .34, .08, .6)->anchor_confirmed_support);
+    recovery.ObserveParkedTilt(true, .018, dt);  // 300 ms at 250 Hz
+    ASSERT_TRUE(recovery.Advance(dt, .34, .08, .6)->anchor_confirmed_support);
+  }
+
+  void CheckAttitudeBrake() {
+    RequestStart();
+    policy.mode = kTrotFlRrMode;
+    ++policy.sequence;
+    Step();
+    ASSERT_EQ(controller.mode_, OperatingMode::MPC_TROT);
+    auto& guard = controller.attitude_guard_;
+    for (int i = 0; i < 5; ++i) guard.Update(.26, 0., 0., true, false, dt);
+    ASSERT_TRUE(guard.stopping());
+    EXPECT_DOUBLE_EQ(controller.RecoveryBrakingRates().xy, 1.);
+    EXPECT_DOUBLE_EQ(controller.RecoveryBrakingRates().yaw, 2.5);
+    Step();  // Allow the slew to stop before asking for permanent stance.
+    EXPECT_EQ(controller.gait_transition_, Phase::NONE);
+    command.vx = 0.;
+    Step();
+    ASSERT_EQ(controller.gait_transition_, Phase::STOPPING_TROT);
+    FinishParking();
+    command.vx = .1;
+    for (int i = 0; i < 75; ++i) {
+      guard.Update(0., 0., 0., false, false, dt);
+      Step();
     }
-    ASSERT_TRUE(controller.stance_height_recovery_.Advance(dt, .34, .08, .6)->anchor_confirmed_support);
+    EXPECT_TRUE(guard.stopping());
+    EXPECT_EQ(controller.gait_transition_, Phase::NONE);
+    for (int i = 0; i < 50; ++i) guard.Update(0., 0., 0., false, true, dt);
+    EXPECT_FALSE(guard.active());
+    RequestStart();
   }
 
   void CheckEarlyLanding(bool sag) {
@@ -205,7 +276,7 @@ class ParkingTransitionTest : public ::testing::Test {
     Apply(JoystickModeRequest::NONE);
     EXPECT_EQ(out.descent.mode, kStanceMode);
     if (sag) {
-      controller.motion_height_guard_.ObserveStance(.34, true, dt);
+      controller.motion_height_guard_.ObserveStance(.34, true, dt, .34);
       for (int i = 0; i < 24; ++i) controller.motion_height_guard_.Update(.30, true, dt);
       ASSERT_TRUE(controller.motion_height_guard_.active());
       ASSERT_FALSE(controller.motion_height_guard_.stopping());
@@ -337,6 +408,7 @@ class ParkingTransitionTest : public ::testing::Test {
   }
 };
 
+TEST_F(ParkingTransitionTest, LowStanceDelaysStartAndRevokesPendingRequest) { CheckStanceStart(); }
 TEST_F(ParkingTransitionTest, ManualReturnUsesStartSampleThenReleases) { CheckReturn(false, false); }
 TEST_F(ParkingTransitionTest, EmergencyStopOverridesManualReturn) { CheckReturn(true, false); }
 TEST_F(ParkingTransitionTest, StalledReturnFaultsAndRequiresNewCalibration) { CheckReturn(false, true); }
@@ -376,6 +448,10 @@ TEST(ProneReturn, LegacyEmergencyStopWinsOverSimultaneousPassive) {
 
 TEST_F(ParkingTransitionTest, GeometricHandoffWaitsForLoadThenAllowsAnotherStart) {
   CheckSupportVerification();
+}
+
+TEST_F(ParkingTransitionTest, AttitudeBrakeWaitsForSupportBeforeRearmingHeldStick) {
+  CheckAttitudeBrake();
 }
 
 TEST_F(ParkingTransitionTest, AnticipatesNeutralDwellOnlyOnLastSwing) {

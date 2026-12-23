@@ -10,7 +10,8 @@ namespace custom_dog_control::diagnostics {
 struct WbcReplayRecord {
   std::uint64_t sequence{}, policy_sequence{}, mode{}, flags{};
   // flags: 1 previous joint velocity valid, 2 height reference valid,
-  // 4 joint acceleration decision used, 8 successful QP, 16 eligible previous support FF.
+  // 4 joint acceleration decision used, 8 successful QP, 16 eligible previous support FF,
+  // 32 overlap, 64 load redistribution, 128 simulation parked feedback trial.
   double time{}, period{}, nominal_height{}, height_limit{};
   double reference_height{}, reference_vz{}, motion_height_limit{};
   std::array<double, 24> state{}, input{};

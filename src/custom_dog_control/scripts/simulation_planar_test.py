@@ -222,7 +222,7 @@ def main():
     try:
         node.wait_standing_ready()
         if args.legacy_joy:
-            args.speed = legacy_test_speed(args.speed, 0.05, (node.joy_reverse_limit, node.joy_limits[1]))
+            args.speed = legacy_test_speed(args.speed, max(.05, node.joy_reverse_min), (node.joy_reverse_limit, node.joy_limits[1]))
             args.yaw_rate = legacy_test_speed(args.yaw_rate, 0.20, node.joy_limits[2:])
         else:
             args.speed = 0.05 if args.speed is None else args.speed

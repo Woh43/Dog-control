@@ -4,24 +4,33 @@
 #include <cmath>
 #include <optional>
 
+#include "custom_dog_control/control/ControlTypes.hpp"
+
 namespace custom_dog_control {
 
 // Braking completes at a confirmed stop. A reverse-only interlock remains
 // until the body and rear torque requests have recovered.
 class ReverseMotionGuard {
  public:
-  void ObserveStance(double height_m, double rear_calf_torque_ratio, bool quiet, double dt) {
+  void ObserveStance(double height_m, double rear_calf_torque_ratio, bool quiet, double dt,
+                     double nominal_height_m = kDefaultNominalHeightM, bool supported = true) {
     if (!quiet || !std::isfinite(height_m) || !std::isfinite(dt) || dt <= 0.0) {
-      quiet_seconds_ = 0.0;
+      quiet_seconds_ = recovered_s_ = 0.0;
       return;
     }
     quiet_seconds_ = std::min(0.08, quiet_seconds_ + std::min(dt, 0.004));
     if (braking_) return;
     if (reverse_inhibited_) {
-      if (!AllowsOtherMotion() || !ReadyToResume(height_m) || !(rear_calf_torque_ratio < 0.90)) return;
+      // Keep the captured height frozen. A single high bounce is not a recovery.
+      recovered_s_ = supported && ReadyToResume(height_m) && rear_calf_torque_ratio < .90
+          ? std::min(.080, recovered_s_ + std::min(dt, .004)) : 0.;
+      if (!AllowsOtherMotion() || recovered_s_ < .080) return;
       reverse_inhibited_ = false;
     }
     constexpr double kHeightFilterTimeSeconds = 0.20;
+    // A high stance after assisted recovery must not set a rearm
+    // threshold above the height the parked WBC is asked to reach.
+    height_m = std::min(height_m, nominal_height_m);
     const double previous = stance_height_m_.value_or(height_m);
     const double alpha = -std::expm1(-dt / kHeightFilterTimeSeconds);
     stance_height_m_ = previous + alpha * (height_m - previous);
@@ -84,7 +93,7 @@ class ReverseMotionGuard {
   void FinishStop() {
     if (!braking_) return;
     braking_ = false;
-    reverse_intent_seconds_ = torque_time_s_ = quiet_seconds_ = 0.0;
+    reverse_intent_seconds_ = torque_time_s_ = quiet_seconds_ = recovered_s_ = 0.0;
   }
 
   void Reset() { *this = {}; }
@@ -99,7 +108,7 @@ class ReverseMotionGuard {
   std::optional<double> stance_height_m_;
   double reverse_intent_seconds_ = 0.0;
   double torque_time_s_ = 0.0;
-  double quiet_seconds_ = 0.0;
+  double quiet_seconds_ = 0.0, recovered_s_ = 0.;
   bool armed_ = true;
   double neutral_start_ = -1., last_input_ = -1.;
   bool braking_ = false;

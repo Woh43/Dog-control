@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+
 #include <future>
 #include <limits>
 
@@ -7,6 +8,7 @@
 #include "custom_dog_control/control/JoystickMapping.hpp"
 #include "custom_dog_control/control/RealtimeScheduling.hpp"
 #include "custom_dog_control/control/ReverseMotionGuard.hpp"
+#include "custom_dog_control/control/MotionAttitudeGuard.hpp"
 #include "custom_dog_control/control/MotionHeightGuard.hpp"
 #include "custom_dog_control/control/TimingStatistics.hpp"
 #include "custom_dog_control/control/TrotHeightReference.hpp"
@@ -238,7 +240,7 @@ TEST(ControlContract, LegacyEmergencyStopPrecedesPoweredReturnAndOtherModes) {
             JoystickModeRequest::CALIBRATE);
 }
 
-TEST(ControlContract, LegacyStickAxesPreservePhysicalMeaningAndReflectYawOnce) {
+TEST(ControlContract, EventJoyLeftStickTranslatesAndRightStickTurns) {
   const VelocityLimits limits;
   const std::vector<int> buttons(10, 0);
   for (const bool legacy_y_right : {false, true}) {
@@ -251,13 +253,28 @@ TEST(ControlContract, LegacyStickAxesPreservePhysicalMeaningAndReflectYawOnce) {
         const auto input = MapJoystickInput(
             axes, buttons, limits, true, legacy_y_right, 1.0);
         EXPECT_DOUBLE_EQ(input.velocity.vx, axis == 1 ? -sign * limits.vx : 0.0);
-        EXPECT_DOUBLE_EQ(input.velocity.vy, axis == 3 ? -sign * limits.vy : 0.0);
-        EXPECT_DOUBLE_EQ(input.velocity.yaw, axis == 0 ? -sign * limits.yaw : 0.0);
+        EXPECT_DOUBLE_EQ(input.velocity.vy, axis == 0 ? -sign * limits.vy : 0.0);
+        EXPECT_DOUBLE_EQ(input.velocity.yaw, axis == 3 ? -sign * limits.yaw : 0.0);
         EXPECT_TRUE(input.active);
         EXPECT_EQ(input.requested_mode, JoystickModeRequest::NONE);
       }
     }
   }
+}
+
+TEST(ControlContract, EventJoyCombinedTranslationAndTurnUseIndependentScales) {
+  VelocityLimits limits;
+  limits.vx = 3.0;
+  limits.vx_reverse = .10;
+  limits.vy = .6;
+  limits.yaw = 3.0;
+  const std::array<double, 6> axes{-.54, -1., -1., 1., 0., -1.};
+  const std::array<int, 10> buttons{};
+  const auto input = MapJoystickInput(axes, buttons, limits, true, true, 1., .20);
+  EXPECT_DOUBLE_EQ(input.velocity.vx, 3.);
+  EXPECT_NEAR(input.velocity.vy, .3, 1e-12);
+  EXPECT_DOUBLE_EQ(input.velocity.yaw, -3.);
+  EXPECT_EQ(input.requested_mode, JoystickModeRequest::NONE);
 }
 
 TEST(ControlContract, LegacyDeadbandContinuousMappingAllowsLowSpeed) {
@@ -280,8 +297,8 @@ TEST(ControlContract, LegacyDeadbandContinuousMappingAllowsLowSpeed) {
       axes[axis] = sign * 0.126F;
       input = MapJoystickInput(axes, buttons, limits, true, true, 0.0);
       EXPECT_NEAR(input.velocity.vx, axis == 1 ? -sign * 0.05 * limits.vx : 0.0, 1e-8);
-      EXPECT_NEAR(input.velocity.vy, axis == 3 ? -sign * 0.05 * limits.vy : 0.0, 1e-8);
-      EXPECT_NEAR(input.velocity.yaw, axis == 0 ? -sign * 0.05 * limits.yaw : 0.0, 1e-8);
+      EXPECT_NEAR(input.velocity.vy, axis == 0 ? -sign * 0.05 * limits.vy : 0.0, 1e-8);
+      EXPECT_NEAR(input.velocity.yaw, axis == 3 ? -sign * 0.05 * limits.yaw : 0.0, 1e-8);
     }
   }
   std::vector<float> axes(6, 0.0F);
@@ -454,20 +471,21 @@ TEST(ControlContract, SolverBoundsPhaseRecoveryAndDropsMissedPeriods) {
 
 TEST(ControlContract, ForwardStickHasADeadbandThenASeparateUsableSpeedRange) {
   VelocityLimits limits;
-  limits.vx = 1.0;
+  limits.vx = 3.0;
   limits.vx_reverse = .10;
   std::array<double, 6> axes{};
   const std::array<int, 8> buttons{};
   for (const bool legacy : {false, true}) {
     const auto forward = [&](double value) {
       axes[1] = legacy ? -value : value;
-      return MapJoystickInput(axes, buttons, limits, legacy, false, 0., .30);
+      return MapJoystickInput(axes, buttons, limits, legacy, false, 0., .20);
     };
     EXPECT_FALSE(forward(.08).active);
     EXPECT_DOUBLE_EQ(forward(.08).velocity.vx, 0.);
-    EXPECT_NEAR(forward(.080001).velocity.vx, .30, 1e-6);
-    EXPECT_NEAR(forward(.54).velocity.vx, .65, 1e-12);
-    EXPECT_DOUBLE_EQ(forward(1.).velocity.vx, 1.);
+    EXPECT_NEAR(forward(.080001).velocity.vx, .20 + 2.8e-6 / .92, 1e-12);
+    EXPECT_NEAR(forward(.54).velocity.vx, 1.60, 1e-12);
+    EXPECT_DOUBLE_EQ(forward(1.).velocity.vx, 3.);
+    EXPECT_DOUBLE_EQ(forward(1.1).velocity.vx, 3.);
     EXPECT_DOUBLE_EQ(forward(-1.).velocity.vx, -.10);
   }
   VelocityCommand cmd_vel;
@@ -541,7 +559,7 @@ TEST(ControlContract, ReverseAccelerationIsIndependentOfBrakingAndForwardAcceler
 
 TEST(ControlContract, ReverseGuardLatchesSagUntilTheCapturedStanceHeightRecovers) {
   ReverseMotionGuard guard;
-  guard.ObserveStance(0.325, 0.0, true, 0.004);
+  guard.ObserveStance(0.325, 0.0, true, 0.004, .34);
   for (int i = 0; i < 100; ++i) {
     EXPECT_FALSE(guard.Update(0.313, true, -0.0045, -0.004, 0.50, 0.004));
   }
@@ -554,10 +572,15 @@ TEST(ControlContract, ReverseGuardLatchesSagUntilTheCapturedStanceHeightRecovers
   EXPECT_FALSE(guard.braking());
   EXPECT_TRUE(guard.reverseInhibited());
   EXPECT_FALSE(guard.AllowsOtherMotion());
-  for (int i = 0; i < 20; ++i) guard.ObserveStance(0.319, 0.0, true, 0.004);
+  for (int i = 0; i < 20; ++i) guard.ObserveStance(0.319, 0.0, true, 0.004, .34);
   EXPECT_TRUE(guard.AllowsOtherMotion());
   EXPECT_TRUE(guard.reverseInhibited());
-  guard.ObserveStance(0.321, 0.0, true, 0.004);
+  for (int i = 0; i < 50; ++i) guard.ObserveStance(.321, .3, true, .004, .34, false);
+  EXPECT_TRUE(guard.reverseInhibited());
+  for (int i = 0; i < 19; ++i) guard.ObserveStance(.321, .3, true, .004, .34, true);
+  EXPECT_TRUE(guard.reverseInhibited());
+  guard.ObserveStance(.321, .3, true, .004, .34, false);
+  for (int i = 0; i < 20; ++i) guard.ObserveStance(.321, .3, true, .004, .34, true);
   EXPECT_FALSE(guard.reverseInhibited());
 }
 
@@ -586,26 +609,26 @@ TEST(ControlContract, TurnGuardUsesHeightRollOrRearKneeAndReleasesOnlyWhenAllRec
     for (int i = 0; i < 6; ++i) {
       guard.ObserveTurn(.9, signal == 0 ? .323 : .34,
                         signal == 1 ? -.075 : signal == 2 ? .075 : 0.,
-                        signal == 3 ? .094 : .12, true, .004);
+                        signal == 3 ? .094 : .12, true, .004, .34);
     }
     EXPECT_TRUE(guard.turnLimited());
     EXPECT_LT(guard.LimitTurn(1., 1.5, .004), .9);
     EXPECT_DOUBLE_EQ(guard.LimitTurn(-.12, 1.5, .004), -.12);
-    for (int i = 0; i < 60; ++i) guard.ObserveTurn(.3, .34, -.055, .12, true, .004);
+    for (int i = 0; i < 60; ++i) guard.ObserveTurn(.3, .34, -.055, .12, true, .004, .34);
     EXPECT_TRUE(guard.turnLimited());
-    for (int i = 0; i < 50; ++i) guard.ObserveTurn(.3, .34, .0, .12, true, .004);
+    for (int i = 0; i < 50; ++i) guard.ObserveTurn(.3, .34, .0, .12, true, .004, .34);
     EXPECT_FALSE(guard.turnLimited());
   }
 }
 
 TEST(ControlContract, TurnSagNeedsSustainedRiskAndDoesNotMaskNormalStop) {
   MotionHeightGuard guard;
-  guard.ObserveStance(.33, true, .004);
-  for (int i = 0; i < 20; ++i) guard.ObserveTurn(.5, .31, 0., .075, true, .004);
+  guard.ObserveStance(.33, true, .004, .34);
+  for (int i = 0; i < 20; ++i) guard.ObserveTurn(.5, .31, 0., .075, true, .004, .34);
   EXPECT_FALSE(guard.turnLimited());
-  for (int i = 0; i < 5; ++i) guard.ObserveTurn(-.8, .314, 0., .10, true, .05);
+  for (int i = 0; i < 5; ++i) guard.ObserveTurn(-.8, .314, 0., .10, true, .05, .34);
   EXPECT_FALSE(guard.turnLimited());
-  guard.ObserveTurn(-.8, .314, 0., .10, true, .004);
+  guard.ObserveTurn(-.8, .314, 0., .10, true, .004, .34);
   EXPECT_TRUE(guard.turnLimited());
   EXPECT_FALSE(guard.active());
   for (int i = 0; i < 10; ++i) {
@@ -613,24 +636,24 @@ TEST(ControlContract, TurnSagNeedsSustainedRiskAndDoesNotMaskNormalStop) {
   }
   EXPECT_DOUBLE_EQ(guard.LimitTurn(0., 1.5, .004), 0.);
   for (int i = 0; i < 70; ++i) {
-    guard.ObserveTurn(-.4, .30, 0., .08, true, .004);
+    guard.ObserveTurn(-.4, .30, 0., .08, true, .004, .34);
     guard.Update(.30, true, .004);
   }
   EXPECT_TRUE(guard.turnLimited());
   EXPECT_TRUE(guard.stopping());
-  for (int i = 0; i < 49; ++i) guard.ObserveTurn(-.4, .33, 0., .11, true, .004);
+  for (int i = 0; i < 49; ++i) guard.ObserveTurn(-.4, .33, 0., .11, true, .004, .34);
   EXPECT_TRUE(guard.turnLimited());
-  guard.ObserveTurn(-.4, .33, 0., .11, true, .004);
+  guard.ObserveTurn(-.4, .33, 0., .11, true, .004, .34);
   EXPECT_FALSE(guard.turnLimited());
-  for (int i = 0; i < 10; ++i) guard.ObserveTurn(.9, .33, 0., .078, true, .004);
+  for (int i = 0; i < 10; ++i) guard.ObserveTurn(.9, .33, 0., .078, true, .004, .34);
   EXPECT_TRUE(guard.turnLimited());
-  guard.ObserveTurn(.9, .31, 0., .07, false, .004);
+  guard.ObserveTurn(.9, .31, 0., .07, false, .004, .34);
   EXPECT_FALSE(guard.turnLimited());
 }
 
 TEST(ControlContract, MotionHeightGuardSlowsFirstAndStopsAfterContinuedSag) {
   MotionHeightGuard guard;
-  guard.ObserveStance(0.329, true, 0.004);
+  guard.ObserveStance(0.329, true, 0.004, .34);
   guard.Update(0.303, true, 0.10);
   for (int i = 0; i < 18; ++i) guard.Update(0.303, true, 0.004);
   EXPECT_FALSE(guard.active());
@@ -639,18 +662,18 @@ TEST(ControlContract, MotionHeightGuardSlowsFirstAndStopsAfterContinuedSag) {
   EXPECT_FALSE(guard.stopping());
   for (int i = 0; i < 50; ++i) guard.Update(0.303, true, 0.004);
   EXPECT_TRUE(guard.stopping());
-  for (int i = 0; i < 100; ++i) guard.ObserveStance(0.32, false, 0.004);
+  for (int i = 0; i < 100; ++i) guard.ObserveStance(0.32, false, 0.004, .34);
   EXPECT_TRUE(guard.stopping());
-  for (int i = 0; i < 100; ++i) guard.ObserveStance(0.316, true, 0.004);
+  for (int i = 0; i < 100; ++i) guard.ObserveStance(0.316, true, 0.004, .34);
   EXPECT_TRUE(guard.stopping());
-  for (int i = 0; i < 50; ++i) guard.ObserveStance(0.321, true, 0.004);
+  for (int i = 0; i < 50; ++i) guard.ObserveStance(0.321, true, 0.004, .34);
   EXPECT_FALSE(guard.active());
   EXPECT_FALSE(guard.stopping());
 }
 
 TEST(ControlContract, MotionHeightGuardAllowsBriefShallowSagAndStopsIfItPersists) {
   MotionHeightGuard guard;
-  guard.ObserveStance(0.34, true, 0.004);
+  guard.ObserveStance(0.34, true, 0.004, .34);
   // A 2.4 cm drop lies between the sustained and early trigger depths.
   for (int i = 0; i < 69; ++i) guard.Update(0.316, true, 0.004);
   EXPECT_FALSE(guard.active());
@@ -660,21 +683,81 @@ TEST(ControlContract, MotionHeightGuardAllowsBriefShallowSagAndStopsIfItPersists
   EXPECT_TRUE(guard.stopping());
 }
 
+TEST(ControlContract, AttitudeBrakeUsesDwellAndRequiresQuietSupportAfterSevereTilt) {
+  MotionAttitudeGuard guard;
+  for (int i = 0; i < 5; ++i) guard.Update(.18, 0., 0., true, false, .004);
+  guard.Update(0., 0., 0., true, false, .004);
+  EXPECT_FALSE(guard.active());
+  for (int i = 0; i < 6; ++i) guard.Update(0., -.08, 1.8, true, false, .004);
+  EXPECT_TRUE(guard.active());
+  EXPECT_FALSE(guard.stopping());
+  for (int i = 0; i < 50; ++i) guard.Update(0., 0., .1, true, false, .004);
+  EXPECT_FALSE(guard.active());
+  EXPECT_FALSE(guard.allowForwardFloor());
+  for (int i = 0; i < 5; ++i) guard.Update(-.26, 0., 0., true, false, .004);
+  ASSERT_TRUE(guard.stopping());
+  for (int i = 0; i < 60; ++i) guard.Update(0., 0., 0., true, false, .004);
+  EXPECT_TRUE(guard.stopping());
+  for (int i = 0; i < 49; ++i) guard.Update(0., 0., 0., false, true, .004);
+  EXPECT_TRUE(guard.stopping());
+  guard.Update(0., 0., 0., false, true, .004);
+  EXPECT_TRUE(guard.allowForwardFloor());
+  EXPECT_FALSE(guard.active());
+}
+
+TEST(ControlContract, Nominal32cmUpdatesHeightTurnAndRearmThresholdsTogether) {
+  MotionHeightGuard guard;
+  guard.ObserveStance(.353267, true, .004);
+  ASSERT_DOUBLE_EQ(*guard.referenceHeight(), .32);
+  for (int i = 0; i < 25; ++i) guard.ObserveTurn(.9, .32, .0, .12, true, .004);
+  EXPECT_FALSE(guard.turnLimited());
+  for (int i = 0; i < 7; ++i) guard.ObserveTurn(.9, .304, .0, .12, true, .004);
+  EXPECT_TRUE(guard.turnLimited());
+  guard.BeginStoppedRecovery(.295);
+  ASSERT_TRUE(guard.stopping());
+  for (int i = 0; i < 51; ++i) guard.ObserveStance(.311, true, .004);
+  EXPECT_FALSE(guard.stopping());
+}
+
+TEST(ControlContract, TallParkingSampleCannotRaiseRearmAboveWbcTarget) {
+  MotionHeightGuard guard;
+  ReverseMotionGuard reverse;
+  for (int i = 0; i < 750; ++i) {
+    guard.ObserveStance(.353267, true, .004, .34);
+    reverse.ObserveStance(.353267, .4, true, .004, .34);
+  }
+  ASSERT_DOUBLE_EQ(*guard.referenceHeight(), .34);
+  ASSERT_DOUBLE_EQ(*reverse.recoveryThreshold(), .335);
+  for (int i = 0; i < 80; ++i) guard.Update(.326, true, .004);
+  EXPECT_FALSE(guard.active());
+  guard.BeginStoppedRecovery(.315);
+  ASSERT_TRUE(guard.stopping());
+  for (int i = 0; i < 60; ++i) guard.ObserveStance(.329, true, .004, .34);
+  for (int i = 0; i < 60; ++i) guard.ObserveStance(.331, false, .004, .34);
+  for (int i = 0; i < 49; ++i) guard.ObserveStance(.331, true, .004, .34);
+  EXPECT_TRUE(guard.stopping());
+  guard.ObserveStance(.331, true, .004, .34);
+  EXPECT_FALSE(guard.stopping());
+  guard.Reset();
+  guard.ObserveStance(.36, true, .004, .325);
+  EXPECT_DOUBLE_EQ(*guard.referenceHeight(), .325);
+}
+
 TEST(ControlContract, MotionHeightGuardRequiresRecoveryWhenParkingLow) {
   MotionHeightGuard guard;
-  guard.ObserveStance(0.34, true, 0.004);
+  guard.ObserveStance(0.34, true, 0.004, .34);
   guard.BeginStoppedRecovery(0.325);
   EXPECT_FALSE(guard.stopping());
   guard.BeginStoppedRecovery(0.316);
   EXPECT_TRUE(guard.active());
   EXPECT_TRUE(guard.stopping());
-  for (int i = 0; i < 50; ++i) guard.ObserveStance(0.332, true, 0.004);
+  for (int i = 0; i < 50; ++i) guard.ObserveStance(0.332, true, 0.004, .34);
   EXPECT_FALSE(guard.stopping());
 }
 
 TEST(ControlContract, MotionHeightGuardRecoversFromBriefSagWithoutStopping) {
   MotionHeightGuard guard;
-  guard.ObserveStance(0.34, true, 0.004);
+  guard.ObserveStance(0.34, true, 0.004, .34);
   for (int i = 0; i < 21; ++i) guard.Update(0.314, true, 0.004);
   ASSERT_TRUE(guard.active());
   for (int i = 0; i < 50; ++i) guard.Update(0.335, true, 0.004);
@@ -735,3 +818,41 @@ TEST(ControlContract, TimingWindowIsBounded) {
 
 }  // namespace
 }  // namespace custom_dog_control
+
+TEST(ReverseStick, DirectionalFloorsDoNotOverrideReleaseOrReversal) {
+  using namespace custom_dog_control;
+  VelocityLimits limits;
+  limits.vx = 3.;
+  limits.vx_reverse = 1.;
+  std::array<double, 6> axes{};
+  std::array<int, 10> buttons{};
+  for (bool legacy : {false, true}) {
+    for (auto [deflection, expected] : {std::pair{0., 0.}, {.08, 0.}, {.080001, -.20000087},
+                                       {.54, -.6}, {1., -1.}, {-.54, 1.6}}) {
+      axes[1] = legacy ? deflection : -deflection;
+      const auto input = MapJoystickInput(axes, buttons, limits, legacy, false, 0., .2, .2);
+      EXPECT_NEAR(input.velocity.vx, expected, 1e-7);
+    }
+  }
+  auto next = [](double from, double target) {
+    return SlewJoystickAxis(from, target, from, .4, .65, .004, .24, .2, .2);
+  };
+  EXPECT_DOUBLE_EQ(next(0., -1.), -.2);
+  EXPECT_NEAR(next(-.2, -1.), -.20096, 1e-9);
+  EXPECT_NEAR(next(.2, 3.), .2016, 1e-9);
+  EXPECT_NEAR(next(-.2, 0.), -.1974, 1e-9);
+  EXPECT_DOUBLE_EQ(next(.001, -1.), 0.);
+  EXPECT_DOUBLE_EQ(next(-.001, 3.), 0.);
+  EXPECT_DOUBLE_EQ(next(0., 0.), 0.);
+}
+
+TEST(AttitudeTransfer, RebalancesBeforeTheWalkingBrakeAndKeepsMonitoringTheStop) {
+  custom_dog_control::MotionAttitudeGuard guard;
+  EXPECT_FALSE(guard.rebalanceTransfer(.03, .02, .5));
+  EXPECT_TRUE(guard.rebalanceTransfer(.075, .02, .5));
+  EXPECT_TRUE(guard.rebalanceTransfer(0., -.11, .0));
+  EXPECT_FALSE(guard.stopping());
+  for (int i = 0; i < 6; ++i) guard.Update(.25, 0., 0., true, false, .004);
+  EXPECT_TRUE(guard.stopping());
+  EXPECT_TRUE(guard.rebalanceTransfer(.01, .01, .1));
+}

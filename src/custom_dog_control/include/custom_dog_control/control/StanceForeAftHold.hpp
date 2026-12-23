@@ -8,7 +8,7 @@
 
 namespace custom_dog_control {
 
-// Capture the initial PD-to-MPC stance. If the body retreats over planted
+// Capture each new confirmed stance. If the body retreats over planted
 // feet, their relative positions advance by the same distance. Both signals
 // come from the estimator and cannot establish ground contact on their own.
 class StanceForeAftHold {
@@ -32,7 +32,7 @@ class StanceForeAftHold {
   }
 
   void Update(const FootVerticalKinematics& feet, double x, double y, double yaw,
-              bool quiet_support, double dt) {
+              bool quiet_support, double dt, bool parked = false, double center_error = 0.) {
     if (!captured_) return;
     const double retreat = start_ - project(x, y);
     if (!feet.valid || !feet.horizontal_valid || !(std::abs(retreat) <= .05) ||
@@ -63,7 +63,11 @@ class StanceForeAftHold {
     if (quiet_s_ >= .20 && common > 0.) {
       // 6 mm dead zone, at most 10 mm of additional position feedback.
       const double error = std::clamp(std::min(std::abs(retreat), common) - .006, 0., .010);
-      target = std::copysign(30. * error, retreat);
+      // Never pull a recentering base back to a poor parking pose. Require
+      // the independently computed feet-to-COM error to agree with drift.
+      if (!parked || (std::isfinite(center_error) && center_error * retreat > 0.)) {
+        target = std::copysign(parked ? 20. * std::min(error, std::abs(center_error)) : 30. * error, retreat);
+      }
     }
     acceleration_ += std::clamp(target - acceleration_, -step, step);
   }

@@ -45,7 +45,7 @@ NmpcWbcController::state_interface_configuration() const {
   configuration.type =
       controller_interface::interface_configuration_type::INDIVIDUAL;
   if (IsRealHardware()) {
-    configuration.names.reserve(kJointCount * 5 + 6);
+    configuration.names.reserve(kJointCount * 5 + system_state_interface_indices_.size());
     for (const auto& joint : joints_) {
       configuration.names.push_back(joint + "/position");
       configuration.names.push_back(joint + "/velocity");
@@ -59,6 +59,10 @@ NmpcWbcController::state_interface_configuration() const {
     configuration.names.push_back("custom_dog/io_period_ms");
     configuration.names.push_back("custom_dog/io_timeout_count");
     configuration.names.push_back("custom_dog/startup_alignment");
+    configuration.names.push_back("custom_dog/io_recovered_rounds");
+    configuration.names.push_back("custom_dog/io_last_event");
+    configuration.names.push_back("custom_dog/io_event_joint");
+    configuration.names.push_back("custom_dog/io_motor_error");
   } else {
     configuration.names.reserve(kJointCount * 3);
     for (const auto& joint : joints_) {
@@ -134,10 +138,12 @@ bool NmpcWbcController::ResolveInterfaceIndices() {
     const std::array<std::string, 3> system_commands = {
         "custom_dog/calibrate", "custom_dog/emergency_stop",
         "custom_dog/motion_enabled"};
-    const std::array<std::string, 6> system_states = {
+    const std::array<std::string, 10> system_states = {
         "custom_dog/calibrated", "custom_dog/communication_ok",
         "custom_dog/physical_estop", "custom_dog/io_period_ms",
-        "custom_dog/io_timeout_count", "custom_dog/startup_alignment"};
+        "custom_dog/io_timeout_count", "custom_dog/startup_alignment",
+        "custom_dog/io_recovered_rounds", "custom_dog/io_last_event",
+        "custom_dog/io_event_joint", "custom_dog/io_motor_error"};
     for (std::size_t i = 0; i < system_commands.size(); ++i) {
       valid = find_command(system_commands[i], system_command_interface_indices_[i]) && valid;
     }
@@ -167,6 +173,10 @@ void NmpcWbcController::ReadHardwareState() {
     io_period_ms_ = state_interfaces_[system_state_interface_indices_[3]].get_value();
     io_timeout_count_ = state_interfaces_[system_state_interface_indices_[4]].get_value();
     startup_alignment_status_ = state_interfaces_[system_state_interface_indices_[5]].get_value();
+    io_recovered_rounds_ = state_interfaces_[system_state_interface_indices_[6]].get_value();
+    io_last_event_ = state_interfaces_[system_state_interface_indices_[7]].get_value();
+    io_event_joint_ = state_interfaces_[system_state_interface_indices_[8]].get_value();
+    io_motor_error_ = state_interfaces_[system_state_interface_indices_[9]].get_value();
     consecutive_io_failures_ =
         communication_ok_ ? 0 : consecutive_io_failures_ + 1;
   } else {

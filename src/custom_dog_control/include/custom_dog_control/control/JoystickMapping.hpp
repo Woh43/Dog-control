@@ -39,7 +39,8 @@ inline double LegacyJoystickAxis(double value) {
 template <typename Axes, typename Buttons>
 JoystickInput MapJoystickInput(
     const Axes& axes, const Buttons& buttons, const VelocityLimits& limits,
-    bool legacy_layout, bool legacy_y_right, double stamp_seconds, double forward_min = 0.0) {
+    bool legacy_layout, bool legacy_y_right, double stamp_seconds, double forward_min = 0.0,
+    double reverse_min = 0.0) {
   JoystickInput input;
   input.stamp_seconds = stamp_seconds;
   input.velocity.stamp_seconds = stamp_seconds;
@@ -50,7 +51,10 @@ JoystickInput MapJoystickInput(
     return index < buttons.size() && buttons[index] != 0;
   };
   const auto longitudinal_velocity = [&](double direction) {
-    if (direction <= 0.0) return direction * limits.reverseSpeedLimit();
+    if (direction == 0.) return 0.;
+    if (direction < 0.) {
+      return -reverse_min + std::max(direction, -1.) * (limits.reverseSpeedLimit() - reverse_min);
+    }
     return forward_min + std::min(direction, 1.0) * (limits.vx - forward_min);
   };
 
@@ -60,11 +64,11 @@ JoystickInput MapJoystickInput(
     if (axes.size() < 6 || buttons.size() < 8) return input;
     input.calibration_button_valid = true;
     input.calibration_pressed = button(7);
-    // Old controller: vx=-LY, vy=RX (right), yaw=LX in its x-forward/y-right
-    // geometry. Reflect y once into REP-103, which also reverses planar yaw.
+    // event2joy reports up/left as negative. The left stick translates
+    // and right-stick horizontal turns, with REP-103 positive left/CCW.
     input.velocity.vx = longitudinal_velocity(-LegacyJoystickAxis(axis(1)));
-    input.velocity.vy = -LegacyJoystickAxis(axis(3)) * limits.vy;
-    input.velocity.yaw = -LegacyJoystickAxis(axis(0)) * limits.yaw;
+    input.velocity.vy = -LegacyJoystickAxis(axis(0)) * limits.vy;
+    input.velocity.yaw = -LegacyJoystickAxis(axis(3)) * limits.yaw;
     const bool trigger_pressed = axis(2) > 0.0;
     if (trigger_pressed && button(3)) {
       // Emergency stop wins even while the return-to-prone button is held.
@@ -84,7 +88,7 @@ JoystickInput MapJoystickInput(
     input.calibration_pressed = button(7);
     const double forward = axis(1);
     input.velocity.vx = longitudinal_velocity(
-        forward_min > 0.0 && forward > 0.0 ? LegacyJoystickAxis(forward) : forward);
+        (forward > 0. ? forward_min : reverse_min) > 0. ? LegacyJoystickAxis(forward) : forward);
     input.velocity.vy = LegacyJoyLateralToRep103(
         axis(0) * limits.vy, legacy_y_right);
     input.velocity.yaw = axis(3) * limits.yaw;
@@ -155,11 +159,15 @@ inline double LimitAcceleratingReference(double requested, double measured, doub
 inline double SlewJoystickAxis(double current, double target, double submitted,
                                double acceleration, double deceleration, double dt,
                                std::optional<double> reverse_acceleration = std::nullopt,
-                               double forward_min = 0.0) {
+                               double forward_min = 0.0, double reverse_min = 0.0) {
   const auto ramp = [&](double from, double elapsed) {
     if (forward_min > 0.0 && target > 0.0 && acceleration > 0.0 && elapsed > 0.0) {
       if (from < 0.0) return Slew(from, 0.0, acceleration, elapsed);
       if (from < std::min(target, forward_min)) return std::min(target, forward_min);
+    }
+    if (reverse_min > 0. && target < 0. && elapsed > 0.) {
+      if (from > 0.) return Slew(from, 0., acceleration, elapsed);
+      if (from > std::max(target, -reverse_min)) return std::max(target, -reverse_min);
     }
     return SlewLongitudinalVelocity(from, target, acceleration,
         reverse_acceleration.value_or(acceleration), elapsed);
@@ -172,7 +180,7 @@ inline double SlewJoystickAxis(double current, double target, double submitted,
   const double start = std::clamp(submitted, std::min(0.0, current), std::max(0.0, current));
   if (target * start < 0.0) {
     const double stop_time = std::abs(start) / deceleration;
-    if (dt <= stop_time || (forward_min > 0.0 && target > 0.0))
+    if (dt <= stop_time || (target > 0. ? forward_min : reverse_min) > 0.)
       return Slew(start, 0.0, deceleration, dt);
     return ramp(0.0, dt - stop_time);
   }

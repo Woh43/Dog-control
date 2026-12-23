@@ -18,7 +18,8 @@ using StanceFeet = std::array<std::array<double, 3>, kLegCount>;
 // Solve on the largest triangle and intersect that line with all force
 // bounds before selecting the minimum-norm distribution.
 inline std::optional<ContactForces> BalanceParkedStance(
-    const StanceFeet& feet, const std::array<double, kLegCount>& caps, double weight_n) noexcept {
+    const StanceFeet& feet, const std::array<double, kLegCount>& caps, double weight_n,
+    std::optional<std::size_t> weak_front_leg = std::nullopt) noexcept {
   if (!(weight_n > 0.) || !std::isfinite(weight_n)) return std::nullopt;
   for (const auto& foot : feet) {
     for (const double v : foot) if (!std::isfinite(v)) return std::nullopt;
@@ -60,7 +61,17 @@ inline std::optional<ContactForces> BalanceParkedStance(
     norm2 += d * d;
   }
   if (low > high) return std::nullopt;
-  const double optimum = std::clamp(-dot / norm2, low, high);
+  double optimum = std::clamp(-dot / norm2, low, high);
+  // Only use the remaining equilibrium degree of freedom. Request up
+  // to 5% body weight on a corroborated weak foot, subject to the same
+  // four force caps, support floors and exact pitch/roll balance.
+  if (weak_front_leg && *weak_front_leg < 2) {
+    const auto i = *weak_front_leg;
+    const double deficit = .05 * weight_n - (base[i] + optimum * direction[i]);
+    if (deficit > 0. && std::abs(direction[i]) > 1e-8) {
+      optimum = std::clamp(optimum + deficit / direction[i], low, high);
+    }
+  }
   ContactForces result{};
   for (int i = 0; i < 4; ++i) {
     const double load = base[i] + optimum * direction[i];
