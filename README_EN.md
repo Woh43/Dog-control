@@ -4,7 +4,7 @@
 
 A ROS 2 Humble workspace for model-based quadruped locomotion: state estimation, OCS2 NMPC, Weighted WBC, Gazebo Fortress simulation, and Unitree motor / FDILink IMU interfaces. The target platform is an Orange Pi 5 Plus / RK3588 running Ubuntu 22.04 ARM64; desktop development requires the corresponding dependencies.
 
-Development and integration target **`RC2027` / `origin/RC2027`**. Precision foothold control and its `qr_*` packages have been removed. RL training, policies, and deployment belong to the separate `himloco_custom_dog` repository. The current configuration was reviewed on **2026-11-23**. The simulation showcase is from November 15 and the delay comparison is from November 16.
+Development and integration target **`RC2027` / `origin/RC2027`**. Precision foothold control and its `qr_*` packages have been removed. RL training, policies, and deployment belong to the separate `himloco_custom_dog` repository. The November 15 simulation showcase and November 16 delay comparison used earlier gait settings.
 
 ## Current configuration
 
@@ -14,8 +14,8 @@ The sources of truth are [controllers.yaml](src/custom_dog_control/config/contro
 | --- | --- |
 | Main control / WBC and NMPC on Fortress and hardware | 250 Hz / 50 Hz, with two NMPC solver threads |
 | Desktop Run Dog | 250 Hz main control / WBC, 50 Hz NMPC, RViz off; explicit arguments override these defaults |
-| Trot | Default cycle of 0.50 s with 0.25 s of stance and 0.25 s of swing per leg during continuous Trot (50% duty factor) |
-| Planned swing clearance | 0.15 m at 40% of swing. Horizontal travel ends at 85%, with zero planned speed at touchdown. Swings shorter than 0.15 s scale down. Actual clearance requires measurement. |
+| Trot | Standing Trot timing by default. Each 0.60 s cycle gives each leg 350 ms of stance and 250 ms of swing (58.3% duty factor), with 50 ms of four-foot support at each exchange. |
+| Planned swing clearance | 0.10 m at 40% of swing. Horizontal travel ends at 85%, with zero planned speed at touchdown. Swings shorter than 0.15 s scale down. Actual clearance requires measurement. |
 | Nominal height | 0.32 m from ground to the `base` origin, not underside clearance |
 | PD stand-up / settling | Hip/thigh/calf Kp is 200/200/200 N·m/rad on hardware and 66/66/99 N·m/rad in simulation. Kd is 1.2 N·m·s/rad. |
 | MPC_STANCE / TROT joint PD | Hip/thigh/calf Kp is 38.4/38.4/57.6 N·m/rad on hardware and in simulation. Kd is 2.2 N·m·s/rad. |

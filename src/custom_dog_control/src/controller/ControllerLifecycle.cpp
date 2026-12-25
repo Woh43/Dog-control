@@ -69,7 +69,7 @@ controller_interface::CallbackReturn NmpcWbcController::on_init() {
     auto_declare<int>("mpc_solver_threads", 0);
     auto_declare<bool>("mpc_use_friction_cone_cost", false);
     auto_declare<double>("trot_period_s", kTrotPeriodSeconds);
-    auto_declare<double>("trot_double_support_s", 0.0);
+    auto_declare<double>("trot_double_support_s", kTrotDoubleSupportSeconds);
     auto_declare<double>("wbc_contact_force_ramp_s", 0.0);
     auto_declare<double>("trot_feedforward_transition_s", 0.0);
     auto_declare<bool>("wbc_limit_trot_contact_reference", false);

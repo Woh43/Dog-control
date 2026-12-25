@@ -214,34 +214,38 @@ TEST(AbsoluteSwingReference, SoftLandingRejectsInvalidApexOrConflictingTiming) {
   EXPECT_THROW(SwingTrajectoryPlanner(config, 4), std::invalid_argument);
 }
 
-TEST(AbsoluteSwingReference, DefaultTrotRisesIn100msAndBrakesThrough150msDescent) {
+TEST(AbsoluteSwingReference, DefaultStandingTrotReaches10cmAndHoldsThroughOverlap) {
   const auto config = loadSwingTrajectorySettings(
       CUSTOM_DOG_CONTROL_NMPC_TASK_FILE, "swing_trajectory_config", false);
   ASSERT_TRUE(config.slowApproach);
   EXPECT_DOUBLE_EQ(config.softLandingApexPhase, .40);
-  EXPECT_DOUBLE_EQ(config.swingHeight, .15);
+  EXPECT_DOUBLE_EQ(config.swingHeight, .10);
   EXPECT_DOUBLE_EQ(config.descentEasing, 0.);
   EXPECT_DOUBLE_EQ(config.touchDownVelocity, 0.);
   const auto settings = loadSwingReferenceSettings(CUSTOM_DOG_CONTROL_NMPC_TASK_FILE, "swing_reference", false);
   const double plane = settings.flatGroundFootCenterHeight;
   SwingTrajectoryPlanner planner(config, 4);
-  planner.update(ModeSchedule({.25, .50, .75, 1.}, {15, 9, 6, 9, 15}), plane);
+  planner.update(ModeSchedule({.30, .55, .60, .85, .90, 1.15}, {15, 9, 15, 6, 15, 9, 15}), plane);
   for (size_t leg = 0; leg < 4; ++leg) {
-    const double start = (leg == 0 || leg == 3) ? .50 : .25;
+    const double start = (leg == 0 || leg == 3) ? .60 : .30;
     const auto z = [&](double t) { return planner.getZpositionConstraint(leg, start + t) - plane; };
     const auto v = [&](double t) { return planner.getZvelocityConstraint(leg, start + t); };
-    EXPECT_NEAR(z(.100), .15, 1e-10);
+    EXPECT_NEAR(z(.100), .10, 1e-10);
     EXPECT_NEAR(v(.100), 0., 1e-10);
+    EXPECT_NEAR(z(.184), .0132, 1e-10);
+    EXPECT_NEAR(v(.184), -.50, 1e-10);
+    EXPECT_NEAR(z(.275), 0., 1e-10);
+    EXPECT_NEAR(v(.275), 0., 1e-10);
     for (int ms = 1; ms < 250; ++ms) {
       const double t = ms * .001;
       if (ms < 100) EXPECT_GT(v(t), 0.);
       if (ms > 100) EXPECT_LT(v(t), 0.);
       EXPECT_GE(z(t), -1e-12);
-      EXPECT_LE(z(t), .15 + 1e-12);
+      EXPECT_LE(z(t), .10 + 1e-12);
     }
     // Compare speed at equal clearance, independent of scheduled touchdown.
-    for (const auto& [gap, limit] : {std::pair{.030, 1.20}, {.025, .94}, {.020, .78},
-                                     {.010, .62}, {.005, .42}}) {
+    for (const auto& [gap, limit] : {std::pair{.030, 1.20}, {.025, 1.02}, {.020, .78},
+                                     {.010, .48}, {.005, .35}}) {
       double lo = .100, hi = .250;
       for (int i = 0; i < 35; ++i) {
         const double mid = .5 * (lo + hi);
@@ -254,8 +258,8 @@ TEST(AbsoluteSwingReference, DefaultTrotRisesIn100msAndBrakesThrough150msDescent
     for (int i = 1; i < 1500; ++i) {
       const double t = .100 + i * .0001;
       EXPECT_NEAR(v(t), (z(t + 1e-7) - z(t - 1e-7)) / 2e-7, 1e-6);
-      EXPECT_LE(std::abs(v(t)), 2.06);
-      EXPECT_LE(std::abs((v(t + 1e-7) - v(t - 1e-7)) / 2e-7), 104.);
+      EXPECT_LE(std::abs(v(t)), 1.37);
+      EXPECT_LE(std::abs((v(t + 1e-7) - v(t - 1e-7)) / 2e-7), 70.);
     }
     for (double x : {.18, .36, .56}) {
       const double t = .100 + .150 * x, h = 1e-7;

@@ -60,7 +60,7 @@ class ControlWorkload {
     config_.solver_threads = mpc_threads_override > 0
         ? mpc_threads_override : p_["mpc_solver_threads"].as<int>();
     config_.trot_period_s = p_["trot_period_s"].as<double>();
-    config_.trot_double_support_s = Read("trot_double_support_s", 0.0);
+    config_.trot_double_support_s = Read("trot_double_support_s", dog::kTrotDoubleSupportSeconds);
     config_.contact_force_ramp_s = Read("wbc_contact_force_ramp_s", 0.0);
     config_.nominal_height_m = p_["nominal_height_m"].as<double>();
     config_.max_hip_angle_rad = p_["locomotion_max_hip_angle_rad"].as<double>();

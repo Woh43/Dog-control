@@ -369,8 +369,11 @@ class ParkingTransitionTest : public ::testing::Test {
         controller.attitude_guard_.Update(.26, 0., 0., true, false, dt);
       Step();
     } else {
-      // No phase progression must not strand a zero-speed Trot.
-      for (int i = 0; i < 165; ++i) Step();
+      // Wait for the full step-collection window even when a phase is missing.
+      const double deadline = controller.gait_condition_since_seconds_ + 1.25 * kTrotPeriodSeconds;
+      while (now + dt < deadline) Step();
+      ASSERT_EQ(controller.gait_transition_, Phase::NONE);
+      Step();
     }
     EXPECT_EQ(controller.gait_transition_, Phase::STOPPING_TROT);
     EXPECT_FALSE(controller.stop_contact_transfer_.output().complete);

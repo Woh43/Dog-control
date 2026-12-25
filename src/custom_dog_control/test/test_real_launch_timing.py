@@ -62,11 +62,11 @@ class RealLaunchTimingTest(unittest.TestCase):
         for name in ('baseline', 'load_transfer', 'wbc_smooth', 'compliant', 'optimized'):
             self.context.launch_configurations['control_profile'] = name
             _, cfg = self.configure()
-            overlap = name in ('load_transfer', 'wbc_smooth', 'compliant')
-            self.assertEqual(cfg['trot_period_s'], .5)
+            experimental_transfer = name in ('load_transfer', 'wbc_smooth', 'compliant')
+            self.assertEqual(cfg['trot_period_s'], .60)
             self.assertEqual(cfg['trot_feedforward_transition_s'], .012)
-            self.assertEqual(cfg['trot_double_support_s'], .060 if overlap else 0.)
-            self.assertEqual(cfg['wbc_contact_force_ramp_s'], .048 if overlap else 0.)
+            self.assertEqual(cfg['trot_double_support_s'], .060 if experimental_transfer else .050)
+            self.assertEqual(cfg['wbc_contact_force_ramp_s'], .048 if experimental_transfer else 0.)
             self.assertEqual(cfg['stand_up_hip_kp'], 200.)
             self.assertEqual(cfg['hardware_mode'], 'real')
             self.assertFalse(cfg['use_sim_ground_truth'])

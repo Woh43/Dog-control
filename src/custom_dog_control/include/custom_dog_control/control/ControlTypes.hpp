@@ -26,7 +26,8 @@ constexpr std::size_t kTrotFrRlMode = 9U;
 constexpr std::size_t kTrotFlRrMode = 6U;
 // Default contact period; a configured period stays fixed for one lifecycle.
 // Gait changes are applied by the solver's synchronized module.
-constexpr double kTrotPeriodSeconds = 0.50;
+constexpr double kTrotPeriodSeconds = 0.60;
+constexpr double kTrotDoubleSupportSeconds = 0.05;
 constexpr double kTrotHalfPeriodSeconds = kTrotPeriodSeconds / 2.0;
 
 // 控制器/硬件数组的唯一顺序：FR、FL、RR、RL，每腿 hip、thigh、calf。
@@ -116,19 +117,23 @@ inline double LegacyJoyLateralToRep103(double lateral, bool legacy_y_right) {
 }
 
 inline std::size_t TrotModeAtTime(
-    double time_seconds, double period_seconds = kTrotPeriodSeconds) {
+    double time_seconds, double period_seconds, double double_support_s = 0.0) {
   if (!std::isfinite(time_seconds) || !std::isfinite(period_seconds) ||
-      period_seconds <= 0.0) {
-    throw std::invalid_argument("Trot time must be finite and period positive");
+      !std::isfinite(double_support_s) || double_support_s < 0.0 ||
+      period_seconds <= 2.0 * double_support_s) {
+    throw std::invalid_argument("Invalid Trot time, period or overlap");
   }
   double phase = std::fmod(time_seconds, period_seconds);
   if (phase < 0.0) {
     phase += period_seconds;
   }
-  if (phase < 0.5 * period_seconds) {
-    return kTrotFrRlMode;
-  }
-  return kTrotFlRrMode;
+  const double half = 0.5 * period_seconds;
+  if (phase < half) return phase < half - double_support_s ? kTrotFrRlMode : kStanceMode;
+  return phase < period_seconds - double_support_s ? kTrotFlRrMode : kStanceMode;
+}
+
+inline std::size_t TrotModeAtTime(double time_seconds) {
+  return TrotModeAtTime(time_seconds, kTrotPeriodSeconds, kTrotDoubleSupportSeconds);
 }
 
 inline bool IsTrotMode(std::size_t mode) {

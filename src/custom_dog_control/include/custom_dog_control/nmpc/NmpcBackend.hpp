@@ -33,7 +33,7 @@ struct NmpcBackendConfig {
   bool use_friction_cone_cost = false;
   int solver_threads = 0;  // 0 keeps task.info; real RK3588 overrides to 2.
   double trot_period_s = kTrotPeriodSeconds;
-  double trot_double_support_s = 0.0;
+  double trot_double_support_s = kTrotDoubleSupportSeconds;
   double contact_force_ramp_s = 0.0;
   double trot_feedforward_transition_s = 0.0;
   bool stance_reference_smoothing = false;

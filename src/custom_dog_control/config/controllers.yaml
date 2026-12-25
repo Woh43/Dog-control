@@ -53,11 +53,12 @@ nmpc_wbc_controller:
     mpc_solver_threads: 2
     # SQP 支撑足摩擦锥松弛障碍代价，mu 和 delta 从所选 task.info 读取。
     mpc_use_friction_cone_cost: true
-    # 完整对角 Trot 周期，单位 s。默认每腿支撑 0.25 s、摆动 0.25 s。
+    # A1/Go1 Standing Trot 时序，单位 s。每腿支撑 0.35 s、摆动 0.25 s。
     # 实际步态由后端按此参数生成；config/nmpc/gait.info 不控制当前速度链路的周期。
-    trot_period_s: 0.50
-    # 无四足重叠时新对角须直接承重。仅有重叠的试验配置启用新支撑力斜坡。
-    trot_double_support_s: 0.0
+    trot_period_s: 0.60
+    # 每个半周期先对角支撑 0.25 s，再四足共同支撑 0.05 s。设为 0 可取消重叠。
+    trot_double_support_s: 0.05
+    # 额外的新支撑力斜坡独立配置，单位 s，默认关闭。
     wbc_contact_force_ramp_s: 0.0
     # 仅连续 Trot 直接切换对角腿时过渡前馈力矩。0 关闭，单位 s。保留当前 q、dq 和 PD。
     trot_feedforward_transition_s: 0.012

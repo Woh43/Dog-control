@@ -104,16 +104,33 @@ TEST(ControlContract, JointAndFootOrderIsFixed) {
   EXPECT_EQ(kFootFrameNames[3], "RL_foot");
 }
 
-TEST(ControlContract, DefaultTrotAlternatesEqualDiagonalsEveryQuarterSecond) {
-  EXPECT_DOUBLE_EQ(kTrotHalfPeriodSeconds, 0.25);
+TEST(ControlContract, DefaultStandingTrotHas350msSupportAnd250msSwingPerLeg) {
+  EXPECT_DOUBLE_EQ(kTrotHalfPeriodSeconds, 0.30);
   EXPECT_EQ(TrotModeAtTime(0.00), kTrotFrRlMode);
   EXPECT_EQ(TrotModeAtTime(0.249), kTrotFrRlMode);
-  EXPECT_EQ(TrotModeAtTime(0.250), kTrotFlRrMode);
-  EXPECT_EQ(TrotModeAtTime(0.499), kTrotFlRrMode);
-  EXPECT_EQ(TrotModeAtTime(0.500), kTrotFrRlMode);
-  const auto schedule = MakeTrotContactSchedule(kTrotPeriodSeconds, 0., kTrotFrRlMode);
-  EXPECT_EQ(schedule.times, (std::vector<double>{0., .25, .5}));
-  EXPECT_EQ(schedule.modes, (std::vector<std::size_t>{kTrotFrRlMode, kTrotFlRrMode}));
+  EXPECT_EQ(TrotModeAtTime(0.250), kStanceMode);
+  EXPECT_EQ(TrotModeAtTime(0.300), kTrotFlRrMode);
+  EXPECT_EQ(TrotModeAtTime(0.549), kTrotFlRrMode);
+  EXPECT_EQ(TrotModeAtTime(0.550), kStanceMode);
+  EXPECT_EQ(TrotModeAtTime(0.600), kTrotFrRlMode);
+  const auto schedule = MakeTrotContactSchedule(
+      kTrotPeriodSeconds, kTrotDoubleSupportSeconds, kTrotFrRlMode);
+  ASSERT_EQ(schedule.modes, (std::vector<std::size_t>{9, 15, 6, 15}));
+  ASSERT_EQ(schedule.times.size(), 5U);
+  const std::array<double, 5> times{0., .25, .30, .55, .60};
+  for (std::size_t i = 0; i < times.size(); ++i) {
+    EXPECT_NEAR(schedule.times[i], times[i], 1e-12);
+  }
+  for (std::size_t leg = 0; leg < kLegCount; ++leg) {
+    double support = 0., swing = 0.;
+    for (std::size_t i = 0; i < schedule.modes.size(); ++i) {
+      const auto dt = schedule.times[i + 1] - schedule.times[i];
+      if (ContactFlags(schedule.modes[i])[leg]) support += dt;
+      else swing += dt;
+    }
+    EXPECT_NEAR(support, .35, 1e-12);
+    EXPECT_NEAR(swing, .25, 1e-12);
+  }
 
   EXPECT_EQ(ContactFlags(kTrotFrRlMode),
             (std::array<bool, 4>{true, false, false, true}));

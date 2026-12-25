@@ -29,7 +29,7 @@ ros2 run custom_dog_control simulation_envelope_test.py --yaw -2.0
 ```
 
 每项速度包线都必须使用全新 Gazebo 世界，依次完成起身、20 秒满量程运动、受控停车
-和 10 秒 MPC_STANCE 保持。当前固定 `0.25 s` Trot 周期的独立冷启动结果为：
+和 10 秒 MPC_STANCE 保持。下表记录的是当时固定 `0.25 s` Trot 周期的独立冷启动结果。
 
 | 目标 | 稳态实测 | roll / pitch RMS | 最大高度误差 |
 | --- | --- | --- | --- |

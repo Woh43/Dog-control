@@ -88,7 +88,7 @@ FAULT 锁存后需 PASSIVE 确认复位，真机需重新标定。
 | `config/real_controller.yaml` | 硬件接口、时钟、被动输出与限位容差差异 |
 | `config/nmpc/task.info` | NMPC 代价、约束、WBC 设置 |
 | `include/.../control/ControlTypes.hpp` | 固定关节/足端顺序、Trot 周期与切换阈值 |
-| `config/nmpc/gait.info` | 对角步态参考模板。运行时读取 `controllers.yaml` 的 `trot_period_s` 和 `trot_double_support_s`，默认每腿支撑和摆动各 0.25 s |
+| `config/nmpc/gait.info` | Standing Trot 参考模板。运行时读取 `controllers.yaml` 的 `trot_period_s`（0.60 s）和 `trot_double_support_s`（0.05 s）。每段 250 ms 对角支撑后接 50 ms 四足支撑，每腿支撑 350 ms、摆动 250 ms |
 | `config/dependencies.lock.yaml` | 第三方版本 |
 
 ## 模型与标定约定
