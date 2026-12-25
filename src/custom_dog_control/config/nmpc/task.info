@@ -49,15 +49,16 @@ model_settings
   }
 }
 
-; 摆动足竖向参考。上升用三次样条，下降用归一化三次曲线的平方。
+; 摆动足竖向参考。上升用三次样条，下降分段减速并低速接近目标平面。
 ; swing_reference 区未配置时，足端参考平面和摆动位置误差增益分别采用默认 0 m、0 1/s。
 swing_trajectory_config
 {
   liftOffVelocity               0.05  ; 离地端点 z 速度，单位 m/s，向上为正。
   touchDownVelocity             0.00  ; 计划触地时竖直速度归零，与支撑相的零速度连续。
   descentEasing                 0.00  ; 旧轨迹的下降时间映射，启用快抬慢落时必须为 0。
-  softLandingApexPhase          0.42  ; 200 ms 摆动中第 84 ms 达峰。启用 smooth_swing_xy 时第 170 ms 完成水平移动。
-  swingHeight                   0.10  ; 完整缩放下相对足端参考平面的峰值抬脚高度，单位 m。
+  softLandingApexPhase          0.40  ; 250 ms 摆动中第 100 ms 达峰，余下 150 ms 下降。启用 smooth_swing_xy 时第 212.5 ms 完成水平移动。
+  slowApproach                  true  ; 分段制动，默认离目标平面约 20 mm 进入低速接近段。
+  swingHeight                   0.15  ; 完整缩放下相对足端参考平面的峰值抬脚高度，单位 m。
   touchdownAfterHorizon         0.15  ; 遗留字段：当前 SwingTrajectoryPlanner 加载器未读取此项。
   swingTimeScale                0.15  ; 短摆动缩放时间，单位 s；高度和端点速度乘 min(1, 摆动时长/此值)。
 }

@@ -25,6 +25,7 @@
 #include "custom_dog_control/control/HostTotalTorqueCommand.hpp"
 #include "custom_dog_control/control/MotionHeightGuard.hpp"
 #include "custom_dog_control/control/MotionAttitudeGuard.hpp"
+#include "custom_dog_control/control/ParkingSteps.hpp"
 #include "custom_dog_control/control/ProneReturn.hpp"
 #include "custom_dog_control/control/ReverseMotionGuard.hpp"
 #include "custom_dog_control/control/SimulationEffortDelay.hpp"
@@ -155,6 +156,9 @@ class NmpcWbcController final : public controller_interface::ControllerInterface
   double handoff_duration_s_ = 1.0;
   bool stance_handoff_active_ = false;
   bool stop_contact_transfer_enabled_ = false;
+  bool park_in_place_ = false;
+  double parking_period_s_ = kTrotPeriodSeconds;
+  ParkingSteps parking_steps_;
   bool stop_height_recovery_enabled_ = false;
   bool stance_fore_aft_hold_enabled_ = false;
   StanceForeAftHold stance_fore_aft_hold_;

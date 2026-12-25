@@ -52,6 +52,9 @@ SwingTrajectoryPlanner::SwingTrajectoryPlanner(Config config, size_t numFeet) : 
     throw std::invalid_argument("descentEasing must be in [0,1] and requires zero touchdown velocity when enabled");
   }
   const auto apex = config_.softLandingApexPhase;
+  if (config_.slowApproach && apex == 0.) {
+    throw std::invalid_argument("slowApproach requires softLandingApexPhase");
+  }
   if (apex != 0. && (!(apex >= .40 && apex <= .50) || config_.descentEasing != 0. || config_.touchDownVelocity != 0.)) {
     throw std::invalid_argument("softLandingApexPhase requires [0.40,0.50], descentEasing=0 and touchDownVelocity=0");
   }
@@ -66,14 +69,52 @@ SwingTrajectoryPlanner::HeightTrajectory::HeightTrajectory(CubicSpline::Node sta
       rise(start, CubicSpline::Node{apexTime, peak, 0.}),
       fall(CubicSpline::Node{apexTime, peak, 0.}, finish) {}
 
+namespace {
+// Normalized downward speed and its integral share one profile. All times
+// are fractions of the actual descent, including shortened swing phases.
+// The initial slope matches the rising cubic's apex acceleration for the
+// default 150 mm lift, 100 ms rise, 150 ms descent and 0.05 m/s lift-off.
+std::pair<scalar_t, scalar_t> approachGapAndSpeed(scalar_t remaining) {
+  constexpr scalar_t ramp = .18, brake = .36, approach = .56;
+  constexpr scalar_t initialSlope = 13.4, slow = .75;
+  constexpr scalar_t tail = 1. - approach, blend = approach - brake;
+  // Unit area fixes the touchdown height. The last velocity polynomial
+  // integrates to 2/5 and both joins of the braking segment have zero slope.
+  constexpr scalar_t peak = (1. - slow * (.5 * blend + .4 * tail) - initialSlope * ramp * ramp / 12.) /
+                            (brake - .5 * ramp + .5 * blend);
+  const scalar_t x = 1. - remaining;
+  if (x < ramp) {
+    const scalar_t u = x / ramp;
+    const scalar_t speed = peak * u * u * (3. - 2. * u) + initialSlope * ramp * u * (1. - u) * (1. - u);
+    const scalar_t area = peak * u * u * u * (1. - .5 * u) +
+                          initialSlope * ramp * u * u * (.5 - (2. / 3.) * u + .25 * u * u);
+    return {1. - ramp * area, speed};
+  }
+  constexpr scalar_t lowGap = .4 * tail * slow;
+  if (x < brake) return {lowGap + .5 * blend * (peak + slow) + (brake - x) * peak, peak};
+  if (x < approach) {
+    const scalar_t u = (approach - x) / blend;
+    return {lowGap + blend * u * (slow + (peak - slow) * u * u * (1. - .5 * u)),
+            slow + (peak - slow) * u * u * (3. - 2. * u)};
+  }
+  // Evaluate from the landing plane to avoid cancellation near touchdown.
+  const scalar_t r = remaining / tail;
+  return {tail * slow * r * r * r * r * (1. - .6 * r), slow * r * r * r * (4. - 3. * r)};
+}
+}  // namespace
+
 std::pair<scalar_t, scalar_t> SwingTrajectoryPlanner::HeightTrajectory::sample(scalar_t time, const Config& config) const {
   if (time < apexTime) return {rise.position(time), rise.velocity(time)};
   const scalar_t duration = endTime - apexTime;
   if (config.softLandingApexPhase > 0.) {
+    const scalar_t r = std::clamp((endTime - time) / duration, 0., 1.);
+    if (config.slowApproach) {
+      const auto [gap, speed] = approachGapAndSpeed(r);
+      return {endHeight + descentHeight * gap, -descentHeight * speed / duration};
+    }
     // Square the remaining cubic height, not its world coordinate. On
     // approach the gap is O(t_remaining^4), with zero velocity and
     // acceleration at touchdown. Keep nonzero terrain heights unchanged.
-    const scalar_t r = std::clamp((endTime - time) / duration, 0., 1.);
     const scalar_t gap = r * r * (3. - 2. * r);
     return {endHeight + descentHeight * gap * gap, -12. * descentHeight * gap * r * (1. - r) / duration};
   }
@@ -302,6 +343,10 @@ SwingTrajectoryPlanner::Config loadSwingTrajectorySettings(const std::string& fi
   }
   if (pt.get_child_optional(prefix + "softLandingApexPhase")) {
     config.softLandingApexPhase = pt.get<scalar_t>(prefix + "softLandingApexPhase");
+  }
+
+  if (pt.get_child_optional(prefix + "slowApproach")) {
+    config.slowApproach = pt.get<bool>(prefix + "slowApproach");
   }
 
   if (verbose) {

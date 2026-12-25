@@ -9,7 +9,7 @@
 
 namespace custom_dog_control {
 
-// Only a rear foot that actually followed a shaped swing needs a handoff.
+// The rear leg identifies the incoming diagonal. Slots 3–5 optionally blend its front partner.
 // Blend in a moving frame so ordinary stance motion is not delayed.
 class RearTouchdownHandoff {
  public:
@@ -60,7 +60,7 @@ class RearTouchdownHandoff {
   std::size_t previous_swing_ = kLegCount, active_leg_ = kLegCount;
   double elapsed_ = 0., step_ = 0.;
   bool first_ = false;
-  std::array<StanceJointReference, kJointsPerLeg> origin_{};
+  std::array<StanceJointReference, 2 * kJointsPerLeg> origin_{};
 };
 
 }  // namespace custom_dog_control

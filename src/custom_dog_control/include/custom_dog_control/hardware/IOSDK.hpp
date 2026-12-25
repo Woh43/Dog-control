@@ -167,6 +167,7 @@ class IOSDK final {
   unsigned clean_rounds_ = 0;
   std::atomic<bool> resend_claimed_{false};
   std::array<motor_io::Status, 12> io_events_{};
+  std::array<bool, 4> ready_tail_{};  // one writer per leg, read after worker join
   motor_io::Status last_io_event_{};
   std::uint64_t recovered_rounds_ = 0;
   bool have_valid_feedback_ = false;

@@ -833,6 +833,99 @@ class ParallelRecovery : public UnitreeMotionGate {
   }
 };
 
+TEST(RecoveryWindow, FourQueuedCalvesAtObservedHostWakeup) {
+  using namespace motor_io;
+  // Offsets from the start of the 17:45:06 round in microseconds.
+  constexpr int start_us[] = {431, 398, 468, 418};
+  constexpr int wait_us[] = {2916, 2946, 2875, 2926};
+  std::array<Status, 12> events{};
+  std::array<bool, 4> ready{};
+  EXPECT_FALSE(RecoveryInBudget(3'394'000, kRoundNs, events, ready));
+  for (int leg = 0; leg < 4; ++leg) {
+    Attempt first;
+    first.result = Result::Late;
+    first.poll_result = 1;
+    first.queued = 16;
+    first.start_ns = start_us[leg] * 1000;
+    first.wake_ns = first.start_ns + wait_us[leg] * 1000;
+    EXPECT_GT(first.wake_ns, first.start_ns + kResponseNs + kExtraNs);
+    EXPECT_GT(first.wake_ns, kRoundNs);
+    EXPECT_LT(first.wake_ns, QueuedDeadline(first, kRoundNs));
+    ASSERT_TRUE(IsQueuedTail(first, 2));
+    ready[leg] = true;
+    events[leg * 3 + 2] = {Event::LateRecovered, leg * 3 + 2, 0};
+  }
+  EXPECT_TRUE(RecoveryInBudget(3'394'000, kRoundNs, events, ready));
+  EXPECT_TRUE(RecoveryInBudget(kQueuedRoundNs, kRoundNs, events, ready));
+  EXPECT_FALSE(RecoveryInBudget(kQueuedRoundNs + 1, kRoundNs, events, ready));
+  ready[1] = false;
+  EXPECT_FALSE(RecoveryInBudget(3'394'000, kRoundNs, events, ready));
+  ready[1] = true;
+  events[0] = {Event::LateRecovered, 0, 0};
+  EXPECT_FALSE(RecoveryInBudget(3'394'000, kRoundNs, events, ready));
+  events[0] = {};
+  events[5].event = Event::RetryRecovered;
+  EXPECT_FALSE(RecoveryInBudget(3'394'000, kRoundNs, events, ready));
+  events[5].event = Event::DeviceError;
+  EXPECT_FALSE(RecoveryInBudget(3'394'000, kRoundNs, events, ready));
+}
+
+TEST(RecoveryWindow, OnlyUntouchedReadableFinalRepliesQualify) {
+  using namespace motor_io;
+  Attempt a;
+  a.result = Result::Late;
+  a.queued = 16;
+  EXPECT_FALSE(IsQueuedTail(a, 2));
+  a.poll_result = 1;
+  EXPECT_FALSE(IsQueuedTail(a, 0));
+  EXPECT_FALSE(IsQueuedTail(a, 1));
+  EXPECT_TRUE(IsQueuedTail(a, 2));
+  EXPECT_EQ(QueuedDeadline(a, kRoundNs), kQueuedPacketNs);
+  a.start_ns = 500'000;
+  EXPECT_EQ(QueuedDeadline(a, kRoundNs), kQueuedRoundNs);
+  for (auto count : {0, 15, 17, 255}) {
+    a.queued = count;
+    EXPECT_FALSE(IsQueuedTail(a, 2));
+  }
+  a.queued = 16;
+  a.bytes = 1;
+  EXPECT_FALSE(IsQueuedTail(a, 2));
+  a.bytes = 0;
+  a.result = Result::Timeout;
+  EXPECT_FALSE(IsQueuedTail(a, 2));
+}
+
+TEST(RecoveryWindow, ReadyFrameRequiresExactSizeTimeAndValidation) {
+  using namespace motor_io;
+  int fds[2];
+  ASSERT_EQ(::pipe2(fds, O_NONBLOCK | O_CLOEXEC), 0);
+  std::array<std::uint8_t, 16> input{}, rx{};
+  input[15] = 123;
+  const auto read_ready = [&] { return ReadReadyFrame(fds[0], rx.data(), NowNs() + 100'000'000); };
+  EXPECT_EQ(read_ready().result, Result::Partial);
+  EXPECT_EQ(::write(fds[1], input.data(), 15), 15);
+  EXPECT_EQ(read_ready().result, Result::Partial);
+  EXPECT_EQ(Queued(fds[0]), 15);
+  EXPECT_EQ(::write(fds[1], &input[15], 1), 1);
+  EXPECT_EQ(ReadReadyFrame(fds[0], rx.data(), NowNs() - 1).result, Result::Budget);
+  EXPECT_EQ(Queued(fds[0]), 16);
+  Exchange ex;
+  ex.drained = true;
+  ex.second = read_ready();
+  EXPECT_EQ(ex.second.result, Result::Complete);
+  EXPECT_EQ(rx, input);
+  EXPECT_EQ(Queued(fds[0]), 0);
+  EXPECT_EQ(Classify(ex, true, 0), Event::LateRecovered);
+  EXPECT_EQ(Classify(ex, false, 0), Event::InvalidFrame);
+  EXPECT_EQ(Classify(ex, true, 5), Event::DeviceError);
+  EXPECT_EQ(::write(fds[1], input.data(), 16), 16);
+  EXPECT_EQ(::write(fds[1], input.data(), 1), 1);
+  EXPECT_EQ(read_ready().result, Result::Excess);
+  EXPECT_EQ(Queued(fds[0]), 17);
+  ::close(fds[0]);
+  ::close(fds[1]);
+}
+
 TEST(RecoveryWindow, FourLateRepliesAreIndependentOfOneGlobalRetry) {
   using namespace motor_io;
   std::atomic<bool> claimed{false};

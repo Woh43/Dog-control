@@ -14,7 +14,7 @@
 
 当前电机入口是 [custom_dog_control/src/hardware/IOSDK.cpp](custom_dog_control/src/hardware/IOSDK.cpp)，使用 Unitree SDK；髋／大腿总减速比为 6.33，小腿为 12.66。`third_party/legged_control`、`legged_wbc` 和 qpOASES 随控制包编译，独立 OCS2 underlay 位于 [external/ocs2_ws](../external/README.md)。来源与版本由 [依赖锁定文件](custom_dog_control/config/dependencies.lock.yaml) 管理。
 
-当前公共配置为主控／WBC 250 Hz、NMPC 50 Hz、周期 0.40 s、规划抬脚 0.12 m、名义高度 0.34 m。各阶段关节增益见[控制包参数表](custom_dog_control/README.md)。配置目标与仿真通过不证明真机实时期限或承重运动已验收。真机和默认 Fortress 的手柄前推范围为 0.30–1.0 m/s，倒车上限为 0.10 m/s，侧向 ±0.6 m/s，偏航 ±3.0 rad/s。
+当前公共配置为主控／WBC 250 Hz、NMPC 50 Hz、周期 0.50 s、规划抬脚 0.15 m、名义高度 0.32 m。各阶段关节增益见[控制包参数表](custom_dog_control/README.md)。配置目标与仿真通过不证明真机实时期限或承重运动已验收。真机和默认 Fortress 的手柄前推范围为 0.20–3.0 m/s，倒车上限为 1.0 m/s，侧向 ±0.3 m/s，偏航 ±3.0 rad/s。
 
 精准落足与对应 `qr_*` 包已移除；RL 训练、策略和部署属于独立 `himloco_custom_dog`，不要引入本工作区。机器人没有足底接触传感器，计划／估计接触及 SDK effort 不能标成实测足底力。
 

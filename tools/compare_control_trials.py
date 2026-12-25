@@ -15,7 +15,68 @@ def percentile(x, p=99):
     return round(float(np.percentile(np.abs(x), p)), 5) if x.size else None
 
 
-def summarize(case, meta):
+def footprint_metrics(data, control, physics, joints, stance):
+    """Horizontal FK relative to the yaw-aligned base, in simulated millimetres."""
+    import xml.etree.ElementTree as ET
+    from scipy.spatial.transform import Rotation
+    import yaml
+
+    config = yaml.safe_load((data.parent / 'controllers.yaml').read_text())
+    params = config['nmpc_wbc_controller']['ros__parameters']
+    nominal = np.asarray(params['nominal_joint_positions'])
+    # Append the configured level stance as a single additional FK sample.
+    q = np.vstack((joints, nominal))
+    model = ET.parse(Path(__file__).resolve().parents[1] /
+                     'src/custom_dog_description/urdf/custom_dog.urdf')
+    time = control['time_s']
+    quat = np.column_stack([np.interp(time, physics['time_s'], physics['q'+axis]) for axis in 'xyzw'])
+    base = Rotation.from_quat(np.vstack((quat, [0., 0., 0., 1.])))
+    level = Rotation.from_euler('z', -base.as_euler('ZYX')[:, 0]) * base
+    errors = []
+    for i, leg in enumerate(('FR', 'FL', 'RR', 'RL')):
+        rotation = level
+        position = np.zeros((len(q), 3))
+        for j, name in enumerate(('hip', 'thigh', 'calf', 'foot')):
+            joint = model.find(f"joint[@name='{leg}_{name}_joint']")
+            origin = joint.find('origin')
+            position += rotation.apply(np.fromstring(origin.get('xyz'), sep=' '))
+            rotation = rotation * Rotation.from_euler('xyz', np.fromstring(origin.get('rpy'), sep=' '))
+            if j < 3:
+                axis = np.fromstring(joint.find('axis').get('xyz'), sep=' ')
+                rotation = rotation * Rotation.from_rotvec(q[:, 3*i+j, None] * axis)
+        errors.append(1000 * (position[:-1, :2] - position[-1, :2]))
+    errors = np.stack(errors, axis=1)
+    # A moving foot needs lead at touchdown. Compare diagonal midpoints
+    # instead, discarding partial intervals, dropouts and parking transfers.
+    diagonal_s = .5 * params['trot_period_s'] - params['trot_double_support_s']
+    mode = control['policy_mode']
+    samples = []
+    for group in np.split(np.arange(len(time)), 1 + np.flatnonzero(np.diff(mode))):
+        legs = {9: [0, 3], 6: [1, 2]}.get(mode[group[0]])
+        if (not legs or group[0] == 0 or group[-1]+1 == len(time)
+                or abs(time[group[-1]+1] - time[group[0]] - diagonal_s) > .015
+                or np.any(np.diff(time[group]) > .008) or np.any(control['transfer_active'][group])):
+            continue
+        center = len(group) // 2
+        samples.extend(errors[group[center-2:center+3]][:, legs].mean(axis=0))
+    final = time >= time[-1] - .30
+
+    def rms(values):
+        return round(float(np.sqrt(np.mean(np.sum(np.square(values), axis=1)))), 2)
+
+    result = {'mid_support_feet': len(samples),
+              'mid_support_rms_mm': rms(samples) if samples else None}
+    if samples:
+        result['mid_lateral_rms_mm'] = rms(np.asarray(samples)[:, 1:2])
+        result['mid_lateral_abs_p95_mm'] = percentile(np.asarray(samples)[:, 1], 95)
+    if stance[final].all() and np.count_nonzero(final) >= 65:
+        parked = np.median(errors[final], axis=0)
+        result.update(parked_rms_mm=rms(parked), parked_lateral_rms_mm=rms(parked[:, 1:2]),
+                      parked_xy_mm=parked.round(2).tolist())
+    return result
+
+
+def summarize(case, meta, footprint=False):
     data = case / 'replay' if (case / 'replay/result.json').exists() else case
     c = np.atleast_1d(np.genfromtxt(data / 'controller.csv', delimiter=',', names=True))
     t = np.atleast_1d(np.genfromtxt(data / 'physics.csv', delimiter=',', names=True))
@@ -60,6 +121,20 @@ def summarize(case, meta):
         pitch_peak_deg=percentile(np.rad2deg(t['pitch'][window]), 100),
         missing_or_irregular_intervals=int((~adjacent).sum()),
         replay_lateness_ms=round(meta['max_replay_lateness_sim_s']*1000, 4))
+    if footprint:
+        result['footprint'] = footprint_metrics(data, c, t, group('q'), stance)
+        diagonal = np.isin(c['policy_mode'], [6, 9])
+        change = adjacent & diagonal[:-1] & diagonal[1:] & (np.diff(c['policy_mode']) != 0)
+        result['diagonal_q_step_max_rad'] = percentile(np.diff(group('q_cmd'), axis=0)[change], 100)
+        if 'policy_q_model_0' in c.dtype.names and change.any():
+            # Compare the last swing command with the corresponding raw policy,
+            # before the 40 ms handoff. The canonical model orders FL, FR, RL, RR.
+            q_policy = group('policy_q_model').reshape(-1, 4, 3)[:, [1, 0, 3, 2]]
+            error = group('q_cmd').reshape(-1, 4, 3) - q_policy
+            residual = np.vstack([error[i, [1, 2] if c['policy_mode'][i] == 9 else [0, 3]]
+                                  for i in np.flatnonzero(change)])
+            result['incoming_policy_command_rms_rad'] = round(float(np.sqrt(np.mean(residual**2))), 6)
+            result['incoming_policy_hip_abs_p95_rad'] = percentile(residual[:, 0], 95)
     return result
 
 
@@ -92,7 +167,7 @@ def capture_status(case, result):
     return result
 
 
-def compare(cases):
+def compare(cases, footprint=False):
     capture = None
     delivered = None
     results = {}
@@ -118,7 +193,7 @@ def compare(cases):
             if delivered is not None and digest != delivered:
                 raise ValueError(f'{case}: different delivered velocity sequence')
             delivered = digest
-            results[str(case)] = summarize(case, meta)
+            results[str(case)] = summarize(case, meta, footprint)
         else:
             results[str(case)] = {'failed': meta.get('error', 'did not complete')}
         capture_status(case, results[str(case)])
@@ -128,6 +203,9 @@ def compare(cases):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('cases', nargs='+', type=Path)
-    report = compare(parser.parse_args().cases)
+    parser.add_argument('--footprint', action='store_true',
+                        help='Compare diagonal midpoint and parked FK to each trial’s nominal stance')
+    args = parser.parse_args()
+    report = compare(args.cases, args.footprint)
     print(json.dumps(report, indent=2, allow_nan=False))
     raise SystemExit(int(any('failed' in row for row in report['trials'].values())))

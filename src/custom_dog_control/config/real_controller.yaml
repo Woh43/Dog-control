@@ -14,6 +14,8 @@ nmpc_wbc_controller:
     mpc_solver_threads: 3
     # 选择真机混合命令接口：关节目标 q/dq、FF、Kp/Kd；启动文件也会强制此模式。
     hardware_mode: real
+    # 真机按每条腿的名义足位计算落点，不叠加旧版后腿固定后移。
+    raibert_foot_placement: true
     # 真机无仿真位姿真值，只能使用 IMU＋关节反馈估计；不得把规划接触当成实测足底力。
     use_sim_ground_truth: false
     # SDK effort 的物理含义尚未标定，真机只记录反馈幅值。WBC 和发包各自约束命令力矩。
@@ -27,7 +29,7 @@ nmpc_wbc_controller:
     velocity_limit_x: 3.0
     joystick_min_reverse_m_s: 0.20
     velocity_limit_x_reverse: 1.0
-    velocity_limit_y: 0.6
+    velocity_limit_y: 0.3
     # 右摇杆水平轴控制偏航，单位 rad/s。
     velocity_limit_yaw: 3.0
     # 微小倒车请求进入停车等待，起步和停车仍有独立门槛。

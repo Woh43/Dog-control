@@ -63,7 +63,7 @@ class RealLaunchTimingTest(unittest.TestCase):
             self.context.launch_configurations['control_profile'] = name
             _, cfg = self.configure()
             overlap = name in ('load_transfer', 'wbc_smooth', 'compliant')
-            self.assertEqual(cfg['trot_period_s'], .4)
+            self.assertEqual(cfg['trot_period_s'], .5)
             self.assertEqual(cfg['trot_feedforward_transition_s'], .012)
             self.assertEqual(cfg['trot_double_support_s'], .060 if overlap else 0.)
             self.assertEqual(cfg['wbc_contact_force_ramp_s'], .048 if overlap else 0.)
@@ -108,10 +108,11 @@ class RealLaunchTimingTest(unittest.TestCase):
         self.assertEqual(controller['trot_exit_speed_m_s'], 0.015)
         self.assertEqual(controller['trot_exit_dwell_s'], 0.30)
         self.assertEqual([controller[f'velocity_limit_{axis}'] for axis in ('x', 'y', 'yaw')],
-                         [3.0, 0.6, 3.0])
+                         [3.0, 0.3, 3.0])
 
     def test_run_dog_joystick_limits_are_independent_of_simulation(self):
         common = yaml.safe_load((PACKAGE / 'config/controllers.yaml').read_text())
+        self.assertEqual(common['nmpc_wbc_controller']['ros__parameters']['velocity_limit_y'], .3)
         common['nmpc_wbc_controller']['ros__parameters'].update(
             legacy_joy_layout=False, joystick_min_forward_m_s=0.0,
             velocity_limit_x=2.0, velocity_limit_x_reverse=0.2,
@@ -124,7 +125,7 @@ class RealLaunchTimingTest(unittest.TestCase):
         self.assertEqual(controller['joystick_min_forward_m_s'], .20)
         self.assertEqual([controller[f'velocity_limit_{axis}']
                           for axis in ('x', 'x_reverse', 'y', 'yaw')],
-                         [3.0, 1.0, .6, 3.0])
+                         [3.0, 1.0, .3, 3.0])
 
     def test_custom_controller_yaml_can_disable_soft_friction_cone_and_select_private_task(self):
         common = yaml.safe_load((PACKAGE / 'config/controllers.yaml').read_text())
@@ -155,6 +156,40 @@ class RealLaunchTimingTest(unittest.TestCase):
             self.assertEqual(controller[f'{prefix}_kd'], 1.2)
         self.assertEqual(controller['stand_up_joint_positions'],
                          controller['nominal_joint_positions'])
+
+    def test_real_raibert_default_and_single_launch_override(self):
+        self.context.launch_configurations['trot_stop_recovery'] = 'true'
+        _, baseline = self.configure()
+        self.assertIs(baseline['raibert_foot_placement'], True)
+        self.assertIs(baseline['park_in_place'], True)
+        self.assertIs(baseline['posture_recovery'], True)
+        self.assertIs(baseline['stop_contact_transfer'], True)
+        self.assertIn('Raibert placement True', self.message)
+        self.assertIs(baseline['smooth_swing_xy'], True)
+        for value in ('true', 'false'):
+            self.context.launch_configurations['raibert_foot_placement'] = value
+            _, cfg = self.configure()
+            self.assertEqual(cfg, dict(baseline, raibert_foot_placement=value == 'true'))
+            self.assertIn(f"Raibert placement {value == 'true'}", self.message)
+        self.context.launch_configurations['raibert_foot_placement'] = 'unknown'
+        with self.assertRaises(ValueError):
+            self.configure()
+
+    def test_touchdown_cost_weight_requires_raibert_and_preserves_other_settings(self):
+        _, baseline = self.configure()
+        self.assertEqual(baseline['nmpc_touchdown_weight'], 0.)
+        for value in ('30', '0'):
+            self.context.launch_configurations['nmpc_touchdown_weight'] = value
+            _, cfg = self.configure()
+            self.assertEqual(cfg, dict(baseline, nmpc_touchdown_weight=float(value)))
+            self.assertIn('NMPC touchdown weight ' + value, self.message)
+        for invalid in ('nan', '-1', 'inf', 'abc'):
+            self.context.launch_configurations['nmpc_touchdown_weight'] = invalid
+            with self.assertRaises(ValueError):
+                self.configure()
+        self.context.launch_configurations.update(raibert_foot_placement='false', nmpc_touchdown_weight='30')
+        with self.assertRaises(ValueError):
+            self.configure()
 
     def test_stand_and_nmpc_share_rearward_stance(self):
         _, controller = self.configure()

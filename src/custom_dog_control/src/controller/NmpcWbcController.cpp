@@ -183,15 +183,21 @@ controller_interface::return_type NmpcWbcController::update(
       if (!was_limited) recovery_velocity_ = last_submitted_velocity_;
       const bool stopping = reverse_motion_guard_.braking() || motion_height_guard_.stopping() ||
           attitude_guard_.stopping();
-      const auto slow = [dt, stopping](double previous, double requested, double rate) {
-        const double goal = stopping || previous * requested <= 0.0 ? 0.0
-            : std::copysign(std::min(std::abs(previous), 0.5 * std::abs(requested)), previous);
-        return Slew(previous, goal, rate, std::min(dt, 0.004));
+      const bool restore = walking && !stopping && !motion_height_guard_.active();
+      const auto slow = [&](double previous, double requested, double live, double accel, double brake, double cap) {
+        return attitude_guard_.LimitedAxis(previous, stopping ? 0. : requested, accel, brake, cap, dt,
+                                            restore && live * requested > 0.);
       };
       const auto [brake_xy, brake_yaw] = RecoveryBrakingRates();
-      recovery_velocity_.vx = slow(recovery_velocity_.vx, command.vx, brake_xy);
-      recovery_velocity_.vy = slow(recovery_velocity_.vy, command.vy, brake_xy);
-      recovery_velocity_.yaw = slow(recovery_velocity_.yaw, command.yaw, brake_yaw);
+      const auto& live = selected_velocity_intent_;
+      const double ax = command.vx < 0. ? velocity_limits_.acceleration_x_reverse.value_or(
+          velocity_limits_.acceleration_xy) : velocity_limits_.acceleration_xy;
+      recovery_velocity_.vx = slow(recovery_velocity_.vx, command.vx, live.vx, ax, brake_xy,
+                                    command.vx < 0. ? .20 : .60);
+      recovery_velocity_.vy = slow(recovery_velocity_.vy, command.vy, live.vy,
+                                    velocity_limits_.acceleration_xy, brake_xy, .25);
+      recovery_velocity_.yaw = slow(recovery_velocity_.yaw, command.yaw, live.yaw,
+                                     velocity_limits_.acceleration_yaw, brake_yaw, .90);
       gait_command = recovery_velocity_;
     } else if (was_limited) {
       motion_height_recovery_.Reset();
@@ -210,7 +216,13 @@ controller_interface::return_type NmpcWbcController::update(
     // 原始速度请求仍交给步态监督器；在新 Trot 策略确认前，给后端的速度参考保持零。
     // 否则求解器仍按四足站立约束工作时，运动目标已经向前推进，会积累跟踪误差。
     VelocityCommand backend_command = gait_command;
-    if (mode_ != OperatingMode::MPC_TROT ||
+    // During the neutral dwell send an exact zero, including a small
+    // residual stick offset. A fresh movement request cancels the dwell.
+    const bool parking_zero = park_in_place_ && gait_transition_ == GaitTransition::NONE &&
+        IsBelowTrotExitThreshold(gait_command, trot_command_thresholds_) &&
+        (!trot_enabled_ || !selected_velocity_intent_.active ||
+         !ExceedsTrotEntryThreshold(selected_velocity_intent_, trot_command_thresholds_));
+    if (mode_ != OperatingMode::MPC_TROT || parking_zero ||
         (stop_contact_transfer_enabled_ && gait_transition_ == GaitTransition::STOPPING_TROT)) {
       backend_command.vx = 0.0;
       backend_command.vy = 0.0;
@@ -477,10 +489,14 @@ controller_interface::return_type NmpcWbcController::update(
     if (stance_recenter_ || posture_recovery_) {
       const auto& feet = estimate_.foot_vertical;
       double error = std::numeric_limits<double>::quiet_NaN();
+      double lateral = std::numeric_limits<double>::quiet_NaN();
       if (feet.valid && feet.horizontal_valid && feet.com_xy) {
+        lateral = 0.;
         const double yaw = estimate_.euler_zyx.x();
         error = -nominal_support_offset_m_;
         for (const auto& p : feet.horizontal_m) {
+          lateral += (-(p[0] - (*feet.com_xy)[0]) * std::sin(yaw) +
+                       (p[1] - (*feet.com_xy)[1]) * std::cos(yaw)) / kLegCount;
           error += ((p[0] - (*feet.com_xy)[0]) * std::cos(yaw) +
                     (p[1] - (*feet.com_xy)[1]) * std::sin(yaw)) / kLegCount;
         }
@@ -503,7 +519,7 @@ controller_interface::return_type NmpcWbcController::update(
       }
       if (stance_recenter_) {
         stance_height_recovery_.ObserveCenter(quiet_four_support, error, estimate_.position.z(),
-                                              estimate_.velocity_world.z(), dt);
+                                              estimate_.velocity_world.z(), dt, lateral);
       }
     }
     stance_fore_aft_hold_.Update(estimate_.foot_vertical, estimate_.position.x(), estimate_.position.y(),
@@ -541,7 +557,8 @@ controller_interface::return_type NmpcWbcController::update(
 
   // Observe the completed WBC sample so recovery requires current four-foot
   // model support, independently of the optional fresh-neutral interlock.
-  if (mode_ == OperatingMode::MPC_STANCE || reverse_motion_guard_.reverseInhibited()) {
+  if (mode_ == OperatingMode::MPC_STANCE || reverse_motion_guard_.reverseInhibited() ||
+      reverse_motion_guard_.restricted()) {
     const bool quiet = mode_ == OperatingMode::MPC_STANCE && gait_transition_ == GaitTransition::NONE &&
         state_ok && estimate_.valid && imu_fresh && policy_available && last_policy_.mode == kStanceMode &&
         !IsTrotMode(last_policy_.next_contact_mode) && estimate_.velocity_world.norm() < .05 &&
@@ -553,7 +570,8 @@ controller_interface::return_type NmpcWbcController::update(
     reverse_motion_guard_.ObserveStance(estimate_.position.z(), rear_calf_torque_request_ratio_,
                                         quiet, dt, nominal_height_m_, supported);
     if (inhibited && !reverse_motion_guard_.reverseInhibited())
-      RCLCPP_INFO(get_node()->get_logger(), "Reverse support recovered%s",
+      RCLCPP_INFO(get_node()->get_logger(), "Reverse support %s%s",
+                  reverse_motion_guard_.restricted() ? "recovered at reduced speed" : "recovered",
                   guarded_rearm_ ? ", return stick to neutral" : "");
   }
 

@@ -13,6 +13,7 @@ class MotionHeightGuard {
  public:
   // Only cap rotation. The original sag/stop timers run independently.
   bool turnLimited() const { return turn_limited_; }
+  double turnCap() const { return turn_limited_ ? turn_cap_ : 0.; }
   void ObserveTurn(double yaw, double height, double roll, double knee_clearance, bool walking, double dt,
                    double nominal_height_m = kDefaultNominalHeightM) {
     if (!walking || !std::isfinite(dt) || dt <= 0.) {
@@ -20,6 +21,12 @@ class MotionHeightGuard {
       turn_dwell_s_ = 0.;
       return;
     }
+    // Use the worst of the three margins. At the warning boundary
+    // the cap is 0.8 rad/s, falling continuously to 0.4 as risk grows.
+    const double risk = std::max({(nominal_height_m - height - .010) / .005,
+                                 (std::abs(roll) - .045) / .025, (.105 - knee_clearance) / .010});
+    turn_goal_ = std::isfinite(height) && std::isfinite(roll) && std::isfinite(knee_clearance)
+        ? 1.20 - .40 * std::clamp(risk, 0., 2.) : .40;
     // A reduction in submitted yaw due to this cap must not release it.
     const bool condition = turn_limited_
         ? height >= nominal_height_m - .010 && std::abs(roll) <= .045 && knee_clearance >= .105
@@ -37,7 +44,8 @@ class MotionHeightGuard {
   // controller tick, and never override a smaller request or a stop.
   double LimitTurn(double requested, double braking, double dt) {
     if (!turn_limited_) return requested;
-    turn_cap_ = std::max(.40, turn_cap_ - braking * std::min(dt, .004));
+    const double step = std::max(0., braking) * std::clamp(dt, 0., .004);
+    turn_cap_ += std::clamp(turn_goal_ - turn_cap_, -step, .5 * step);
     return std::clamp(requested, -turn_cap_, turn_cap_);
   }
 
@@ -119,7 +127,7 @@ class MotionHeightGuard {
   double slowdown_seconds_ = 0.0;
   double recovered_seconds_ = 0.0;
   bool turn_limited_ = false;
-  double turn_dwell_s_ = 0., turn_cap_ = 0.;
+  double turn_dwell_s_ = 0., turn_cap_ = 0., turn_goal_ = .40;
   bool active_ = false;
   bool stopping_ = false;
 };

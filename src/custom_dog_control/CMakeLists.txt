@@ -159,6 +159,7 @@ add_library(custom_dog_control_core STATIC
   src/nmpc/ModelCache.cpp
   src/nmpc/NmpcBackend.cpp
   src/nmpc/StopLandingReference.cpp
+  src/nmpc/TouchdownCost.cpp
   src/safety/SafetyMonitor.cpp
 )
 set_target_properties(custom_dog_control_core PROPERTIES POSITION_INDEPENDENT_CODE ON)

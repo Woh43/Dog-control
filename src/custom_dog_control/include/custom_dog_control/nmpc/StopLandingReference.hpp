@@ -25,6 +25,7 @@ struct PlantedStanceReference {
   std::array<StanceJointReference, kJointCount> joints;
   StanceFeet feet_relative_to_com;
   bool support_quiet;
+  bool footprint_drift = false;
   double forward_acceleration = 0.;
 };
 
@@ -35,6 +36,9 @@ class StopLandingReference {
                        const std::array<int, kJointCount>& model_joint_slots, bool soft_landing = false,
                        double rear_touchdown_backshift_m = 0.);
 
+  void ConfigureRaibert(const std::array<double, kJointCount>& nominal, double stance_time_s);
+  std::array<Eigen::Vector2d, kLegCount> HeadingTargets(
+      const Eigen::Vector2d& speed, double yaw_rate, const VelocityCommand& command) const;
   void Reset() { anchors_ = {}; }
 
   std::array<std::optional<StopLandingLegReference>, kLegCount> Advance(
@@ -48,7 +52,8 @@ class StopLandingReference {
   // Shape the horizontal path and optional stop descent before shared WBC / motor limits.
   std::size_t ShapeSwing(const PolicySample& policy, const Eigen::VectorXd& measured,
       const std::array<double, kJointCount>& lower, const std::array<double, kJointCount>& upper,
-      Eigen::VectorXd& reference, const StopSwingDescent& descent = {});
+      Eigen::VectorXd& reference, const StopSwingDescent& descent = {}, bool correct_lateral = false,
+      const VelocityCommand& command = {});
   void ResetSwing() { swing_mode_ = descent_mode_ = kStanceMode; }
   void ResetLift();
   std::optional<PlantedStanceReference> AdvanceLift(
@@ -58,10 +63,18 @@ class StopLandingReference {
       const std::array<double, kJointCount>& upper, double dt);
 
  private:
+  using Footprint = std::array<Eigen::Vector2d, kLegCount>;
+  Footprint LandingTargets(const Eigen::Matrix<double, 6 + kJointCount, 1>& touchdown,
+                           const Eigen::VectorXd& measured, const VelocityCommand& command);
+  Footprint nominal_xy_;
+  double half_stance_s_ = 0.;
   bool soft_landing_ = false;
   double rear_touchdown_backshift_m_ = 0.;
   Eigen::Vector2d rear_offset_xy_ = Eigen::Vector2d::Zero();
+  Eigen::Vector2d lateral_offset_ = Eigen::Vector2d::Zero();
+  double lateral_used_m_ = 0., lateral_shift_m_ = 0., lateral_rate_ = 0.;
   bool landing_updated_ = false;
+  bool nominal_swing_ = false;
   std::array<Eigen::Vector2d, kLegCount> landing_shift_;
   double shift_used_m_ = 0.;
   std::size_t swing_mode_ = kStanceMode;
@@ -84,6 +97,8 @@ class StopLandingReference {
   Eigen::Vector3d lift_rate_ = Eigen::Vector3d::Zero();  // z, pitch, roll
   double lift_quiet_s_ = 0.0;
   double lift_drift_s_ = 0.0;
+  double footprint_drift_s_ = 0., footprint_clear_s_ = 0.;
+  bool footprint_drift_ = false;
   double tracking_stall_s_ = 0.;
   bool rejoining_ = false;
   bool replanned_ = false;

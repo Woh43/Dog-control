@@ -224,6 +224,30 @@ TEST(StopTransfer, WeakTripodRedistributesWithinCapsAndConservesNetForce) {
   EXPECT_EQ(limited[8], 63.);
 }
 
+TEST(StopTransfer, AttitudeBrakeClosesRearTrackingGapWithoutInventingSupport) {
+  // 17:09:25: FR/RL are the old diagonal, both return feet miss the 15 mm gate.
+  auto feet = FeetOnPlane(0., 0.);
+  feet.com_xy = std::array<double, 2>{-.12, 0.};
+  feet.height_m[0] += .025;
+  feet.height_m[1] += .023;
+  feet.height_m[2] += .018;
+  for (bool warning : {false, true}) {
+    StanceContactTransfer transfer;
+    transfer.Start(kTrotFrRlMode, std::nullopt, true);
+    for (int i = 0; i < 28; ++i) transfer.Advance(feet, .004, false, false, warning);
+    const auto& out = transfer.output();
+    ASSERT_EQ(out.priority_leg, 2u);
+    ASSERT_TRUE(out.landing_vertical_reference[2]);
+    EXPECT_NEAR(out.landing_vertical_reference[2]->first, -.32 - (warning ? .005 : 0.), 1e-9);
+    EXPECT_NEAR(out.landing_vertical_reference[1]->first, -.32, 1e-9);
+    EXPECT_EQ(out.wbcContactMode(), kTrotFrRlMode);
+    EXPECT_FALSE(out.complete);
+    for (int i = 0; i < 100; ++i) transfer.Advance(feet, .004, false, false, warning);
+    EXPECT_NEAR(out.landing_vertical_reference[2]->first, -.32, 1e-9);
+    EXPECT_FALSE(out.complete);
+  }
+}
+
 TEST(StopTransfer, StalledLandingUsesOnlyBoundedLocalAssistAndNeverGrantsTrust) {
   for (const auto mode : {6u, 9u}) {
     auto feet = FeetOnPlane(0., 0.);
@@ -1251,4 +1275,47 @@ TEST(ParkingReplay, AttitudeWarningRebalancesOnlyExistingSupportBeforeQpDeficit)
   EXPECT_FALSE(transfer.output().complete);
   transfer.Reset();
   EXPECT_FALSE(transfer.output().attitude_rebalance);
+}
+
+TEST(ParkingReplay, RecordedTenMillimeterGapNeedsStableTripodAndIndependentResponse) {
+  using namespace custom_dog_control;
+  for (int fault = 0; fault <= 8; ++fault) {
+    SCOPED_TRACE(fault);
+    StanceContactTransfer transfer;
+    transfer.Start(kTrotFlRrMode, std::nullopt, true);
+    FootVerticalKinematics feet;
+    feet.valid = feet.horizontal_valid = true;
+    feet.horizontal_m = {{{.2,-.15},{.2,.15},{-.2,-.15},{-.2,.15}}};
+    feet.height_m = {fault == 1 ? .023 : .02026, .010, 0., 0.};
+    if (fault == 2) feet.velocity_mps[0] = .045;
+    for (int i = 0; i < 260; ++i) {
+      transfer.Advance(feet, fault == 7 && i % 30 == 0 ? .015 : .004, true, true, fault == 6);
+      const auto& out = transfer.output();
+      const double load = fault == 3 ? 0. : out.load_fraction[0] > .5 ? 24. :
+                          out.probe_fraction[0] >= .05 ? 7.43 : 0.;
+      transfer.ObserveSolution(true, {load,38.,77.,41.}, 148.62, .004,
+          {fault == 8 ? .25 : .083,0.,0.,0.}, {fault != 4,false,false,false},
+          {fault != 5,false,false,false});
+      if (fault || i < 75) ASSERT_EQ(out.load_fraction[0], 0.) << i;
+      if (out.complete) break;
+    }
+    EXPECT_EQ(transfer.output().complete, fault == 0);
+  }
+}
+
+TEST(ParkingReplay, LateralRecoveryUsesDwellAndHysteresis) {
+  custom_dog_control::StanceHeightRecovery recovery;
+  recovery.StartAfterParking(.32, 0., true, false);
+  auto sample = [&](double error, int cycles) {
+    for (int i = 0; i < cycles; ++i) recovery.ObserveCenter(true, 0., .32, 0., .004, error);
+    return recovery.Advance(.004, .32, .1, .2)->lateral_recenter;
+  };
+  EXPECT_FALSE(sample(.04, 30));
+  EXPECT_TRUE(sample(.04, 10));
+  EXPECT_TRUE(sample(.009, 10));
+  EXPECT_FALSE(sample(.004, 1));
+  EXPECT_FALSE(sample(.009, 100));
+  EXPECT_TRUE(sample(-.02, 40));
+  recovery.ObserveCenter(false, 0., .32, 0., .004, -.02);
+  EXPECT_FALSE(sample(-.02, 1));
 }

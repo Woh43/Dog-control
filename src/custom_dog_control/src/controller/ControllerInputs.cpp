@@ -99,6 +99,9 @@ VelocityCommand NmpcWbcController::SelectVelocityCommand(
     selected_velocity_intent_ = {};
   }
   auto target = selected_velocity_intent_;
+  if (park_in_place_ && mode_ == OperatingMode::MPC_TROT && !trot_enabled_) {
+    target = {};  // Explicit stance: brake even if a stick is still held.
+  }
   if (guarded_rearm_ && reverse_motion_guard_.waitingNeutral()) {
     const auto& input = reverse_from_joy_ ? joy.velocity : cmd_vel;
     const double stamp = reverse_from_joy_ ? joy.stamp_seconds : cmd_vel.stamp_seconds;
@@ -110,7 +113,7 @@ VelocityCommand NmpcWbcController::SelectVelocityCommand(
       RCLCPP_INFO(get_node()->get_logger(), "Reverse ready after neutral");
     }
   }
-  if (reverse_motion_guard_.reverseBlocked()) target.vx = std::max(0.0, target.vx);
+  target.vx = reverse_motion_guard_.LimitRequest(target.vx);
   // Bound the combined demand at a foot, using v + omega x r. Pure
   // translation and pure rotation retain their independently configured limits.
   const double translation = std::hypot(target.vx, target.vy);

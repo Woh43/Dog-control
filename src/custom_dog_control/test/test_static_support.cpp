@@ -3,6 +3,8 @@
 #include "custom_dog_control/control/StanceLoadBalance.hpp"
 #include "custom_dog_control/model/StaticSupport.hpp"
 #include "custom_dog_control/nmpc/StopLandingReference.hpp"
+#include "custom_dog_control/nmpc/TouchdownCost.hpp"
+#include <ocs2_oc/synchronized_module/ReferenceManager.h>
 #include <gtest/gtest.h>
 #include <limits>
 #include <ocs2_robotic_tools/common/RotationDerivativesTransforms.h>
@@ -72,8 +74,13 @@ TEST(ParkedLeveling, RecordedStopsLevelWithBoundedJointsAndStationaryFeet) {
     double z;
     std::array<double, kJointCount> joints;
     bool recenter = false;
+    bool lateral = false;
   };
   const Stop stops[] = {
+      // 15:37:12.472, encoder and IMU pose with a left-biased footprint.
+      {{-1.92019, .01040836, .02741459}, .309699,
+       {.211408, .658031, -1.791714, .092693, .695684, -1.568568,
+        .012389, .887068, -1.687570, .153095, .660000, -1.427787}, true, true},
       {{.1555804, -.193215, .12116}, .3285582,
        {-.0115109, .7649916, -1.4704983, .0124197, .4729772, -.9906133,
          .022931, .7309132, -1.7497901, .0291712, .6505486, -1.4899156}},
@@ -114,10 +121,12 @@ TEST(ParkedLeveling, RecordedStopsLevelWithBoundedJointsAndStationaryFeet) {
     const auto anchors = feet(measured);
     Eigen::Vector3d previous_rate = Eigen::Vector3d::Zero();
     Eigen::Vector3d previous_attitude = stop.angles;
-    double maximum_drift = 0., previous_shift_speed = 0.;
+    double maximum_drift = 0., previous_shift_speed = 0., previous_lateral_speed = 0.;
+    StanceHeightReference request{stop.lateral ? .32 : .34, 0., 0., true, stop.recenter};
+    request.lateral_recenter = stop.lateral;
     const Eigen::Vector2d heading(std::cos(stop.angles.x()), std::sin(stop.angles.x()));
     for (int i = 0; i < 1600; ++i) {
-      const auto sample = generator.AdvanceLift({.34, 0., 0., true, stop.recenter},
+      const auto sample = generator.AdvanceLift(request,
           measured, &previous, lower, upper, dt);
       if (!sample && i < 10) continue;  // 40 ms quiet qualification.
       ASSERT_TRUE(sample) << i;
@@ -140,6 +149,13 @@ TEST(ParkedLeveling, RecordedStopsLevelWithBoundedJointsAndStationaryFeet) {
       ASSERT_LE(std::abs(speed), .020001);
       ASSERT_LE(std::abs(speed - previous_shift_speed), .10 * dt + 1e-9);
       previous_shift_speed = speed;
+      const Eigen::Vector2d left(-heading.y(), heading.x());
+      const double lateral_speed = left.dot(sample->rbd.segment<2>(model.nq + 3));
+      ASSERT_LE(std::abs(lateral_speed), .025001);
+      ASSERT_LE(std::abs(lateral_speed - previous_lateral_speed), .10 * dt + 1e-9);
+      ASSERT_LE(std::abs(sample->height.lateral_shift_m), .030001);
+      ASSERT_LE(std::abs(left.dot(sample->rbd.segment<2>(3) - measured.segment<2>(3))), .01001);
+      previous_lateral_speed = lateral_speed;
       ASSERT_LE(std::abs(sample->height.forward_shift_m), .030001);
       ASSERT_LE(heading.dot(sample->rbd.segment<2>(3) - measured.segment<2>(3)), .01001);
       previous = sample->joints;
@@ -157,12 +173,19 @@ TEST(ParkedLeveling, RecordedStopsLevelWithBoundedJointsAndStationaryFeet) {
     }
     EXPECT_NEAR(measured(0), stop.angles(0), 1e-12);
     EXPECT_LT(measured.segment<2>(1).norm(), .001);
-    const double shift = stop.recenter ? .030 : 0.;
-    EXPECT_NEAR(measured(3), .2 + heading.x() * shift, 1e-6);
-    EXPECT_NEAR(measured(4), -.1 + heading.y() * shift, 1e-6);
-    EXPECT_NEAR(measured(5), .34, 1e-4);
+    const Eigen::Vector2d displacement = measured.segment<2>(3) - Eigen::Vector2d(.2, -.1);
+    if (!stop.lateral) EXPECT_NEAR(heading.dot(displacement), stop.recenter ? .030 : 0., 1e-6);
+    const double lateral = Eigen::Vector2d(-heading.y(), heading.x()).dot(displacement);
+    if (stop.lateral) {
+      RecordProperty("lateral_shift_mm", std::to_string(lateral * 1000.));
+      RecordProperty("lateral_drift_mm", std::to_string(maximum_drift * 1000.));
+      EXPECT_GT(lateral, .020);
+    } else {
+      EXPECT_NEAR(lateral, 0., 1e-6);
+    }
+    EXPECT_NEAR(measured(5), request.position_m, 1e-4);
     EXPECT_LT(maximum_drift, .002);
-    if (stop.recenter) {
+    if (stop.recenter && !stop.lateral) {
       generator.ResetLift();
       for (int i = 0; i < 60; ++i) {
         const auto ref = generator.AdvanceLift({.34, 0., 0., true, true},
@@ -296,6 +319,183 @@ TEST(StaticSupport, SymmetricNominalStanceSupportsFourFeet) {
   }
 }
 
+TEST(TouchdownCost, OnlyIncomingFeetAndConsistentHeadingFrameDerivatives) {
+  RobotModel robot(CUSTOM_DOG_CONTROL_CANONICAL_URDF, {});
+  const auto& model = robot.pin.getModel();
+  const ocs2::ModeSchedule schedule({.1, .35, .55, .6, .8}, {15, 9, 6, 15, 9, 15});
+  auto manager = std::make_shared<ocs2::ReferenceManager>(ocs2::TargetTrajectories{}, schedule);
+  auto goals = std::make_shared<TouchdownTargets>();
+  std::array<int, kJointCount> slots;
+  ocs2::vector_t x = ocs2::vector_t::Zero(kCentroidalStateDim);
+  for (std::size_t i = 0; i < kJointCount; ++i) {
+    slots[i] = model.joints[model.getJointId(std::string(kJointNames[i]))].idx_q() - 6;
+    x(12 + slots[i]) = kDefaultNominalJointPositions[i];
+  }
+  StopLandingReference path(robot.pin, slots, true);
+  path.ConfigureRaibert(kDefaultNominalJointPositions, .25);
+  *goals = path.HeadingTargets(Eigen::Vector2d::Zero(), 0., {});
+  const ocs2::PreComputation pre;
+  const ocs2::TargetTrajectories target;
+  TouchdownCost cost(robot.pin, manager, goals, 30.);
+  std::unique_ptr<ocs2::StateCost> clone(cost.clone());
+  EXPECT_FALSE(cost.isActive(.1));  // stance to diagonal is lift-off only
+  EXPECT_FALSE(cost.isActive(.3));
+  EXPECT_FALSE(cost.isActive(.6));
+  EXPECT_FALSE(TouchdownCost(robot.pin, manager, goals, 0.).isActive(.35));
+  EXPECT_THROW(TouchdownCost(robot.pin, manager, goals, -1.), std::invalid_argument);
+  for (double event : {.35, .55, .8}) {
+    ASSERT_TRUE(cost.isActive(event));
+    EXPECT_NEAR(cost.getValue(event, x, target, pre), 0., 1e-12);
+    const auto incoming = ContactFlags(event == .55 ? 9 : 6);
+    for (std::size_t leg = 0; leg < kLegCount; ++leg) {
+      (*goals)[leg].y() += .01;
+      EXPECT_NEAR(clone->getValue(event, x, target, pre), incoming[leg] ? .0015 : 0., 1e-12);
+      (*goals)[leg].y() -= .01;
+    }
+  }
+  *goals = path.HeadingTargets({.24, -.12}, .35, {.30, -.15, .25});
+  x.segment<6>(6) << 1.1, -.7, .32, 1.8, -.13, .07;
+  x(12 + slots[3]) = .1;
+  for (double event : {.35, .55}) {
+    const auto lq = clone->getQuadraticApproximation(event, x, target, pre);
+    EXPECT_NEAR(lq.f, cost.getValue(event, x, target, pre), 1e-12);
+    EXPECT_GT(lq.f, .001);
+    EXPECT_TRUE(lq.dfdx.head(10).isZero());
+    EXPECT_TRUE(lq.dfdxx.isApprox(lq.dfdxx.transpose()));
+    for (int j = 0; j < x.size(); ++j) {
+      constexpr double step = 1e-6;
+      auto plus = x, minus = x;
+      plus(j) += step;
+      minus(j) -= step;
+      const double fd = (cost.getValue(event, plus, target, pre) -
+                         cost.getValue(event, minus, target, pre)) / (2. * step);
+      EXPECT_NEAR(fd, lq.dfdx(j), 1e-7) << j;
+    }
+  }
+}
+
+TEST(ReferenceGeometry, RaibertResetsEachFootToItsOwnNominalInTheLandingHeading) {
+  RobotModel robot(CUSTOM_DOG_CONTROL_CANONICAL_URDF, {});
+  const auto& model = robot.pin.getModel();
+  auto& data = robot.pin.getData();
+  std::array<int, kJointCount> slots;
+  std::array<double, kJointCount> lower, upper;
+  Eigen::VectorXd measured = Eigen::VectorXd::Zero(36);
+  measured(5) = .34;
+  PolicySample p;
+  p.valid = true;
+  measured(3) = p.touchdown_q[0] = .720;
+  measured(4) = p.touchdown_q[1] = -.212;
+  p.touchdown_q[2] = .34;
+  for (std::size_t i = 0; i < kJointCount; ++i) {
+    const int j = model.joints[model.getJointId(std::string(kJointNames[i]))].idx_q();
+    slots[i] = j - 6;
+    lower[i] = model.lowerPositionLimit(j) + .15;
+    upper[i] = model.upperPositionLimit(j) - .15;
+    measured(j) = p.touchdown_q[j] = kDefaultNominalJointPositions[i];
+  }
+  auto foot = [&](const Eigen::VectorXd& rbd, std::size_t leg) -> Eigen::Vector3d {
+    Eigen::VectorXd q = rbd.head(18);
+    q.head<3>() = rbd.segment<3>(3);
+    q.segment<3>(3) = rbd.head<3>();
+    pinocchio::framesForwardKinematics(model, data, q);
+    return data.oMf[model.getFrameId(std::string(kFootFrameNames[leg]))].translation();
+  };
+  StopLandingReference path(robot.pin, slots, true, .030);
+  EXPECT_THROW(path.ConfigureRaibert(kDefaultNominalJointPositions, 0.), std::invalid_argument);
+  path.ConfigureRaibert(kDefaultNominalJointPositions, .25);
+  for (int step = 0; step < 16; ++step) {
+    const double sign = (step / 2) % 2 ? 1. : -1.;
+    const double yaw = (step / 4) % 2 ? 1.5707963267948966 : 0.;
+    measured(0) = p.touchdown_q[3] = yaw;
+    const Eigen::Rotation2Dd heading(yaw);
+    const double rate = step >= 8 ? sign * .15 : 0.;
+    const VelocityCommand command{.5 * rate, -.25 * rate, rate};
+    measured.segment<2>(21) = heading * Eigen::Vector2d(command.vx, command.vy);
+    measured(20) = rate;
+    p.mode = step % 2 ? kTrotFrRlMode : kTrotFlRrMode;
+    p.touchdown_time_s = 1. + (step + 1) * .25;
+    auto biased = measured;
+    for (int i = 0; i < 12; i += 3) biased(6 + slots[i]) = sign * .075;
+    for (double phase : {0., .5, .90, .99}) {
+      SCOPED_TRACE(::testing::Message() << "step=" << step << " phase=" << phase);
+      ++p.sequence;
+      p.observation_time = p.touchdown_time_s - (1. - phase) * .25;
+      // A policy revision moves the predicted hips, never the nominal anchor.
+      for (int i = 0; i < 12; i += 3) p.touchdown_q[6 + slots[i]] = phase == 0. ? .16 : -.16;
+      auto ref = phase == 0. ? biased : measured;
+      const auto original = ref;
+      ASSERT_EQ(path.ShapeSwing(p, biased, lower, upper, ref, {}, true, command), 2u);
+      for (std::size_t leg = 0; leg < kLegCount; ++leg) {
+        const auto pos = foot(ref, leg);
+        const auto before = foot(original, leg);
+        EXPECT_NEAR(pos.z(), before.z(), .0001);
+        if (ContactFlags(p.mode)[leg] || phase == 0.) {
+          EXPECT_LT((pos - before).norm(), 1e-8);
+        } else if (phase >= .90) {
+          const Eigen::Vector2d nominal = foot(measured, leg).head<2>() - measured.segment<2>(3);
+          const Eigen::Vector2d expected = measured.segment<2>(3) +
+              Eigen::Rotation2Dd(.125 * rate) * nominal + .125 * measured.segment<2>(21);
+          EXPECT_LT((pos.head<2>() - expected).norm(), .0001);
+        }
+      }
+    }
+  }
+  // In-place steps remove velocity lead even if horizontal velocity and
+  // yaw rate are nonzero. A mid-swing cancellation cannot move the endpoint.
+  for (auto mode : {kTrotFrRlMode, kTrotFlRrMode}) {
+    path.ResetSwing();
+    p.mode = mode;
+    measured.segment<2>(21) << .10, -.07;
+    measured(20) = .14;
+    for (double phase : {0., .55, .98}) {
+      p.observation_time = p.touchdown_time_s - (1. - phase) * .25;
+      auto ref = measured;
+      StopSwingDescent park;
+      park.nominal_step = phase == 0.;
+      ASSERT_EQ(path.ShapeSwing(p, measured, lower, upper, ref, park), 2u);
+      for (std::size_t i = 0; i < kLegCount; ++i)
+        EXPECT_LT((foot(ref, i) - foot(measured, i)).norm(), .0001);
+    }
+  }
+  // A different nominal hip must move only that foot. The reference
+  // should brake an overspeed and move behind the hip for acceleration.
+  measured(0) = p.touchdown_q[3] = measured(20) = measured(21) = measured(22) = 0.;
+  auto nominal = kDefaultNominalJointPositions;
+  nominal[0] += .03;
+  auto configured = measured;
+  configured(6 + slots[0]) = nominal[0];
+  for (double requested : {-.2, .2}) {
+    path.ConfigureRaibert(nominal, .25);
+    p.mode = kTrotFlRrMode;
+    p.touchdown_time_s = 6.;
+    for (double phase : {0., .50, .99}) {
+      p.observation_time = 5.75 + .25 * phase;
+      auto ref = measured;
+      ASSERT_EQ(path.ShapeSwing(p, measured, lower, upper, ref, {}, false,
+                                VelocityCommand{requested, 0., 0.}), 2u);
+      if (phase < .9) continue;
+      for (int leg : {0, 3}) {
+        const auto expected = foot(configured, leg);
+        EXPECT_NEAR(foot(ref, leg).x(), expected.x() - .035 * requested, .0001);
+        EXPECT_NEAR(foot(ref, leg).y(), expected.y(), .0001);
+      }
+    }
+  }
+  path.ConfigureRaibert(kDefaultNominalJointPositions, .25);
+  // A large requested speed cannot bypass the per-tick policy envelope.
+  measured(21) = 2.;
+  measured(22) = 0.;
+  p.mode = kTrotFlRrMode;
+  p.touchdown_time_s = 7.;
+  for (double phase : {0., .5, .99}) {
+    auto ref = measured;
+    p.observation_time = 6.75 + .25 * phase;
+    ASSERT_EQ(path.ShapeSwing(p, measured, lower, upper, ref), 2u);
+    if (phase > .9) EXPECT_NEAR(foot(ref, 0).x() - foot(measured, 0).x(), .025, .0001);
+  }
+}
+
 TEST(ReferenceGeometry, SmoothSwingPreservesHeightAndSupportAcrossPolicyUpdates) {
   RobotModel robot(CUSTOM_DOG_CONTROL_CANONICAL_URDF, {});
   const auto& model = robot.pin.getModel();
@@ -325,6 +525,32 @@ TEST(ReferenceGeometry, SmoothSwingPreservesHeightAndSupportAcrossPolicyUpdates)
     pinocchio::framesForwardKinematics(model, data, q);
     return data.oMf[model.getFrameId(std::string(kFootFrameNames[leg]))].translation();
   };
+  // Shift all four hips in either direction. Only the swing pair may
+  // respond and the correction must follow the latched lift-off direction.
+  for (double sign : {-1., 1.}) {
+    StopLandingReference corrected(robot.pin, slots, true), original(robot.pin, slots, true);
+    auto biased = measured;
+    auto sample = p;
+    sample.mode = kTrotFlRrMode;
+    sample.touchdown_q[0] = sample.touchdown_q[1] = 0.;
+    for (int i = 0; i < 12; i += 3)
+      biased(6 + slots[i]) = sample.touchdown_q[6 + slots[i]] = sign * .14;
+    for (double phase : {0., .5, .99}) {
+      sample.observation_time = 1. + phase * .14;
+      auto ref = biased, base = biased;
+      ASSERT_EQ(original.ShapeSwing(sample, biased, lower, upper, base), 2u);
+      ASSERT_EQ(corrected.ShapeSwing(sample, biased, lower, upper, ref, {}, true), 2u);
+      for (int leg = 0; leg < 4; ++leg) {
+        const Eigen::Vector3d correction = foot(ref, leg) - foot(base, leg);
+        if (ContactFlags(sample.mode)[leg] || phase == 0.) EXPECT_LT(correction.norm(), 1e-8);
+        else {
+          EXPECT_LT(sign * correction.y(), -.002);
+          EXPECT_LE(std::abs(correction.y()), .0101);
+          EXPECT_NEAR(correction.z(), 0., .0002);
+        }
+      }
+    }
+  }
   // Both diagonals use the same 20 mm rearward nominal footprint. The
   // policy translates by 20 mm in x and 12 mm in y over this synthetic step.
   for (const auto mode : {kTrotFlRrMode, kTrotFrRlMode}) {
@@ -656,4 +882,103 @@ TEST(ParkedLeveling, ExistingAnchorWithRecordedSagReplansOnceAndLimitsLead) {
   EXPECT_LT(sample->height.forward_shift_m, .012);
   EXPECT_GT(sample->rbd(5), low(5));
   EXPECT_LE(sample->rbd(5), low(5) + .0061);
+}
+TEST(ParkedLeveling, HoldsFootprintAcrossSlowSlipAndRecoveryRelease) {
+  RobotModel robot(CUSTOM_DOG_CONTROL_CANONICAL_URDF, {});
+  const auto& model = robot.pin.getModel();
+  std::array<int, kJointCount> slots{};
+  std::array<double, kJointCount> lower{}, upper{};
+  // 17:44:28 through 17:44:33. FL thigh feedback moved while its command was fixed.
+  Eigen::VectorXd first = Eigen::VectorXd::Zero(36), slipped = first;
+  first.head<6>() << .874858, -.024341, .035369, -.050272, 1.968135, .306286;
+  slipped.head<6>() << .862481, -.028685, .048424, -.047308, 1.966283, .306303;
+  const double original[] = {.038410,.852111,-1.758711, .010390,.853929,-1.646570,
+                             .014601,.761054,-1.705564, .029080,.701015,-1.592908};
+  const double displaced[] = {.026990,.843751,-1.751820, .036623,.938413,-1.620822,
+                              .005422,.757903,-1.705488, .020386,.697471,-1.584169};
+  for (std::size_t i = 0; i < kJointCount; ++i) {
+    const int k = model.joints[model.getJointId(std::string(kJointNames[i]))].idx_q();
+    slots[i] = k - 6;
+    lower[i] = model.lowerPositionLimit(k) + .15;
+    upper[i] = model.upperPositionLimit(k) - .15;
+    first(k) = original[i];
+    slipped(k) = displaced[i];
+  }
+  StopLandingReference path(robot.pin, slots);
+  StanceHeightReference request{.32, 0.};
+  request.allow_tracking_replan = true;
+  std::optional<PlantedStanceReference> out;
+  auto tick = [&](const Eigen::VectorXd& feedback) {
+    const auto before = out;
+    out = path.AdvanceLift(request, feedback, before ? &before->joints : nullptr, lower, upper, .004);
+    if (out && before) {
+      for (std::size_t i = 0; i < kJointCount; ++i) {
+        EXPECT_LE(std::abs(before->joints[i].velocity - out->joints[i].velocity), .160001);
+        EXPECT_LE(std::abs(before->joints[i].position - out->joints[i].position), .008001);
+        EXPECT_GE(out->joints[i].position, lower[i]);
+        EXPECT_LE(out->joints[i].position, upper[i]);
+      }
+    }
+  };
+  for (int i = 0; i < 15; ++i) tick(first);
+  ASSERT_FALSE(out);
+  request.parked_four_support = true;
+  for (int i = 0; i < 15; ++i) tick(first);
+  ASSERT_TRUE(out);
+  EXPECT_STREQ(path.lift_status, "footprint_hold");
+  auto translated = first;
+  translated(3) += .075;
+  for (int i = 0; i < 70; ++i) {
+    tick(translated);
+    ASSERT_TRUE(out);
+    EXPECT_FALSE(out->footprint_drift);
+  }
+  bool warned = false;
+  for (int i = 1; i <= 1250; ++i) {
+    tick(first + (i / 1250.) * (slipped - first));
+    ASSERT_TRUE(out) << i << " " << path.lift_status;
+    warned |= std::string(path.lift_status) == "footprint_warning";
+    EXPECT_NEAR(out->joints[4].position, original[4], 1e-8);
+  }
+  EXPECT_TRUE(warned);
+  EXPECT_TRUE(out->footprint_drift);
+  request.anchor_confirmed_support = true;
+  request.recenter = true;
+  request.nominal_support_offset_m = -.10;
+  for (int i = 0; i < 40; ++i) {
+    tick(slipped);
+    ASSERT_TRUE(out);
+    EXPECT_TRUE(out->footprint_drift);
+    EXPECT_DOUBLE_EQ(out->height.forward_shift_m, 0.);
+  }
+  EXPECT_GT(out->rbd(5), first(5));
+  request.anchor_confirmed_support = false;
+  request.recenter = false;
+  auto far = slipped;
+  far(6 + slots[4]) = original[4] + .25;
+  for (int i = 0; i < 180; ++i) {
+    tick(far);
+    ASSERT_TRUE(out) << i << " " << path.lift_status;
+    EXPECT_TRUE(out->footprint_drift);
+    EXPECT_STRNE(path.lift_status, "rejoining");
+  }
+  EXPECT_NEAR(far(6 + slots[4]) - out->joints[4].position, .15, .002);
+  for (int i = 0; i < 49; ++i) {
+    tick(first);
+    ASSERT_TRUE(out);
+    EXPECT_TRUE(out->footprint_drift);
+  }
+  for (int i = 0; i < 250; ++i) tick(first);
+  ASSERT_TRUE(out);
+  EXPECT_FALSE(out->footprint_drift);
+  EXPECT_STREQ(path.lift_status, "footprint_hold");
+  EXPECT_LT(std::abs(out->joints[4].position - original[4]), .06);
+  // A fresh parking episode can capture another footprint.
+  ++request.episode;
+  tick(slipped);
+  EXPECT_FALSE(out);
+  for (int i = 0; i < 15; ++i) tick(slipped);
+  ASSERT_TRUE(out);
+  EXPECT_NEAR(out->joints[4].position, displaced[4], 1e-8);
+  EXPECT_FALSE(out->footprint_drift);
 }

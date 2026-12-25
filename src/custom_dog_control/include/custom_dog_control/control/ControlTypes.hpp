@@ -26,7 +26,7 @@ constexpr std::size_t kTrotFrRlMode = 9U;
 constexpr std::size_t kTrotFlRrMode = 6U;
 // Default contact period; a configured period stays fixed for one lifecycle.
 // Gait changes are applied by the solver's synchronized module.
-constexpr double kTrotPeriodSeconds = 0.40;
+constexpr double kTrotPeriodSeconds = 0.50;
 constexpr double kTrotHalfPeriodSeconds = kTrotPeriodSeconds / 2.0;
 
 // 控制器/硬件数组的唯一顺序：FR、FL、RR、RL，每腿 hip、thigh、calf。

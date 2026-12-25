@@ -329,6 +329,7 @@ void NmpcWbcController::PublishDiagnostics(
           stop_contact.active ? "contact_transfer" :
           estimate_.position.z() < reverse_motion_guard_.recoveryThreshold().value_or(0.) ? "height" :
           !(rear_calf_torque_request_ratio_ < .90) ? "rear_torque" : "quiet_stance"),
+      KeyValue("reverse_restricted", reverse_motion_guard_.restricted() ? "true" : "false"),
       KeyValue("reverse_wait_neutral", reverse_motion_guard_.waitingNeutral() ? "true" : "false"),
       KeyValue("reverse_recovery_target_m", Number(reverse_motion_guard_.recoveryThreshold().value_or(0.))),
       KeyValue("reverse_blocked_s", Number(reverse_motion_guard_.reverseBlocked() ? stamp.seconds()-reverse_block_start_ : 0.)),
@@ -336,11 +337,16 @@ void NmpcWbcController::PublishDiagnostics(
       KeyValue("shaped_swing_legs", std::to_string(wbc.shaped_swing_legs)),
       KeyValue("stance_com_target_m", Number(nominal_support_offset_m_)),
       KeyValue("stance_com_error_m", Number(stance_height_recovery_.centerError())),
+      KeyValue("stance_lateral_error_m", Number(stance_height_recovery_.lateralError())),
+      KeyValue("park_lateral_shift_m", Number(wbc.stance_height_reference ?
+          wbc.stance_height_reference->lateral_shift_m : 0.)),
       KeyValue("park_forward_shift_m", Number(wbc.stance_height_reference ?
           wbc.stance_height_reference->forward_shift_m : 0.)),
       KeyValue("attitude_slowdown", attitude_guard_.active() ? "true" : "false"),
       KeyValue("attitude_stop_requested", attitude_guard_.stopping() ? "true" : "false"),
       KeyValue("tilt_rate_rad_s", Number(estimate.angular_velocity_world.head<2>().norm())),
+      KeyValue("attitude_recovering", attitude_guard_.recovering() ? "true" : "false"),
+      KeyValue("turn_cap_rad_s", Number(motion_height_guard_.turnCap())),
       KeyValue("turn_sag_limited", motion_height_guard_.turnLimited() ? "true" : "false"),
       KeyValue("rear_knee_clearance_est_m", Number(estimate.foot_vertical.rear_knee_clearance_m)),
       KeyValue("stop_priority_leg", stop_contact.priority_leg ?
@@ -378,6 +384,8 @@ void NmpcWbcController::PublishDiagnostics(
                      ? "STOPPING_TROT"
                      : "NONE")),
       KeyValue("policy_mode", std::to_string(policy.mode)),
+      KeyValue("parking_steps_active", parking_steps_.active() ? "true" : "false"),
+      KeyValue("parking_diagonals_started", std::to_string(parking_steps_.count())),
       KeyValue("gait_last_start_cancel_ros_s", last_start_cancel_ros_s_ >= 0.0
           ? std::to_string(last_start_cancel_ros_s_) : "null"),
       KeyValue("gait_pending_dwell_started_ros_s", gait_condition_since_seconds_ >= 0.0
@@ -522,6 +530,7 @@ void NmpcWbcController::PublishDiagnostics(
       KeyValue("stop_contact_speed_error_mps", JsonNumberArray(stop_contact.speed_error_mps)),
       KeyValue("stop_landing_tracking_assist", JsonNumberArray(stop_contact.tracking_assist)),
       KeyValue("stop_attitude_rebalance", stop_contact.attitude_rebalance ? "true" : "false"),
+      KeyValue("stop_tripod_evidence_s", JsonNumberArray(stop_contact.tripod_evidence_s)),
       KeyValue("stop_probe_evidence_s", JsonNumberArray(stop_contact.probe_evidence_s)),
       KeyValue("stop_contact_qualification", JsonNumberArray(stop_contact.qualification)),
       KeyValue("stop_contact_load_fraction", JsonNumberArray(stop_contact.load_fraction)),

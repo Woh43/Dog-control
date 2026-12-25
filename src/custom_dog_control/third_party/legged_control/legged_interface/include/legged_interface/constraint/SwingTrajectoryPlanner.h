@@ -46,6 +46,7 @@ class SwingTrajectoryPlanner {
     scalar_t swingTimeScale = 0.15;  // swing phases shorter than this time will be scaled down in height and velocity
     scalar_t descentEasing = 0.0;  // [0,1], optional for zero-velocity touchdown
     scalar_t softLandingApexPhase = 0.0;  // 0 keeps the original spline, [0.40,0.50] enables soft landing
+    bool slowApproach = false;  // staged braking for the early-apex profile
   };
 
   SwingTrajectoryPlanner(Config config, size_t numFeet);

@@ -299,6 +299,85 @@ class ParkingTransitionTest : public ::testing::Test {
     EXPECT_EQ(out.descent.mode, kStanceMode);
   }
 
+  void BeginParkingSteps() {
+    controller.park_in_place_ = controller.posture_recovery_ = true;
+    controller.TransitionTo(OperatingMode::MPC_TROT, now);
+    controller.trot_enabled_ = true;
+    controller.estimate_.angular_velocity_world.setZero();
+    controller.estimate_.euler_zyx.setZero();
+    policy.mode = kTrotFrRlMode;
+    policy.next_contact_mode = kTrotFlRrMode;
+    controller.last_wbc_trot_diagonal_ = policy.mode;
+    controller.last_submitted_velocity_.vx = .04;
+    Step();
+    EXPECT_FALSE(controller.parking_steps_.active());
+    controller.last_submitted_velocity_ = {};
+    Step();
+    ASSERT_TRUE(controller.parking_steps_.active());
+    EXPECT_EQ(controller.parking_steps_.count(), 0u);
+  }
+
+  void CheckParkingSteps(bool cancel) {
+    BeginParkingSteps();
+    for (int i = 0; i < 45; ++i) Step();
+    policy.mode = kStanceMode;  // overlap is not a new swing
+    Step();
+    EXPECT_EQ(controller.parking_steps_.count(), 0u);
+    policy.mode = kTrotFlRrMode;
+    policy.next_contact_mode = kTrotFrRlMode;
+    ++policy.sequence;
+    for (int i = 0; i < 55; ++i) Step();
+    ASSERT_EQ(controller.gait_transition_, Phase::NONE);  // dwell has elapsed
+    EXPECT_EQ(controller.parking_steps_.count(), 1u);
+    Apply(JoystickModeRequest::NONE);
+    EXPECT_TRUE(controller.stop_contact_transfer_.output().descent.nominal_step);
+    if (cancel) {
+      command.active = true;
+      command.vy = -.16;
+      Step();
+      EXPECT_FALSE(controller.parking_steps_.active());
+      EXPECT_EQ(controller.gait_condition_since_seconds_, -1.);
+      EXPECT_EQ(controller.gait_transition_, Phase::NONE);
+      return;
+    }
+    policy.mode = kTrotFrRlMode;
+    policy.next_contact_mode = kTrotFlRrMode;
+    ++policy.sequence;
+    Step();
+    EXPECT_EQ(controller.parking_steps_.count(), 2u);
+    ASSERT_EQ(controller.gait_transition_, Phase::STOPPING_TROT);
+    Apply(JoystickModeRequest::NONE);
+    EXPECT_TRUE(controller.stop_contact_transfer_.output().descent.nominal_step);
+    policy.mode = policy.next_contact_mode = kStanceMode;
+    ++policy.sequence;
+    auto& transfer = controller.stop_contact_transfer_;
+    for (int i = 0; i < 20; ++i) Step();
+    ASSERT_TRUE(transfer.output().active);
+    ASSERT_EQ(controller.mode_, OperatingMode::MPC_TROT);
+    for (int i = 0; i < 6 && transfer.output().active; ++i) {
+      transfer.ObserveSolution(true, {37.,37.,37.,37.}, 148., dt);
+      Step();
+    }
+    EXPECT_EQ(controller.mode_, OperatingMode::MPC_STANCE);
+    EXPECT_FALSE(controller.parking_steps_.active());
+  }
+
+  void CheckParkingFallback(bool emergency) {
+    BeginParkingSteps();
+    if (emergency) {
+      for (int i = 0; i < 6; ++i)
+        controller.attitude_guard_.Update(.26, 0., 0., true, false, dt);
+      Step();
+    } else {
+      // No phase progression must not strand a zero-speed Trot.
+      for (int i = 0; i < 165; ++i) Step();
+    }
+    EXPECT_EQ(controller.gait_transition_, Phase::STOPPING_TROT);
+    EXPECT_FALSE(controller.stop_contact_transfer_.output().complete);
+    EXPECT_EQ(controller.mode_, OperatingMode::MPC_TROT);
+    if (emergency) EXPECT_FALSE(controller.parking_steps_.active());
+  }
+
   void CheckSupportVerification() {
     controller.posture_recovery_ = true;
     RequestStart();
@@ -408,6 +487,10 @@ class ParkingTransitionTest : public ::testing::Test {
   }
 };
 
+TEST_F(ParkingTransitionTest, TwoNewSwingsThenVerifiedTransfer) { CheckParkingSteps(false); }
+TEST_F(ParkingTransitionTest, NewDemandCancelsCollection) { CheckParkingSteps(true); }
+TEST_F(ParkingTransitionTest, HardBrakeDoesNotWaitForSwings) { CheckParkingFallback(true); }
+TEST_F(ParkingTransitionTest, MissingPhaseOnlyRequestsVerifiedStop) { CheckParkingFallback(false); }
 TEST_F(ParkingTransitionTest, LowStanceDelaysStartAndRevokesPendingRequest) { CheckStanceStart(); }
 TEST_F(ParkingTransitionTest, ManualReturnUsesStartSampleThenReleases) { CheckReturn(false, false); }
 TEST_F(ParkingTransitionTest, EmergencyStopOverridesManualReturn) { CheckReturn(true, false); }

@@ -27,10 +27,12 @@ TRACKED_DIAGNOSTICS = (
     "stance_front_qp_ratio", "stance_support_recovery", "parked_recovery_trial",
     "wbc_parked_load_balanced", "turn_sag_limited", "rear_knee_clearance_est_m", "park_forward_shift_m",
     "stop_priority_leg", "stop_qp_load_ratio", "stop_qp_supported_s", "stop_weak_tripod_s",
+    "stop_tripod_evidence_s", "reverse_restricted", "attitude_recovering", "turn_cap_rad_s",
+    "stance_lateral_error_m", "park_lateral_shift_m",
     "stop_attitude_rebalance", "stop_probe_evidence_s", "reverse_wait_neutral", "reverse_block_reason", "wbc_lift_status", "wbc_unallocated_load_n",
     "wbc_transfer_compute_us", "imu_innovation_rad", "policy_nominal_fz_n","mpc_policy_age_s","mpc_solve_ms","mpc_solve_p99_ms","wbc_solve_ms","wbc_reference_fz_n",
     "gait_last_start_cancel_ros_s","wbc_stance_forward_correction_mps2","wbc_stance_anchor_active","motion_height_stop_requested","wbc_contact_force_ramp_s",
-    "mode", "gait_transition", "gait_last_request", "gait_last_request_ros_s",
+    "mode", "gait_transition", "parking_steps_active", "parking_diagonals_started", "gait_last_request", "gait_last_request_ros_s",
     "gait_last_confirmation_ros_s", "policy_mode", "wbc_support_mode", "wbc_valid",
     "wbc_consecutive_failures", "trot_enabled", "requested_vx_mps", "requested_vy_mps",
     "requested_yaw_rad_s", "governed_vx_mps", "governed_vy_mps", "governed_yaw_rad_s",
@@ -54,6 +56,8 @@ GROUPS = {
     "load_fraction": slice(311, 315),
     "qp_fz": slice(301, 305),
     "desired_fz": slice(305, 309),
+    # Centroidal state starts at 50. Joint slots follow Pinocchio model order.
+    "policy_q_model": slice(62, 74),
 }
 TRACE_HEAD = dict(time_s=0, mode=1, policy_mode=2, policy_sequence=3, valid=13,
                   transfer_active=310, wbc_support=315, estimated_z_m=9)

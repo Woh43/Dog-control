@@ -1,5 +1,6 @@
 #include "custom_dog_control/nmpc/NmpcBackend.hpp"
 #include "custom_dog_control/nmpc/ModelCache.hpp"
+#include "custom_dog_control/nmpc/TouchdownCost.hpp"
 #include "custom_dog_control/nmpc/StopLandingReference.hpp"
 #include "custom_dog_control/diagnostics/PolicyReferenceTrace.hpp"
 #include "custom_dog_control/diagnostics/CycleTrace.hpp"
@@ -100,6 +101,11 @@ std::optional<ContactForces> BalancePlantedFrontLoad(
 // before setupOptimalControlProblem can load any generated model libraries.
 class ModelCachedLeggedInterface final : public legged::LeggedInterface {
  public:
+  void addTouchdownCost(const std::shared_ptr<const TouchdownTargets>& targets, double weight) {
+    problemPtr_->preJumpCostPtr->add("nominalTouchdown",
+        std::make_unique<TouchdownCost>(getPinocchioInterface(), getReferenceManagerPtr(), targets, weight));
+  }
+
   ModelCachedLeggedInterface(const std::string& task_file,
                             const std::string& urdf_file,
                             const std::string& reference_file,
@@ -297,6 +303,20 @@ class NmpcBackend::Impl {
           interface->getPinocchioInterface(), model_joint_slots,
           interface->getSwitchedModelReferenceManagerPtr()->getSwingTrajectoryPlanner()->softLandingEnabled(),
           config.rear_touchdown_backshift_m);
+      if (!std::isfinite(config.nmpc_touchdown_weight) || config.nmpc_touchdown_weight < 0.)
+        throw std::invalid_argument("nmpc_touchdown_weight must be nonnegative and finite");
+      solve_touchdown.reset();
+      if (config.raibert_foot_placement) {
+        if (!config.smooth_swing_xy)
+          throw std::invalid_argument("raibert_foot_placement requires smooth_swing_xy");
+        stop_landing_reference->ConfigureRaibert(config.nominal_joint_positions,
+            .5 * config.trot_period_s + config.trot_double_support_s);
+        if (config.nmpc_touchdown_weight > 0.) {
+          pending_touchdown = stop_landing_reference->HeadingTargets(Eigen::Vector2d::Zero(), 0., {});
+          solve_touchdown = std::make_shared<TouchdownTargets>(pending_touchdown);
+          interface->addTouchdownCost(solve_touchdown, config.nmpc_touchdown_weight);
+        }
+      }
       stop_support_model = std::make_unique<ocs2::PinocchioInterface>(
           interface->getPinocchioInterface());
 
@@ -459,6 +479,8 @@ class NmpcBackend::Impl {
             // Capture the epoch together with its target. Otherwise a reset
             // can make an old solve consume the new epoch's only first target.
             epoch = requested_epoch.load(std::memory_order_acquire);
+            // No SQP workers are reading the snapshot between advanceMpc calls.
+            if (solve_touchdown) *solve_touchdown = pending_touchdown;
             if (pending_target && (!failed_epoch || *failed_epoch != epoch)) {
               target.emplace(std::move(*pending_target));
               pending_target.reset();
@@ -549,6 +571,7 @@ class NmpcBackend::Impl {
     has_yaw = false;
     target_reference_initialized = false;
     yaw_command_was_active = false;
+    swing_command = {};
     target_cross_track_error_m = 0.0;
     pending_target.reset();
   }
@@ -624,6 +647,15 @@ class NmpcBackend::Impl {
           joints.velocity[i];
     }
 
+    if (solve_touchdown) {
+      heading_speed = Eigen::Rotation2Dd(-estimate.euler_zyx(0)) * estimate.velocity_world.head<2>();
+      yaw_rate = estimate.angular_velocity_world.z();
+      // The command may be held for 50 ms or during braking. Refresh the
+      // measured lead without blocking the motor loop or moving the pose anchor.
+      std::unique_lock<std::mutex> lock(target_mutex, std::try_to_lock);
+      if (lock.owns_lock())
+        pending_touchdown = stop_landing_reference->HeadingTargets(heading_speed, yaw_rate, swing_command);
+    }
     observation.time = observation_time;
     observation.state =
         rbd_conversions->computeCentroidalStateFromRbdModel(measured);
@@ -703,11 +735,14 @@ class NmpcBackend::Impl {
     // A caller entering a stop requests reanchor_position to capture actual
     // XY. With no such request, stationary updates retain the existing anchor.
     yaw_command_was_active = yaw_command_active;
+    swing_command = command;
     target_heading_update_time = observation.time;
     auto target = TargetFromCommand(command);
     {
       std::lock_guard<std::mutex> lock(target_mutex);
       pending_target = std::move(target);
+      if (solve_touchdown)
+        pending_touchdown = stop_landing_reference->HeadingTargets(heading_speed, yaw_rate, command);
     }
   }
 
@@ -1069,13 +1104,21 @@ class NmpcBackend::Impl {
           std::none_of(projected_joint.begin(), projected_joint.end(), [](bool x) { return x; })) {
         auto reference = rbd_conversions->computeRbdStateFromCentroidalModel(desired_state, desired_input);
         output.shaped_swing_legs = stop_landing_reference->ShapeSwing(
-            policy, measured_rbd_state, position_lower, position_upper, reference, stop_contact.descent);
-        const bool handoff = config.rear_touchdown_backshift_m > 0. && config.smooth_swing_xy &&
+            policy, measured_rbd_state, position_lower, position_upper, reference, stop_contact.descent,
+            config.smooth_swing_xy && std::abs(swing_command.vx) >= .10 &&
+                std::abs(swing_command.vy) <= .03 && std::abs(swing_command.yaw) <= .12,
+            swing_command);
+        const bool handoff = (config.raibert_foot_placement || config.rear_touchdown_backshift_m > 0.) &&
+            config.smooth_swing_xy &&
             rear_touchdown_handoff.BeginTick(wbc_mode, output.shaped_swing_legs == 2,
                                               period_seconds) && previous_wbc_reference_valid;
         if (handoff) {
-          for (std::size_t j = 0; j < kJointsPerLeg; ++j) {
-            const auto i = kJointsPerLeg * rear_touchdown_handoff.leg() + j;
+          // Both corrected feet need a continuous return to the moving stance policy.
+          const auto joints = (config.raibert_foot_placement ? 2 : 1) * kJointsPerLeg;
+          for (std::size_t j = 0; j < joints; ++j) {
+            const auto rear = rear_touchdown_handoff.leg();
+            const auto leg = j < kJointsPerLeg ? rear : kLegCount - 1 - rear;
+            const auto i = kJointsPerLeg * leg + j % kJointsPerLeg;
             const auto index = 6 + model_joint_slots[i];
             const auto next = rear_touchdown_handoff.Blend(j, previous_wbc_reference[i],
                 {reference(index), reference(18 + index)}, position_lower[i], position_upper[i],
@@ -1100,7 +1143,8 @@ class NmpcBackend::Impl {
         if (projected_joint[i]) acceleration_limits[i] = 0.0;
       }
       std::optional<PlantedStanceReference> planted;
-      if (stable_stance && !stop_contact.active && recovery && recovery->anchor_confirmed_support) {
+      if (stable_stance && !stop_contact.active && recovery &&
+          (recovery->anchor_confirmed_support || recovery->parked_four_support)) {
         planted = stop_landing_reference->AdvanceLift(
             *recovery, measured_rbd_state,
             previous_wbc_reference_valid ? &previous_wbc_reference : nullptr,
@@ -1149,9 +1193,9 @@ class NmpcBackend::Impl {
       const bool trial = parked_anchor && recovery->parked_recovery_trial;
       wbc->setStanceHeightReference(vertical_reference, extra_height_acceleration, trial);
       output.stance_forward_correction_mps2 =
-          stable_stance && !stop_contact.active && (!planted || parked_anchor) && wbc_mode == kStanceMode
+          stable_stance && !stop_contact.active && (!planted || (parked_anchor && !planted->footprint_drift)) && wbc_mode == kStanceMode
               ? stance_forward_correction_mps2 : 0.;
-      if (parked_anchor && wbc_mode == kStanceMode && planted->forward_acceleration > 0.) {
+      if (parked_anchor && !planted->footprint_drift && wbc_mode == kStanceMode && planted->forward_acceleration > 0.) {
         // Both terms correct retreat. Do not add two position loops.
         output.stance_forward_correction_mps2 =
             std::max(output.stance_forward_correction_mps2, planted->forward_acceleration);
@@ -1747,7 +1791,11 @@ class NmpcBackend::Impl {
   mutable std::mutex error_mutex;
   std::string last_error;
 
-  std::unique_ptr<legged::LeggedInterface> interface;
+  Eigen::Vector2d heading_speed = Eigen::Vector2d::Zero();
+  double yaw_rate = 0.;
+  TouchdownTargets pending_touchdown;  // paired with pending_target under target_mutex
+  std::shared_ptr<TouchdownTargets> solve_touchdown;
+  std::unique_ptr<ModelCachedLeggedInterface> interface;
   std::unique_ptr<ocs2::SqpMpc> mpc;
   std::unique_ptr<ocs2::MPC_MRT_Interface> mrt;
   std::shared_ptr<GaitCommandModule> gait_module;
@@ -1784,6 +1832,7 @@ class NmpcBackend::Impl {
   double previous_yaw = 0.0;
   bool target_reference_initialized = false;
   bool yaw_command_was_active = false;
+  VelocityCommand swing_command{};
   double target_cross_track_error_m = 0.0;
   Eigen::Vector2d target_position_world = Eigen::Vector2d::Zero();
   double target_heading_yaw = 0.0;

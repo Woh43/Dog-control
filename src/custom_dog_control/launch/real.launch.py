@@ -115,6 +115,21 @@ def _configure_controllers(context, common_file, real_file, canonical_urdf):
     parameters['urdf_file'] = canonical_urdf
     parameters['hardware_mode'] = 'real'
     parameters['use_sim_ground_truth'] = False
+    placement = LaunchConfiguration('raibert_foot_placement', default='').perform(context).lower()
+    if placement:
+        if placement not in ('true', 'false'):
+            raise ValueError('raibert_foot_placement must be true or false')
+        parameters['raibert_foot_placement'] = placement == 'true'
+    weight = LaunchConfiguration('nmpc_touchdown_weight', default='').perform(context).strip()
+    if weight:
+        value = float(weight)
+        if not math.isfinite(value) or value < 0.:
+            raise ValueError('nmpc_touchdown_weight must be finite and nonnegative')
+        if value > 0. and not parameters.get('raibert_foot_placement', False):
+            raise ValueError('nmpc_touchdown_weight requires raibert_foot_placement')
+        parameters['nmpc_touchdown_weight'] = value
+    if not parameters.get('raibert_foot_placement', False):
+        parameters['nmpc_touchdown_weight'] = 0.
     stop_recovery = LaunchConfiguration('trot_stop_recovery', default='false').perform(context).lower()
     if stop_recovery not in ('true', 'false'):
         raise ValueError('trot_stop_recovery must be true or false')
@@ -149,6 +164,8 @@ def _configure_controllers(context, common_file, real_file, canonical_urdf):
         f'WBC failure cycles {previous_failures} -> '
         f'{parameters["max_consecutive_wbc_failures"]}; '
         f'NMPC {mpc_hz:g} Hz; policy age limit {2.0 / mpc_hz:g} s; '
+        f'Raibert placement {parameters.get("raibert_foot_placement", False)}; '
+        f'NMPC touchdown weight {parameters.get("nmpc_touchdown_weight", 0.):g}; '
         + ('candidate, requires standing validation; ' if manager['update_rate'] != previous_hz else '')
         + f'parameters saved to {snapshot}')
     return [LogInfo(msg=timing_message),
@@ -344,6 +361,11 @@ def generate_launch_description():
         DeclareLaunchArgument('control_profile', default_value='baseline',
                               choices=['baseline', 'load_transfer', 'wbc_smooth', 'compliant', 'optimized']),
         DeclareLaunchArgument('task_file', default_value=''),
+        DeclareLaunchArgument('nmpc_touchdown_weight', default_value='',
+                              description='NMPC touchdown lateral weight. Fore-aft uses half. Zero disables.'),
+        DeclareLaunchArgument(
+            'raibert_foot_placement', default_value='', choices=['', 'true', 'false'],
+            description='Override nominal-relative swing placement. Empty inherits the merged hardware configuration'),
         DeclareLaunchArgument(
             'trot_stop_recovery', default_value='false',
             description='Enable early descent, verified contact transfer, load balancing and height recovery at stop'),

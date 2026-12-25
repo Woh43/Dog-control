@@ -33,6 +33,8 @@ TEST(RearTouchdownHandoff, OnlyIncomingRearLegRejoinsMovingPolicyOverFortyMillis
       EXPECT_EQ(handoff.leg(), mode == kTrotFrRlMode ? 2u : 3u);
       const double target = .5 + .5 * tick * dt;
       const auto command = handoff.Blend(0, joint, {target, .5}, -.8, .8, 6.);
+      const auto front = handoff.Blend(3, {-.4, -.5}, {-target, -.5}, -.8, .8, 6.);
+      EXPECT_NEAR(command.position, -front.position, 1e-10);
       EXPECT_GT(command.position, joint.position);
       EXPECT_LT(command.position, target);
       EXPECT_LE(command.velocity, 6.);

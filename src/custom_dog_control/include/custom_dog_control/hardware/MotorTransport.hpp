@@ -23,6 +23,10 @@ inline std::int64_t NowNs() noexcept {
 constexpr std::int64_t kResponseNs = 2'000'000;
 constexpr std::int64_t kExtraNs = 600'000;
 constexpr std::int64_t kRoundNs = 3'250'000;
+// Acceptance limits for an already readable last reply. These limits
+// must never be used to extend ppoll or to schedule another transmission.
+constexpr std::int64_t kQueuedPacketNs = 3'100'000;
+constexpr std::int64_t kQueuedRoundNs = 3'500'000;
 constexpr unsigned kCleanRounds = 25;
 
 enum class Result : std::uint8_t {
@@ -92,6 +96,58 @@ inline int Queued(int fd) {
 }
 inline std::uint8_t Count(int n) {
   return n < 0 ? 255 : static_cast<std::uint8_t>(std::min(n, 254));
+}
+
+inline bool IsQueuedTail(const Attempt& first, int joint) {
+  return joint == 2 && first.result == Result::Late && first.poll_result > 0 &&
+      first.bytes == 0 && first.queued == 16;
+}
+
+inline std::int64_t QueuedDeadline(const Attempt& first, std::int64_t round_deadline) {
+  return std::min(first.start_ns + kQueuedPacketNs, round_deadline + (kQueuedRoundNs - kRoundNs));
+}
+
+// fd is the exclusive nonblocking port. No polling, sleeping, resending
+// or accumulating fragments. A late wake does not establish frame validity.
+inline Attempt ReadReadyFrame(int fd, std::uint8_t* rx, std::int64_t deadline) {
+  Attempt a;
+  a.start_ns = a.wake_ns = NowNs();
+  if (a.start_ns >= deadline) {
+    a.result = Result::Budget;
+    return a;
+  }
+  const int queued = Queued(fd);
+  a.queued = Count(queued);
+  if (queued != 16) {
+    a.result = queued < 0 ? Result::ReadError : queued > 16 ? Result::Excess : Result::Partial;
+    return a;
+  }
+  const auto n = ::read(fd, rx, 16);
+  a.bytes = n > 0 ? static_cast<std::uint8_t>(n) : 0;
+  const int remaining = Queued(fd);
+  a.wake_ns = NowNs();
+  if (n < 0 || remaining < 0) a.result = Result::ReadError;
+  else if (n != 16) a.result = Result::Partial;
+  else if (remaining) a.result = Result::Excess;
+  else a.result = a.wake_ns <= deadline ? Result::Complete : Result::Budget;
+  return a;
+}
+
+// After joining all workers, only rounds recovered exclusively by
+// immediate final-frame reads qualify for the separate completion bound.
+inline bool RecoveryInBudget(std::int64_t checked, std::int64_t round_deadline,
+                             const std::array<Status, 12>& events,
+                             const std::array<bool, 4>& ready_tail) {
+  if (checked <= round_deadline) return true;
+  if (checked - round_deadline > kQueuedRoundNs - kRoundNs) return false;
+  bool drained = false;
+  for (std::size_t i = 0; i < events.size(); ++i) {
+    if (events[i].event == Event::None) continue;
+    if (events[i].event != Event::LateRecovered || i % 3 != 2 || !ready_tail[i / 3])
+      return false;
+    drained = true;
+  }
+  return drained;
 }
 
 // Read only this transaction. Do not splice partial replies across retries.

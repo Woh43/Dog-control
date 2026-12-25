@@ -53,9 +53,9 @@ nmpc_wbc_controller:
     mpc_solver_threads: 2
     # SQP 支撑足摩擦锥松弛障碍代价，mu 和 delta 从所选 task.info 读取。
     mpc_use_friction_cone_cost: true
-    # 完整对角 Trot 周期，单位 s。默认每腿支撑 0.20 s、摆动 0.20 s。
+    # 完整对角 Trot 周期，单位 s。默认每腿支撑 0.25 s、摆动 0.25 s。
     # 实际步态由后端按此参数生成；config/nmpc/gait.info 不控制当前速度链路的周期。
-    trot_period_s: 0.40
+    trot_period_s: 0.50
     # 无四足重叠时新对角须直接承重。仅有重叠的试验配置启用新支撑力斜坡。
     trot_double_support_s: 0.0
     wbc_contact_force_ramp_s: 0.0
@@ -76,6 +76,8 @@ nmpc_wbc_controller:
     trot_entry_dwell_s: 0.15
     # 满足停车条件后需持续的时间，单位 s；随后还须等新策略确认四足支撑，才退出 Trot。
     trot_exit_dwell_s: 0.30
+    # 同时启用 Raibert、停车交接和承重验证时，普通停车用两组零速摆动收脚。
+    park_in_place: true
     # 启停使用绝对速度门槛，平移按单轴 m/s，偏航按 rad/s。两组门槛均要求退出值小于进入值。
     trot_entry_speed_m_s: 0.02
     trot_exit_speed_m_s: 0.01
@@ -165,7 +167,11 @@ nmpc_wbc_controller:
     wbc_swing_calf_brake: false
     # 在抬腿和计划落地之间平滑水平参考，保留 NMPC 的垂直轨迹。
     smooth_swing_xy: true
-    # 后腿摆动落点沿预计触地航向后移，单位 m。0 恢复原落点，不改变静站和前腿。
+    # 按名义足位和运动状态生成落点。开启时不叠加旧的后移和直行纠偏。
+    raibert_foot_placement: false
+    # NMPC 触地事件的横向位置权重，纵向为一半。仅配合 Raibert，0 关闭。
+    nmpc_touchdown_weight: 0.0
+    # 仅旧路径生效。后腿落点沿预计触地航向后移，单位 m。
     rear_touchdown_backshift_m: 0.030
     # 起身交接完成和停车四足确认后，静稳时跟踪前后重心偏差。
     stance_recenter: true
@@ -200,7 +206,7 @@ nmpc_wbc_controller:
     joystick_min_reverse_m_s: 0.20
     velocity_limit_x_reverse: 1.0
     # 指令机身左右速度绝对值上限，单位 m/s；REP-103 规定 y 正方向向左。
-    velocity_limit_y: 0.6
+    velocity_limit_y: 0.3
     # 指令偏航角速度绝对值上限，单位 rad/s；它们限制命令，不等于实测超速保护阈值。
     velocity_limit_yaw: 3.0
     # 对 vx、vy 分别限制的指令变化率，单位 m/s²；超时停车同样经过此斜坡。

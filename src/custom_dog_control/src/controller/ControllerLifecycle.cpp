@@ -80,6 +80,8 @@ controller_interface::CallbackReturn NmpcWbcController::on_init() {
     auto_declare<bool>("parked_recovery_trial", false);
     auto_declare<bool>("stance_recenter", false);
     auto_declare<bool>("smooth_swing_xy", false);
+    auto_declare<bool>("raibert_foot_placement", false);
+    auto_declare<double>("nmpc_touchdown_weight", 0.);
     auto_declare<double>("rear_touchdown_backshift_m", 0.0);
     auto_declare<double>("imu_innovation_limit_deg_s", 0.0);
     auto_declare<bool>("wbc_anticipate_trot_height", false);
@@ -146,6 +148,7 @@ controller_interface::CallbackReturn NmpcWbcController::on_init() {
     auto_declare<double>("stance_reanchor_distance_m", 1.0);
     auto_declare<double>("trot_entry_dwell_s", 0.15);
     auto_declare<double>("trot_exit_dwell_s", 0.30);
+    auto_declare<bool>("park_in_place", true);
     const TrotCommandThresholds default_trot_thresholds;
     auto_declare<double>("trot_entry_speed_m_s", default_trot_thresholds.entry_speed_m_s);
     auto_declare<double>("trot_exit_speed_m_s", default_trot_thresholds.exit_speed_m_s);
@@ -472,6 +475,11 @@ controller_interface::CallbackReturn NmpcWbcController::on_configure(
         node->get_parameter("wbc_joint_velocity_acceleration_limit").as_double();
     stance_recenter_ = node->get_parameter("stance_recenter").as_bool();
     backend_config.smooth_swing_xy = node->get_parameter("smooth_swing_xy").as_bool();
+    backend_config.raibert_foot_placement = node->get_parameter("raibert_foot_placement").as_bool();
+    park_in_place_ = node->get_parameter("park_in_place").as_bool() &&
+        backend_config.raibert_foot_placement && stop_contact_transfer_enabled_ && posture_recovery_;
+    parking_period_s_ = backend_config.trot_period_s;
+    backend_config.nmpc_touchdown_weight = node->get_parameter("nmpc_touchdown_weight").as_double();
     backend_config.rear_touchdown_backshift_m = node->get_parameter("rear_touchdown_backshift_m").as_double();
     backend_config.stance_reference_smoothing =
         node->get_parameter("wbc_stance_reference_smoothing").as_bool();
@@ -702,6 +710,7 @@ controller_interface::CallbackReturn NmpcWbcController::on_activate(
   gait_request_policy_sequence_ = 0;
   trot_enabled_ = false;
   gait_transition_ = GaitTransition::NONE;
+  parking_steps_.Reset();
   last_wbc_trot_diagonal_ = kStanceMode;
   stop_contact_transfer_.Reset();
   stop_ground_plane_.Reset();

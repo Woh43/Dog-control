@@ -38,6 +38,8 @@ struct NmpcBackendConfig {
   double trot_feedforward_transition_s = 0.0;
   bool stance_reference_smoothing = false;
   bool smooth_swing_xy = false;
+  bool raibert_foot_placement = false;
+  double nmpc_touchdown_weight = 0.;
   double rear_touchdown_backshift_m = 0.;
   bool limit_trot_contact_reference = false;
   bool redistribute_trot_load = false;

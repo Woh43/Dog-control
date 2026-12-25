@@ -104,15 +104,15 @@ TEST(ControlContract, JointAndFootOrderIsFixed) {
   EXPECT_EQ(kFootFrameNames[3], "RL_foot");
 }
 
-TEST(ControlContract, DefaultTrotAlternatesEqualDiagonalsEveryTwoHundredMilliseconds) {
-  EXPECT_DOUBLE_EQ(kTrotHalfPeriodSeconds, 0.20);
+TEST(ControlContract, DefaultTrotAlternatesEqualDiagonalsEveryQuarterSecond) {
+  EXPECT_DOUBLE_EQ(kTrotHalfPeriodSeconds, 0.25);
   EXPECT_EQ(TrotModeAtTime(0.00), kTrotFrRlMode);
-  EXPECT_EQ(TrotModeAtTime(0.199), kTrotFrRlMode);
-  EXPECT_EQ(TrotModeAtTime(0.200), kTrotFlRrMode);
-  EXPECT_EQ(TrotModeAtTime(0.399), kTrotFlRrMode);
-  EXPECT_EQ(TrotModeAtTime(0.400), kTrotFrRlMode);
+  EXPECT_EQ(TrotModeAtTime(0.249), kTrotFrRlMode);
+  EXPECT_EQ(TrotModeAtTime(0.250), kTrotFlRrMode);
+  EXPECT_EQ(TrotModeAtTime(0.499), kTrotFlRrMode);
+  EXPECT_EQ(TrotModeAtTime(0.500), kTrotFrRlMode);
   const auto schedule = MakeTrotContactSchedule(kTrotPeriodSeconds, 0., kTrotFrRlMode);
-  EXPECT_EQ(schedule.times, (std::vector<double>{0., .2, .4}));
+  EXPECT_EQ(schedule.times, (std::vector<double>{0., .25, .5}));
   EXPECT_EQ(schedule.modes, (std::vector<std::size_t>{kTrotFrRlMode, kTrotFlRrMode}));
 
   EXPECT_EQ(ContactFlags(kTrotFrRlMode),
@@ -122,11 +122,11 @@ TEST(ControlContract, DefaultTrotAlternatesEqualDiagonalsEveryTwoHundredMillisec
 }
 
 TEST(ControlContract, ConfiguredTrotPeriodPreservesDiagonalOrderAndWraparound) {
-  EXPECT_EQ(TrotModeAtTime(0.249, 0.5), kTrotFrRlMode);
-  EXPECT_EQ(TrotModeAtTime(0.250, 0.5), kTrotFlRrMode);
-  EXPECT_EQ(TrotModeAtTime(0.499, 0.5), kTrotFlRrMode);
-  EXPECT_EQ(TrotModeAtTime(0.500, 0.5), kTrotFrRlMode);
-  EXPECT_EQ(TrotModeAtTime(-0.001, 0.5), kTrotFlRrMode);
+  EXPECT_EQ(TrotModeAtTime(0.199, 0.4), kTrotFrRlMode);
+  EXPECT_EQ(TrotModeAtTime(0.200, 0.4), kTrotFlRrMode);
+  EXPECT_EQ(TrotModeAtTime(0.399, 0.4), kTrotFlRrMode);
+  EXPECT_EQ(TrotModeAtTime(0.400, 0.4), kTrotFrRlMode);
+  EXPECT_EQ(TrotModeAtTime(-0.001, 0.4), kTrotFlRrMode);
   EXPECT_THROW(TrotModeAtTime(0.0, 0.0), std::invalid_argument);
   EXPECT_THROW(TrotModeAtTime(0.0, -0.5), std::invalid_argument);
   EXPECT_THROW(TrotModeAtTime(0.0, std::numeric_limits<double>::infinity()),
@@ -855,4 +855,63 @@ TEST(AttitudeTransfer, RebalancesBeforeTheWalkingBrakeAndKeepsMonitoringTheStop)
   for (int i = 0; i < 6; ++i) guard.Update(.25, 0., 0., true, false, .004);
   EXPECT_TRUE(guard.stopping());
   EXPECT_TRUE(guard.rebalanceTransfer(.01, .01, .1));
+}
+
+TEST(GuardRecovery, AttitudeWarningCanRecoverWithoutRestoringAStaleOrReversedRequest) {
+  custom_dog_control::MotionAttitudeGuard guard;
+  for (int i = 0; i < 6; ++i) guard.Update(.15, 0., .2, true, false, .004);
+  ASSERT_TRUE(guard.active());
+  EXPECT_DOUBLE_EQ(guard.LimitedAxis(.09, 1.55, .4, 1., .60, .004, true), .09);
+  for (int i = 0; i < 20; ++i) guard.Update(.05, 0., .8, true, false, .004);
+  ASSERT_TRUE(guard.recovering());
+  double speed = .09;
+  for (int i = 0; i < 400; ++i) {
+    const double next = guard.LimitedAxis(speed, 1.55, .4, 1., .60, .004, true);
+    ASSERT_LE(next - speed, .001601);
+    speed = next;
+  }
+  EXPECT_DOUBLE_EQ(speed, .60);
+  EXPECT_DOUBLE_EQ(guard.LimitedAxis(.09, 1., .4, 1., .60, .004, false), .09);
+  EXPECT_LT(guard.LimitedAxis(.09, -1., .4, 1., .60, .004, true), .09);
+  for (int i = 0; i < 5; ++i) guard.Update(.25, 0., .2, true, false, .004);
+  EXPECT_FALSE(guard.recovering());
+  EXPECT_LT(guard.LimitedAxis(.09, 1., .4, 1., .60, .004, true), .09);
+}
+
+TEST(GuardRecovery, ReverseCreepRequiresSustainedSupportAndRetainsTheOriginalBrakeHeight) {
+  custom_dog_control::ReverseMotionGuard guard;
+  guard.ObserveStance(.320, .3, true, .004, .32);
+  for (int i = 0; i < 16; ++i) guard.Update(.302, true, -.2, -.2, .3, .004);
+  ASSERT_TRUE(guard.braking());
+  guard.FinishStop();
+  for (int i = 0; i < 100; ++i) guard.ObserveStance(.312, .3, true, .004, .32, false);
+  EXPECT_DOUBLE_EQ(guard.LimitRequest(-1.), 0.);
+  for (int i = 0; i < 59; ++i) guard.ObserveStance(.312, .3, true, .004, .32, true);
+  EXPECT_TRUE(guard.reverseBlocked());
+  guard.ObserveStance(.312, .3, true, .004, .32, true);
+  ASSERT_TRUE(guard.restricted());
+  EXPECT_DOUBLE_EQ(guard.LimitRequest(-1.), -.20);
+  EXPECT_DOUBLE_EQ(guard.LimitRequest(.7), .7);
+  EXPECT_DOUBLE_EQ(*guard.recoveryThreshold(), .315);
+  auto full = guard;
+  for (int i = 0; i < 20; ++i) full.ObserveStance(.316, .3, true, .004, .32, true);
+  EXPECT_DOUBLE_EQ(full.LimitRequest(-1.), -1.);
+  for (int i = 0; i < 16; ++i) guard.Update(.309, true, -.2, -.2, .3, .004);
+  EXPECT_TRUE(guard.braking());
+}
+
+TEST(GuardRecovery, TurningCapTracksTheWorstMarginInBothDirections) {
+  custom_dog_control::MotionHeightGuard guard;
+  auto limit = [&](double z, double knee) {
+    double result = 0.;
+    for (int i = 0; i < 250; ++i) {
+      guard.ObserveTurn(1., z, .06, knee, true, .004, .32);
+      result = guard.LimitTurn(-3., 2., .004);
+    }
+    return -result;
+  };
+  EXPECT_NEAR(limit(.295, .11), .4, 1e-6);
+  EXPECT_NEAR(limit(.305, .11), .8, 1e-6);
+  EXPECT_GT(limit(.312, .11), .8);
+  EXPECT_NEAR(limit(.312, .08), .4, 1e-6);
 }

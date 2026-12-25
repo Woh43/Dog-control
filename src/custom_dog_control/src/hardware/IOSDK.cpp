@@ -582,8 +582,20 @@ bool IOSDK::ExchangeMotor(int leg, int joint, bool internal_alignment_frame) {
     // deadline again, repeat a partial write or replay a previous-cycle command.
     const auto finish_by = std::min(deadline + motor_io::kExtraNs,
         recovery_deadline_ns_ - (2 - joint) * 300'000);
-    if (missed && recovery_allowed_ && !internal_alignment_frame &&
-        !current_cycle_failures_.load() && motor_io::NowNs() < finish_by) {
+    const bool can_recover = missed && recovery_allowed_ && !internal_alignment_frame &&
+        !current_cycle_failures_.load();
+    if (can_recover && motor_io::IsQueuedTail(first, joint)) {
+        // A stalled host can wake all four calf workers at once. Only
+        // consume bytes already queued for this transaction. The normal
+        // SDK decoder and the post-join deadline still gate the whole round.
+        const auto deadline_ns = motor_io::QueuedDeadline(first, recovery_deadline_ns_);
+        if (motor_io::NowNs() < deadline_ns) {
+            recovery_used_.store(true);
+            ready_tail_[leg] = true;
+            exchange.drained = true;
+            exchange.second = motor_io::ReadReadyFrame(fd, rx, deadline_ns);
+        }
+    } else if (can_recover && motor_io::NowNs() < finish_by) {
         const int queued = motor_io::Queued(fd);
         const auto now = motor_io::NowNs();
         const auto action = motor_io::RecoveryAction(first, queued, finish_by - now, resend_claimed_);
@@ -791,6 +803,7 @@ void IOSDK::SendReceive(
     recovery_used_.store(false);
     resend_claimed_.store(false);
     io_events_.fill({});
+    ready_tail_.fill(false);
     recovery_deadline_ns_ = static_cast<std::int64_t>(now * 1e9) + motor_io::kRoundNs;
     recovery_allowed_ = use_parallel_leg_io_ && !alignment_in_progress &&
         !calibration_requested && previous_feedback_fresh &&
@@ -814,8 +827,8 @@ void IOSDK::SendReceive(
         if (status.event == Event::DeviceError || status.event == Event::RetryRecovered) break;
     }
     const auto checked_ns = motor_io::NowNs();
-    if (recovery_used_.load() && checked_ns > recovery_deadline_ns_ &&
-        current_cycle_failures_.load() == 0) {
+    if (recovery_used_.load() && current_cycle_failures_.load() == 0 &&
+        !motor_io::RecoveryInBudget(checked_ns, recovery_deadline_ns_, io_events_, ready_tail_)) {
         last_io_event_ = {Event::Deadline, -1, 0};
         // Even valid individual replies cannot authorize an over-budget recovery.
         current_cycle_failures_.fetch_add(1);

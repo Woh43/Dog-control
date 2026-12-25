@@ -23,6 +23,8 @@ struct StanceHeightReference {
   bool weak_front_support = false;
   std::optional<std::size_t> weak_front_leg = std::nullopt;
   bool allow_tracking_replan = false;
+  bool lateral_recenter = false;
+  double lateral_shift_m = 0.;
 };
 
 class StanceHeightRecovery {
@@ -32,6 +34,9 @@ class StanceHeightRecovery {
     parked_on_confirmed_support_ = false;
     tilt_dwell_s_ = center_dwell_s_ = 0.;
     leveling_ = false;
+    lateral_active_ = false;
+    lateral_dwell_s_ = 0.;
+    lateral_error_m_ = std::numeric_limits<double>::quiet_NaN();
     center_error_m_ = std::numeric_limits<double>::quiet_NaN();
     standing_up_ = false;
   }
@@ -42,21 +47,27 @@ class StanceHeightRecovery {
     ++episode_;
   }
 
+  double lateralError() const { return lateral_error_m_; }
   double centerError() const { return center_error_m_; }
 
   // Initial standing has no parking transfer. Wait for PD handoff and
   // sustained quiet four-foot support before even creating a lift reference.
-  void ObserveCenter(bool quiet, double error_m, double z, double vz, double dt) {
+  void ObserveCenter(bool quiet, double error_m, double z, double vz, double dt,
+                     double lateral_m = 0.) {
     center_error_m_ = error_m;
-    if ((!standing_up_ && !parked_on_confirmed_support_) || !quiet ||
-        !std::isfinite(error_m) || !std::isfinite(z) || !std::isfinite(vz) ||
-        !std::isfinite(dt) || dt <= 0. || dt > .02 || std::abs(error_m) < .025) {
-      center_dwell_s_ = 0.;
-      return;
-    }
+    lateral_error_m_ = lateral_m;
+    const bool eligible = (standing_up_ || parked_on_confirmed_support_) && quiet &&
+        std::isfinite(error_m) && std::isfinite(z) && std::isfinite(vz) &&
+        std::isfinite(dt) && dt > 0. && dt <= .02;
     const double dwell = standing_up_ ? .20 : .15;
-    center_dwell_s_ = std::min(dwell, center_dwell_s_ + std::min(dt, .004));
-    if (center_dwell_s_ < dwell) return;
+    const auto observe = [&](double& timer, bool condition) {
+      timer = eligible && condition ? std::min(dwell, timer + std::min(dt, .004)) : 0.;
+    };
+    observe(center_dwell_s_, std::abs(error_m) >= .025);
+    observe(lateral_dwell_s_, std::isfinite(lateral_m) && std::abs(lateral_m) >= .015);
+    if (!eligible || !std::isfinite(lateral_m) || std::abs(lateral_m) <= .005) lateral_active_ = false;
+    if (lateral_dwell_s_ >= dwell) lateral_active_ = true;
+    if (center_dwell_s_ < dwell && !lateral_active_) return;
     if (!reference_) reference_ = StanceHeightReference{z, std::clamp(vz, -.08, .08)};
     reference_->anchor_confirmed_support = true;
     reference_->episode = episode_;
@@ -141,6 +152,7 @@ class StanceHeightRecovery {
     // independent anchors and must survive an already level body.
     auto sample = *reference_;
     sample.anchor_confirmed_support |= leveling_;
+    sample.lateral_recenter = lateral_active_;
     return sample;
   }
 
@@ -148,6 +160,9 @@ class StanceHeightRecovery {
   std::optional<StanceHeightReference> reference_;
   bool parked_on_confirmed_support_ = false;
   double tilt_dwell_s_ = 0.0;
+  double lateral_error_m_ = std::numeric_limits<double>::quiet_NaN();
+  double lateral_dwell_s_ = 0.;
+  bool lateral_active_ = false;
   double center_dwell_s_ = 0.;
   double center_error_m_ = std::numeric_limits<double>::quiet_NaN();
   bool leveling_ = false;

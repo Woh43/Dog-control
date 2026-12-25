@@ -118,6 +118,7 @@ TEST(AbsoluteSwingReference, InvalidConfigurationIsRejectedInsteadOfDisablingRes
 TEST(AbsoluteSwingReference, EasedDescentIsMonotoneAndVelocityMatchesPosition) {
   auto config = loadSwingTrajectorySettings(CUSTOM_DOG_CONTROL_NMPC_TASK_FILE, "swing_trajectory_config", false);
   // An old task omitting the soft profile retains its retimed cubic descent.
+  config.slowApproach = false;
   config.softLandingApexPhase = 0.;
   config.descentEasing = .60;
   SwingTrajectoryPlanner eased(config, 4);
@@ -154,6 +155,7 @@ TEST(AbsoluteSwingReference, EarlyApexTracksItsDerivativeAndBrakesBeforeTheSched
   const auto config = loadSwingTrajectorySettings(task.path(), "swing_trajectory_config", false);
   SwingTrajectoryPlanner planner(config, 4);
   ASSERT_TRUE(planner.softLandingEnabled());
+  EXPECT_FALSE(config.slowApproach);
   planner.update(TrotSchedule(), .026);
   for (size_t leg = 0; leg < 4; ++leg) {
     const double start = (leg == 0 || leg == 3) ? .4 : .2;
@@ -212,27 +214,84 @@ TEST(AbsoluteSwingReference, SoftLandingRejectsInvalidApexOrConflictingTiming) {
   EXPECT_THROW(SwingTrajectoryPlanner(config, 4), std::invalid_argument);
 }
 
-TEST(AbsoluteSwingReference, DefaultTrotPeaksAtTenCentimetersEarlyAndMeetsStanceAtZeroVerticalSpeed) {
+TEST(AbsoluteSwingReference, DefaultTrotRisesIn100msAndBrakesThrough150msDescent) {
   const auto config = loadSwingTrajectorySettings(
       CUSTOM_DOG_CONTROL_NMPC_TASK_FILE, "swing_trajectory_config", false);
-  EXPECT_DOUBLE_EQ(config.softLandingApexPhase, .42);
+  ASSERT_TRUE(config.slowApproach);
+  EXPECT_DOUBLE_EQ(config.softLandingApexPhase, .40);
+  EXPECT_DOUBLE_EQ(config.swingHeight, .15);
   EXPECT_DOUBLE_EQ(config.descentEasing, 0.);
   EXPECT_DOUBLE_EQ(config.touchDownVelocity, 0.);
   const auto settings = loadSwingReferenceSettings(CUSTOM_DOG_CONTROL_NMPC_TASK_FILE, "swing_reference", false);
   const double plane = settings.flatGroundFootCenterHeight;
   SwingTrajectoryPlanner planner(config, 4);
-  planner.update(TrotSchedule(), plane);
+  planner.update(ModeSchedule({.25, .50, .75, 1.}, {15, 9, 6, 9, 15}), plane);
   for (size_t leg = 0; leg < 4; ++leg) {
-    const double start = (leg == 0 || leg == 3) ? .4 : .2;
-    const double peak = start + .084;
-    EXPECT_NEAR(planner.getZpositionConstraint(leg, peak) - plane, .10, 1e-10);
-    EXPECT_NEAR(planner.getZvelocityConstraint(leg, peak), 0., 1e-10);
-    EXPECT_LT(planner.getZvelocityConstraint(leg, start + .18), 0.);
-    EXPECT_GT(planner.getZvelocityConstraint(leg, start + .18), -.12);
-    // Sample inside the swing. Evaluating only the stance side would always return zero.
-    EXPECT_NEAR(planner.getZvelocityConstraint(leg, start + .20 - 1e-9), 0., 1e-6);
-    EXPECT_NEAR(planner.getZpositionConstraint(leg, start + .20), plane, 1e-10);
+    const double start = (leg == 0 || leg == 3) ? .50 : .25;
+    const auto z = [&](double t) { return planner.getZpositionConstraint(leg, start + t) - plane; };
+    const auto v = [&](double t) { return planner.getZvelocityConstraint(leg, start + t); };
+    EXPECT_NEAR(z(.100), .15, 1e-10);
+    EXPECT_NEAR(v(.100), 0., 1e-10);
+    for (int ms = 1; ms < 250; ++ms) {
+      const double t = ms * .001;
+      if (ms < 100) EXPECT_GT(v(t), 0.);
+      if (ms > 100) EXPECT_LT(v(t), 0.);
+      EXPECT_GE(z(t), -1e-12);
+      EXPECT_LE(z(t), .15 + 1e-12);
+    }
+    // Compare speed at equal clearance, independent of scheduled touchdown.
+    for (const auto& [gap, limit] : {std::pair{.030, 1.20}, {.025, .94}, {.020, .78},
+                                     {.010, .62}, {.005, .42}}) {
+      double lo = .100, hi = .250;
+      for (int i = 0; i < 35; ++i) {
+        const double mid = .5 * (lo + hi);
+        if (z(mid) > gap) lo = mid;
+        else hi = mid;
+      }
+      EXPECT_LT(-v(hi), limit) << "gap " << gap;
+      if (gap == .020) EXPECT_GT(.250 - hi, .065);
+    }
+    for (int i = 1; i < 1500; ++i) {
+      const double t = .100 + i * .0001;
+      EXPECT_NEAR(v(t), (z(t + 1e-7) - z(t - 1e-7)) / 2e-7, 1e-6);
+      EXPECT_LE(std::abs(v(t)), 2.06);
+      EXPECT_LE(std::abs((v(t + 1e-7) - v(t - 1e-7)) / 2e-7), 104.);
+    }
+    for (double x : {.18, .36, .56}) {
+      const double t = .100 + .150 * x, h = 1e-7;
+      EXPECT_NEAR((v(t) - v(t - h)) / h, (v(t + h) - v(t)) / h, .003);
+    }
+    EXPECT_LT(std::abs(v(.210)), .38);
+    EXPECT_LT(std::abs(v(.230)), .067);
+    EXPECT_LT(std::abs(v(.240)), .010);
+    EXPECT_NEAR(v(.250 - 1e-6), 0., 1e-10);
+    EXPECT_NEAR((v(.250 - 1e-6) - v(.250 - 2e-6)) / 1e-6, 0., 1e-5);
+    EXPECT_NEAR(z(.250), 0., 1e-10);
   }
+}
+
+TEST(AbsoluteSwingReference, SlowApproachRequiresEarlyApexAndScalesAboveRaisedLanding) {
+  auto config = SwingConfig();
+  config.touchDownVelocity = 0.;
+  config.slowApproach = true;
+  EXPECT_THROW(SwingTrajectoryPlanner(config, 4), std::invalid_argument);
+  config.softLandingApexPhase = .40;
+  SwingTrajectoryPlanner planner(config, 4);
+  feet_array_t<scalar_array_t> lift, land;
+  lift.fill({.026, .026, .042});
+  land.fill({.026, .042, .042});
+  planner.update(ModeSchedule({.2, .32}, {15, 6, 15}), lift, land);
+  const double apex = .248, duration = .072;
+  EXPECT_NEAR(planner.getZpositionConstraint(0, apex), .122, 1e-12);
+  for (int i = 1; i < 100; ++i) {
+    const double t = apex + duration * .01 * i;
+    const auto z = [&](double s) { return planner.getZpositionConstraint(0, s); };
+    EXPECT_GE(z(t), .042);
+    EXPECT_NEAR(planner.getZvelocityConstraint(0, t), (z(t + 1e-7) - z(t - 1e-7)) / 2e-7, 1e-6);
+  }
+  EXPECT_NEAR(planner.getZpositionConstraint(0, .32), .042, 1e-12);
+  EXPECT_NEAR(planner.getZvelocityConstraint(0, .32), 0., 1e-12);
+  EXPECT_DOUBLE_EQ(planner.getZvelocityConstraint(0, .4), 0.);
 }
 
 TEST(AbsoluteSwingReference, SphereCenterPlaneMakesTenCentimeterClearancePeakAtPointOneTwoSixMeters) {
