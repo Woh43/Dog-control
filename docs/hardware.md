@@ -474,7 +474,7 @@ src/custom_dog_control/scripts/run_dog.sh
 
 真机与 Fortress 从 `controllers.yaml` 读取主循环 250 Hz、NMPC 50 Hz 和步态周期。真机由 `real_controller.yaml` 覆盖求解线程数（3）、起身和 WBC 增益、手柄布局及速度范围。主循环预算 4 ms、NMPC 请求周期 20 ms 均为目标值。
 
-手柄前后 ±1.0 m/s，左右 ±0.8 m/s，偏航 ±3.1415 rad/s。Trot 使能后，轻推且两轴均低于 0.20 m/s 时原地踏步，回中停车。死区外线性换算，各轴分别判定，偏航独立。手柄有效偏转优先，回中后若有新鲜的 `/cmd_vel` 则由其接管。该通道上限仍为前进 3.0、后退 1.0、横移 ±0.3 m/s、偏航 ±3.0 rad/s，不受手柄 0.20 m/s 门槛限制。平移、倒车、偏航加速度分别为 0.40 m/s²、0.24 m/s²、2.0 rad/s²。加速度、速度跟踪和姿态保护仍会限制提交给 NMPC 的参考。每次启动的实际配置保存在该次 ROS 日志目录的 `real-controllers.yaml`。
+手柄前后 ±1.0 m/s，左右 ±0.8 m/s，偏航 ±3.1415 rad/s。真机 Trot 使能后，轻推超过死区、两轴均低于 0.03 m/s 且无转向时原地踏步，回中减速停车。死区外线性换算，各轴分别判定，偏航独立。手柄有效偏转优先，回中后若有新鲜的 `/cmd_vel` 则由其接管。该通道上限仍为前进 3.0、后退 1.0、横移 ±0.3 m/s、偏航 ±3.0 rad/s，不受手柄 0.03 m/s 门槛限制。平移、倒车、偏航加速度分别为 0.40 m/s²、0.24 m/s²、2.0 rad/s²。加速度、速度跟踪和姿态保护仍会限制提交给 NMPC 的参考。每次启动的实际配置保存在该次 ROS 日志目录的 `real-controllers.yaml`。
 
 当前安装版本的仿真与最新 `real.launch` PTY 实际参数已重新对照：并集 73 项中 64 项相同，其余涉及 `use_sim_time`、`hardware_mode`、`simulation_passive_hold`、`joint_limit_tolerance_rad`、四项 `/clock` QoS 与 `robot_description`。描述差异包含 IO 插件、仿真传感器、初始姿态和碰撞配置；惯性、视觉和运动学关节一致。两路使用同一控制器库、规范 URDF 和 NMPC task/reference；controller_manager 均为 250 Hz，29 份共享文件指纹一致。真机参数来自完整启动 PTY，不代表实物承重运动通过。参数差异与指纹见 [兼容验收记录](compatibility-validation-20261103.md)。
 
