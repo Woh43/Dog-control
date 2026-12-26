@@ -144,10 +144,10 @@ class RealLaunchTimingTest(unittest.TestCase):
             self.assertEqual(cfg['trot_period_s'], .60)
             self.assertEqual(cfg['trot_feedforward_transition_s'], .012)
             self.assertEqual(cfg['trot_double_support_s'], .060 if experimental_transfer else .050)
-            self.assertEqual(cfg['wbc_contact_force_ramp_s'], .048 if experimental_transfer else .040)
+            self.assertEqual(cfg['wbc_contact_force_ramp_s'], .048 if experimental_transfer else 0.)
             self.assertTrue(cfg['wbc_limit_trot_contact_reference'])
             self.assertEqual(cfg['wbc_max_contact_force_feedback_az_mps2'], 2.)
-            self.assertEqual(cfg['wbc_contact_normal_force_weight'], .40)
+            self.assertEqual(cfg['wbc_contact_normal_force_weight'], .20)
             self.assertEqual(cfg['stand_up_hip_kp'], 200.)
             self.assertEqual(cfg['hardware_mode'], 'real')
             self.assertFalse(cfg['use_sim_ground_truth'])
@@ -159,7 +159,7 @@ class RealLaunchTimingTest(unittest.TestCase):
                 self.assertEqual(cfg, dict(baseline, reverse_neutral_rearm=True, posture_recovery=True))
             self.assertEqual(cfg['wbc_joint_damping'], 2.2)
             self.assertTrue(cfg['wbc_redistribute_trot_load'])
-            self.assertEqual(cfg['wbc_use_joint_acceleration_decision'], name != 'load_transfer')
+            self.assertEqual(cfg['wbc_use_joint_acceleration_decision'], name in ('wbc_smooth', 'compliant'))
             self.assertEqual(cfg['wbc_hip_stiffness'], 34.56 if name == 'compliant' else 38.4)
         self.context.launch_configurations['control_profile'] = 'unknown'
         with self.assertRaises(ValueError):
@@ -178,10 +178,10 @@ class RealLaunchTimingTest(unittest.TestCase):
         self.assertFalse(controller['fault_on_effort_limit'])
         self.assertTrue(controller['legacy_joy_layout'])
         for direction in ('forward', 'reverse', 'lateral'):
-            self.assertEqual(controller[f'joystick_min_{direction}_m_s'], .03)
+            self.assertEqual(controller[f'joystick_min_{direction}_m_s'], .20)
         self.assertEqual(controller['joystick_deceleration_xy'], .65)
         self.assertEqual(controller['joystick_reverse_stop_deceleration'], 1.30)
-        self.assertEqual(controller['wbc_support_torque_continuity_weight'], 2.)
+        self.assertEqual(controller['wbc_support_torque_continuity_weight'], 0.)
         self.assertEqual(controller['trot_thigh_torque_reserve_nm'], 3.)
         self.assertEqual(controller['joystick_deceleration_yaw'], 2.0)
         self.assertEqual(controller['velocity_limit_x_reverse'], 1.0)
@@ -189,7 +189,7 @@ class RealLaunchTimingTest(unittest.TestCase):
                          [.4, .24, 2.0])
         self.assertEqual(controller['trot_entry_speed_m_s'], 0.020)
         self.assertEqual(controller['trot_exit_speed_m_s'], 0.015)
-        self.assertEqual(controller['trot_exit_dwell_s'], 0.75)
+        self.assertEqual(controller['trot_exit_dwell_s'], 0.30)
         self.assertEqual([controller[f'velocity_limit_{axis}'] for axis in ('x', 'y', 'yaw')],
                          [3.0, 0.3, 3.0])
 
@@ -199,7 +199,6 @@ class RealLaunchTimingTest(unittest.TestCase):
                   zip(('x', 'x_reverse', 'y', 'yaw'), (1., 1., .8, 3.1415))}
         minimum_keys = [f'joystick_min_{direction}_m_s' for direction in ('forward', 'reverse', 'lateral')]
         simulation = {**limits, **dict.fromkeys(minimum_keys, .20), 'trot_exit_dwell_s': .30}
-        hardware = {**limits, **dict.fromkeys(minimum_keys, .03), 'trot_exit_dwell_s': .75}
         for key, value in simulation.items():
             self.assertEqual(common['nmpc_wbc_controller']['ros__parameters'][key], value)
             common['nmpc_wbc_controller']['ros__parameters'][key] = .05
@@ -211,7 +210,7 @@ class RealLaunchTimingTest(unittest.TestCase):
         profile.write_text(yaml.safe_dump(common))
         self.context.launch_configurations['trot_stop_recovery'] = 'true'
         _, controller = self.configure(common_file=profile)
-        for key, value in hardware.items():
+        for key, value in simulation.items():
             self.assertEqual(controller[key], value)
         self.assertTrue(controller['legacy_joy_layout'])
         self.assertEqual([controller[f'velocity_limit_{axis}']
@@ -286,6 +285,13 @@ class RealLaunchTimingTest(unittest.TestCase):
         self.context.launch_configurations.update(raibert_foot_placement='false', nmpc_touchdown_weight='30')
         with self.assertRaises(ValueError):
             self.configure()
+
+    def test_default_nmpc_height_and_attitude_weights(self):
+        task = (PACKAGE / 'config/nmpc/task.info').read_text()
+        block = re.search(r'^Q\s*\{([^}]+)\}', task, re.M).group(1)
+        diagonal = {int(i): float(v) for i, v in
+                    re.findall(r'\((\d+),\1\)\s+([^\s;]+)', block)}
+        self.assertEqual([diagonal[i] for i in (8, 10, 11)], [2000., 300., 300.])
 
     def test_stand_and_nmpc_share_rearward_stance(self):
         _, controller = self.configure()

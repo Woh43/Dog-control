@@ -143,9 +143,9 @@ class GaitCommandModule final : public ocs2::SolverSynchronizedModule {
  public:
   explicit GaitCommandModule(
       std::shared_ptr<ocs2::legged_robot::SwitchedModelReferenceManager> reference_manager,
-      double period_s, double double_support_s)
+      double period_s, double double_support_s, double frequency_hz)
       : reference_manager_(std::move(reference_manager)), period_s_(period_s),
-        double_support_s_(double_support_s) {}
+        double_support_s_(double_support_s), frequency_hz_(frequency_hz) {}
 
   void Request(GaitRequest request, bool force = false) {
     if (!force && SameGaitRequest(requested_.load(std::memory_order_acquire), request)) return;
@@ -155,7 +155,7 @@ class GaitCommandModule final : public ocs2::SolverSynchronizedModule {
 
   void preSolverRun(
       ocs2::scalar_t init_time, ocs2::scalar_t final_time,
-      const ocs2::vector_t&,
+      const ocs2::vector_t& init_state,
       const ocs2::ReferenceManagerInterface&) override {
     if (!pending_.exchange(false, std::memory_order_acq_rel)) {
       return;
@@ -188,8 +188,14 @@ class GaitCommandModule final : public ocs2::SolverSynchronizedModule {
             : ocs2::legged_robot::ModeSequenceTemplate(
                   contact_schedule.times, contact_schedule.modes);
     const double transition_start = GaitTransitionTime(request, next_event_index,
-        active_schedule.eventTimes, active_schedule.modeSequence, init_time, final_time);
+        active_schedule.eventTimes, active_schedule.modeSequence, init_time, final_time, frequency_hz_);
     reference_manager_->getGaitSchedule()->insertModeSequenceTemplate(gait, transition_start, final_time);
+    // OCS2 updates references before running synchronized modules. Refresh
+    // the new stop schedule in this solve so we do not spend another NMPC
+    // period on the old lift-off. Repeated stance events are coalesced here.
+    if (request == GaitRequest::Stance && double_support_s_ > 0.) {
+      reference_manager_->preSolverRun(init_time, final_time, init_state);
+    }
   }
 
   void postSolverRun(const ocs2::PrimalSolution&) override {}
@@ -198,6 +204,7 @@ class GaitCommandModule final : public ocs2::SolverSynchronizedModule {
   std::shared_ptr<ocs2::legged_robot::SwitchedModelReferenceManager> reference_manager_;
   const double period_s_;
   const double double_support_s_;
+  const double frequency_hz_;
   std::atomic<GaitRequest> requested_{GaitRequest::Stance};
   std::atomic_bool pending_{true};
 };
@@ -381,7 +388,7 @@ class NmpcBackend::Impl {
           interface->getReferenceManagerPtr());
       gait_module = std::make_shared<GaitCommandModule>(
           interface->getSwitchedModelReferenceManagerPtr(),
-          config.trot_period_s, config.trot_double_support_s);
+          config.trot_period_s, config.trot_double_support_s, config.frequency_hz);
       mpc->getSolverPtr()->addSynchronizedModule(gait_module);
 
       mrt = std::make_unique<ocs2::MPC_MRT_Interface>(*mpc);

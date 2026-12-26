@@ -505,6 +505,7 @@ controller_interface::CallbackReturn NmpcWbcController::on_configure(
         stop_contact_transfer_enabled_ && posture_recovery_;
     backend_config.park_in_place = park_in_place_;
     parking_period_s_ = backend_config.trot_period_s;
+    parking_overlap_s_ = backend_config.trot_double_support_s;
     backend_config.nmpc_touchdown_weight = node->get_parameter("nmpc_touchdown_weight").as_double();
     backend_config.rear_touchdown_backshift_m = node->get_parameter("rear_touchdown_backshift_m").as_double();
     backend_config.stance_reference_smoothing =
@@ -747,6 +748,8 @@ controller_interface::CallbackReturn NmpcWbcController::on_activate(
   trot_enabled_ = false;
   gait_transition_ = GaitTransition::NONE;
   parking_steps_.Reset();
+  park_confirm_after_s_ = -1.;
+  overlap_transfer_.Reset();
   last_wbc_trot_diagonal_ = kStanceMode;
   stop_contact_transfer_.Reset();
   stop_ground_plane_.Reset();

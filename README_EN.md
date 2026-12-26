@@ -15,20 +15,21 @@ The sources of truth are [controllers.yaml](src/custom_dog_control/config/contro
 | Main control / WBC and NMPC on Fortress and hardware | 250 Hz / 50 Hz, with two NMPC solver threads |
 | Desktop Run Dog | 250 Hz main control / WBC, 50 Hz NMPC, RViz off; explicit arguments override these defaults |
 | Trot | Standing Trot timing by default. Each 0.60 s cycle gives each leg 350 ms of stance and 250 ms of swing (58.3% duty factor), with 50 ms of four-foot support at each exchange. |
+| Normal Run Dog stop | At zero commanded velocity, the controller uses the 50 ms four-foot overlap to enter stance. The minimum half-cycle dwell (0.30 s) runs alongside landing and load checks. A committed swing or incomplete load transfer can extend the stop. |
 | Planned swing clearance | 0.10 m at 40% of swing. NMPC plans horizontal motion. Scheduled vertical speed at touchdown is zero. Swings shorter than 0.15 s scale down. Actual clearance requires measurement. |
 | Nominal height | 0.32 m from ground to the `base` origin, not underside clearance |
 | PD stand-up / settling | Hip/thigh/calf Kp is 200/200/200 N·m/rad on hardware and 66/66/99 N·m/rad in simulation. Kd is 1.2 N·m·s/rad. |
 | MPC_STANCE / TROT joint PD | Hip/thigh/calf Kp is 38.4/38.4/57.6 N·m/rad on hardware and in simulation. Kd is 2.2 N·m·s/rad. |
 | WBC task-space PD | Swing 500/45; base height 80/15; yaw/pitch/roll Kp = 150/100/100, Kd = 30/20/20 |
-| WBC task residual multipliers | Swing 100, base acceleration 1. Both hardware and simulation use 0.40 for vertical force and 0.01 for tangential force. |
-| Main NMPC weights | Normalized forward linear momentum `Q(0,0)=100`, height `Q(8,8)=2000`, pitch `Q(10,10)=1600`, roll `Q(11,11)=900`. See the task file for full Q/R |
-| Gamepad limits | The stick commands ±1.0 m/s fore-aft, ±0.8 m/s laterally and ±3.1415 rad/s in yaw. On hardware with Trot armed, pushing past the deadband with both translation axes below 0.03 m/s and no yaw requests stepping in place. Centering the sticks allows parking. |
+| WBC task residual multipliers | Swing 100, base acceleration 1. Both hardware and simulation use 0.20 for vertical force and 0.01 for tangential force. |
+| Main NMPC weights | Normalized forward linear momentum `Q(0,0)=100`, height `Q(8,8)=2000`, pitch `Q(10,10)=300`, roll `Q(11,11)=300`. See the task file for full Q/R |
+| Gamepad limits | The stick commands ±1.0 m/s fore-aft, ±0.8 m/s laterally and ±3.1415 rad/s in yaw. On hardware with Trot armed, pushing past the deadband with both translation axes below 0.20 m/s and no yaw requests stepping in place. Centering the sticks allows parking. |
 | Model / transmission | 15.15 kg; internal motor ratio 6.33, total calf ratio 12.66; nominal joint torque limits 23.7/23.7/45 N·m |
 | Simulation stress defaults | 100 Hz IMU; 5 ms additional command delay; equal added calf Coulomb friction 0.45 N·m and viscous coefficient 0.0175 N·m·s/rad; zero added hip/thigh friction |
 
 The 250 Hz main loop has a 4 ms budget. Board timing tests still show occasional deadline misses. The simulation adds 5 ms on top of one outer-loop cycle and the physics-step phase. Neither delay nor friction has been identified on the robot. The default Fortress profile uses a 5 ms planned-contact confidence delay and a 10 ms ramp; a custom `controllers_file` preserves its values unless explicitly overridden. Attitude prediction defaults to disabled in simulation and hardware; optional rolling-foot estimation defaults to radius 0.
 
-Other retained defaults are a joint velocity-reference slew limit of 400 rad/s², nominal-height acceleration correction capped at 2.5 m/s² on hardware and 2.0 m/s² in simulation, and a cross-track reference position error cap of 0.04 m. The base task uses the joint accelerations solved by the WBC QP. During each 50 ms overlap, normal-force caps open on the incoming legs over the first 40 ms and tighten on the outgoing legs over the last 40 ms. WBC redistributes vertical load within the remaining capacity. Windowed torque budgeting, fixed-total-torque execution and nominal joint references remain disabled.
+Other retained defaults are a joint velocity-reference slew limit of 400 rad/s², nominal-height acceleration correction capped at 2.5 m/s² on hardware and 2.0 m/s² in simulation, and a cross-track reference position error cap of 0.04 m. The WBC base task computes joint accelerations by differencing joint velocity references. Each half-cycle retains 50 ms of four-foot support. The normal-force ramp and support torque continuity cost default to zero. Windowed torque budgeting, fixed-total-torque execution and nominal joint references remain disabled.
 
 ## Algorithm and model
 

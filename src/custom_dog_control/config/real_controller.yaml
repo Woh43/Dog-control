@@ -31,9 +31,9 @@ nmpc_wbc_controller:
     joystick_limit_yaw: 3.1415
     # 死区外按轴线性换算后再判断。小于门槛的平移分量置零，等于门槛时允许移动。
     # Trot 已使能时，轻推且无转向则零速踏步。摇杆回中按原逻辑停车或交回 /cmd_vel。
-    joystick_min_forward_m_s: 0.03
-    joystick_min_reverse_m_s: 0.03
-    joystick_min_lateral_m_s: 0.03
+    joystick_min_forward_m_s: 0.20
+    joystick_min_reverse_m_s: 0.20
+    joystick_min_lateral_m_s: 0.20
     # 独立的 /cmd_vel 上限，单位 m/s、rad/s。该通道不使用手柄踏步门槛。
     velocity_limit_x: 3.0
     velocity_limit_x_reverse: 1.0
@@ -41,8 +41,8 @@ nmpc_wbc_controller:
     velocity_limit_yaw: 3.0
     # 进入停车等待的平移速度门槛，单位 m/s。手柄持续请求原地踏步时不按零速自动停车。
     trot_exit_speed_m_s: 0.015
-    # 常规退出 Trot 的等待时间，单位 s。松杆减速与停车判定独立。
-    trot_exit_dwell_s: 0.75
+    # 常规停车最短驻留时间，单位 s。与原地收脚并行，承重交接另行确认。
+    trot_exit_dwell_s: 0.30
     # 禁用仿真趴姿保持；真机常规 PASSIVE/CALIBRATION/FAULT 禁止运动输出，发送停止包。
     simulation_passive_hold: false
     # 实测关节角超过 URDF 边界的保护容差，单位 rad；真机不需要仿真接触穿透的宽松容差。

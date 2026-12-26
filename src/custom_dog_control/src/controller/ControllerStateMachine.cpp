@@ -50,6 +50,8 @@ void NmpcWbcController::TransitionTo(
   }
   if (next != OperatingMode::MPC_TROT) {
     parking_steps_.Reset();
+    park_confirm_after_s_ = -1.;
+    overlap_transfer_.Reset();
     trot_height_reference_.Reset();
     stop_contact_transfer_.Reset();
     stop_ground_plane_.Reset();
@@ -163,8 +165,9 @@ void NmpcWbcController::UpdateLocomotionSupervisor(
     return;
   }
 
-  const auto request_gait = [&](bool trot) {
+  const auto request_gait = [&](bool trot, double confirm_after_s = -1.) {
     backend_->RequestGait(trot, selected_velocity_intent_);
+    park_confirm_after_s_ = confirm_after_s;
     gait_request_policy_sequence_ = policy.sequence;
     last_gait_dwell_started_ros_s_ = gait_condition_since_seconds_;
     last_gait_request_ros_s_ = now_seconds;
@@ -225,6 +228,11 @@ void NmpcWbcController::UpdateLocomotionSupervisor(
   }
 
   if (gait_transition_ == GaitTransition::STOPPING_TROT) {
+    // A late request can race an already committed lift-off. Finish that
+    // swing at the nominal target, without requesting another diagonal.
+    if (park_confirm_after_s_ >= 0. && parking_steps_.active() && policy_fresh) {
+      parking_steps_.Observe(policy.mode, last_wbc_trot_diagonal_);
+    }
     // 等待新的四足站立策略，不在对角支撑阶段直接宣告停车完成。
     const bool stance_confirmed = policy_fresh &&
         policy.sequence > gait_request_policy_sequence_ &&
@@ -233,6 +241,7 @@ void NmpcWbcController::UpdateLocomotionSupervisor(
       stop_contact_transfer_.Reset();
     }
     if (stance_confirmed) {
+      const bool dwell_complete = now_seconds >= park_confirm_after_s_;
       if (stop_contact_transfer_enabled_ &&
           (stop_contact_transfer_.output().active || IsTrotMode(last_wbc_trot_diagonal_))) {
         if (!stop_contact_transfer_.output().active) {
@@ -245,6 +254,8 @@ void NmpcWbcController::UpdateLocomotionSupervisor(
             stop_ground_stamp_s_ = now_seconds;
           }
           stop_contact_transfer_.Start(last_wbc_trot_diagonal_, qualified_ground_slope_, posture_recovery_);
+          if (dt > 0. && dt <= .012) stop_contact_transfer_.ContinueOverlap(overlap_transfer_);
+          overlap_transfer_.Reset();
         }
         const bool quiet_for_probe = estimate_.valid &&
             estimate_.velocity_world.head<2>().norm() <= 0.10 &&
@@ -257,10 +268,12 @@ void NmpcWbcController::UpdateLocomotionSupervisor(
             estimate_.angular_velocity_world.norm() <= .35;
         const bool rebalance = estimate_.valid && attitude_guard_.rebalanceTransfer(
             estimate_.euler_zyx.z(), estimate_.euler_zyx.y(), estimate_.angular_velocity_world.head<2>().norm());
-        stop_contact_transfer_.Advance(estimate_.foot_vertical, dt, quiet_for_probe, attitude_ok, rebalance);
+        stop_contact_transfer_.Advance(estimate_.foot_vertical, dt, quiet_for_probe, attitude_ok, rebalance,
+                                       dwell_complete);
         // Keep WBC on the confirmed supports until the remaining feet qualify.
         if (!stop_contact_transfer_.output().complete) return;
       }
+      if (!dwell_complete) return;
       if (stop_height_recovery_enabled_ && estimate_.valid) {
         const double height_m = estimate_.position.z();
         const double vertical_speed_mps = std::clamp(estimate_.velocity_world.z(),
@@ -309,8 +322,9 @@ void NmpcWbcController::UpdateLocomotionSupervisor(
   // A live input can cancel the neutral dwell before the asynchronous
   // STANCE request. Once sent, wait for safe support rather than racing it.
   const auto& submitted = last_submitted_velocity_;
+  const bool overlap_stop = park_in_place_ && parking_overlap_s_ > 0.;
   const bool resumed_before_request = trot_enabled_ && !motion_height_guard_.active() && !attitude_guard_.active() &&
-      gait_condition_since_seconds_ >= 0.0 && policy_fresh && intent.active &&
+      (overlap_stop || gait_condition_since_seconds_ >= 0.0) && policy_fresh && intent.active &&
       ExceedsTrotEntryThreshold(intent, trot_command_thresholds_) &&
       intent.vx * submitted.vx >= 0.0 && intent.vy * submitted.vy >= 0.0 &&
       intent.yaw * submitted.yaw >= 0.0 &&
@@ -338,6 +352,21 @@ void NmpcWbcController::UpdateLocomotionSupervisor(
   } else if (submitted.vx == 0. && submitted.vy == 0. && submitted.yaw == 0.) {
     parking_steps_.Observe(policy.mode, last_wbc_trot_diagonal_);
   }
+  if (overlap_stop) {
+    // Schedule the final landing before the next lift-off. The normal dwell
+    // runs concurrently with the remaining swing, load ramp and verification.
+    // A missing phase can request a stop at the deadline, never grant contact.
+    const bool at_rest = submitted.vx == 0. && submitted.vy == 0. && submitted.yaw == 0.;
+    const bool landing = IsTrotMode(policy.mode) && policy.next_contact_mode == kStanceMode &&
+        policy.time_to_contact_change_s >= 0. && policy.time_to_contact_change_s <= .100;
+    const bool overlap = policy.mode == kStanceMode && IsTrotMode(policy.next_contact_mode);
+    if (policy_fresh && at_rest && (elapsed >= trot_exit_dwell_s_ ||
+        ((landing || overlap) && elapsed + .5 * parking_period_s_ >= trot_exit_dwell_s_))) {
+      request_gait(false, gait_condition_since_seconds_ + trot_exit_dwell_s_);
+    }
+    return;
+  }
+  // A gait without an overlap still uses the two nominal parking swings.
   // The stop dwell and the two lift-offs run concurrently. Bound the
   // optional stepping time even if a contact event is missing. This
   // deadline can only request stance, never qualify a supporting foot.
@@ -609,6 +638,25 @@ bool NmpcWbcController::ApplyStateMachine(
   wbc = backend_->ComputeWbc(policy, measured_rbd_state_, dt, stable_stance,
                              stop_contact_transfer_.output(), recovery,
                              stable_stance ? stance_fore_aft_hold_.acceleration() : 0.);
+  // A stop policy can arrive partway through an ordinary four-foot overlap.
+  // Observe the same geometry and actual QP result without changing active
+  // WBC contacts or estimator trust. Never carry evidence across a lift-off.
+  if (mode_ == OperatingMode::MPC_TROT && park_in_place_ && parking_overlap_s_ > 0. &&
+      !stop_contact_transfer_.output().active && IsTrotMode(last_wbc_trot_diagonal_) &&
+      policy.mode == kStanceMode && IsTrotMode(policy.next_contact_mode) &&
+      wbc.valid && wbc.support_mode == kStanceMode && estimate_.valid && estimate_.foot_vertical.valid &&
+      dt > 0. && dt <= .012 && estimate_.euler_zyx.tail<2>().cwiseAbs().maxCoeff() <= .25 &&
+      estimate_.angular_velocity_world.norm() <= .35 &&
+      ProneReturn::Supporting(wbc.qp_fz_n, backend_->modelInfo().robotMass * 9.81)) {
+    if (overlap_transfer_.output().previous_contact_mode != last_wbc_trot_diagonal_) {
+      overlap_transfer_.Start(last_wbc_trot_diagonal_,
+          local_support_slope_ ? local_support_slope_ : qualified_ground_slope_, true);
+    }
+    overlap_transfer_.Advance(estimate_.foot_vertical, dt, false, true, false, false);
+    overlap_transfer_.ObserveSolution(true, wbc.qp_fz_n, backend_->modelInfo().robotMass * 9.81, dt);
+  } else if (overlap_transfer_.output().active) {
+    overlap_transfer_.Reset();
+  }
   if (posture_recovery_ && stop_contact_transfer_.output().active) {
     std::array<double, kLegCount> tracking_error{};
     std::array<bool, kLegCount> quiet_residual{}, corroborated{};

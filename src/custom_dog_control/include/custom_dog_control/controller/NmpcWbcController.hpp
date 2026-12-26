@@ -161,6 +161,8 @@ class NmpcWbcController final : public controller_interface::ControllerInterface
   bool stop_contact_transfer_enabled_ = false;
   bool park_in_place_ = false;
   double parking_period_s_ = kTrotPeriodSeconds;
+  double parking_overlap_s_ = kTrotDoubleSupportSeconds;
+  double park_confirm_after_s_ = -1.;
   ParkingSteps parking_steps_;
   bool stop_height_recovery_enabled_ = false;
   bool stance_fore_aft_hold_enabled_ = false;
@@ -170,6 +172,7 @@ class NmpcWbcController final : public controller_interface::ControllerInterface
   std::optional<GroundSlope> qualified_ground_slope_;
   std::size_t last_wbc_trot_diagonal_ = kStanceMode;
   StanceContactTransfer stop_contact_transfer_;
+  StanceContactTransfer overlap_transfer_;
   StanceGroundPlaneReference stop_ground_plane_;
   LocalSupportPlane local_support_plane_;
   std::optional<GroundSlope> local_support_slope_;

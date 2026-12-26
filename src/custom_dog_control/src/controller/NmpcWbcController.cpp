@@ -273,7 +273,11 @@ controller_interface::return_type NmpcWbcController::update(
         mode_ == OperatingMode::MPC_STANCE && !target_command_is_moving &&
         stance_anchor_error >= stance_reanchor_distance_m_;
     // 两次更新之间保持参考不变，避免位置控制向 WBC 交接期间不断扰动求解目标。
-    if (last_target_update_seconds_ < 0.0 || moving_target_update_due ||
+    // Even a sub-1e-3 residual from a previous velocity reversal must reach
+    // exact zero before the supervisor can reserve the final overlap.
+    const bool flush_parking_zero = parking_zero && (last_submitted_velocity_.vx != 0. ||
+        last_submitted_velocity_.vy != 0. || last_submitted_velocity_.yaw != 0.);
+    if (last_target_update_seconds_ < 0.0 || moving_target_update_due || flush_parking_zero ||
         stance_reanchor_due ||
         (target_command_was_moving_ && !target_command_is_moving)) {
       if (!target_command_is_moving && velocity_command_selector_.last_source_was_joystick()) {
@@ -282,7 +286,7 @@ controller_interface::return_type NmpcWbcController::update(
       }
       backend_->SetVelocityCommand(
           backend_command,
-          stance_reanchor_due ||
+          stance_reanchor_due || flush_parking_zero ||
               (target_command_was_moving_ && !target_command_is_moving));
       last_submitted_velocity_ = backend_command;
       last_target_update_seconds_ = now_seconds;

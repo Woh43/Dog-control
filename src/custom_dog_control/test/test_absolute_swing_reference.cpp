@@ -19,6 +19,8 @@
 #include <legged_interface/constraint/NormalVelocityConstraintCppAd.h>
 #include <legged_interface/constraint/ZeroVelocityConstraintCppAd.h>
 
+#include "custom_dog_control/control/GaitTransitionTiming.hpp"
+
 namespace ocs2 {
 namespace legged_robot {
 namespace {
@@ -378,6 +380,50 @@ TEST(AbsoluteSwingReference, TrotInsertionUsesTheStandingCadenceWithoutPublishin
   EXPECT_EQ(schedule.modeAtTime(1.05), 6);
   EXPECT_NEAR(planner->getZpositionConstraint(1, .7), .026, 1e-12);
   EXPECT_GT(planner->getZpositionConstraint(1, .87), .026);
+}
+
+TEST(AbsoluteSwingReference, StopExtendsTheFirstReachableOverlapWithoutAnotherLiftOff) {
+  const auto trot = custom_dog_control::MakeTrotContactSchedule(.60, .05, 9);
+  const ModeSequenceTemplate stance({0., .60}, {15});
+  // The first diagonal starts at .10 and lands at .35. Its overlap ends at .40.
+  for (const double now : {.20, .355, .366, .380}) {
+    SCOPED_TRACE(now);
+    const double end = now + 1.;
+    auto gait = std::make_shared<GaitSchedule>(ModeSchedule({.10}, {15, 15}),
+                                               ModeSequenceTemplate(trot.times, trot.modes), .10);
+    auto planner = std::make_shared<SwingTrajectoryPlanner>(SwingConfig(), 4);
+    SwitchedModelReferenceManager manager(gait, planner, .026);
+    manager.preSolverRun(now, end, vector_t::Zero(24));
+    const auto& timing = manager.getGaitTimingSchedule();
+    const auto next = std::upper_bound(timing.eventTimes.begin(), timing.eventTimes.end(), now + 1e-6);
+    ASSERT_NE(next, timing.eventTimes.end());
+    ASSERT_EQ(manager.getModeSchedule().modeAtTime(.50), 6u);
+    const auto transition = custom_dog_control::GaitTransitionTime(
+        custom_dog_control::GaitRequest::Stance, next - timing.eventTimes.begin(), timing.eventTimes,
+        timing.modeSequence, now, end, 50.);
+    gait->insertModeSequenceTemplate(stance, transition, end);
+    // Refresh the solver-facing schedule in the same solve, including the swing planner.
+    manager.preSolverRun(now, end, vector_t::Zero(24));
+    const auto& schedule = manager.getModeSchedule();
+    const bool committed = now > .37;  // Less than 30 ms until the next lift-off.
+    const auto expected = committed ? size_array_t{15, 9, 15, 6, 15} : size_array_t{15, 9, 15};
+    ASSERT_EQ(schedule.modeSequence, expected);
+    ASSERT_EQ(schedule.eventTimes.size() + 1, expected.size());
+    EXPECT_NEAR(schedule.eventTimes[0], .10, 1e-12);
+    EXPECT_NEAR(schedule.eventTimes[1], .35, 1e-12);
+    if (committed) {
+      EXPECT_NEAR(schedule.eventTimes[2], .40, 1e-12);
+      EXPECT_NEAR(schedule.eventTimes[3], .65, 1e-12);
+      EXPECT_GT(planner->getZpositionConstraint(0, .50), .026);
+    }
+    for (const double t : {schedule.eventTimes.back() + .004, .85, end}) {
+      EXPECT_EQ(schedule.modeAtTime(t), 15u);
+      for (size_t leg = 0; leg < 4; ++leg) {
+        EXPECT_NEAR(planner->getZpositionConstraint(leg, t), .026, 1e-12);
+        EXPECT_NEAR(planner->getZvelocityConstraint(leg, t), 0., 1e-12);
+      }
+    }
+  }
 }
 
 TEST(AbsoluteSwingReference, OnlyRealTrotBoundariesReachTheSolverAndSwingPlanner) {
