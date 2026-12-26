@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import secrets
 
-from phone_lan import CONFIG, local_ip
+from phone_lan import credentials_dir, local_ip
 
 
 def _credentials(address):
@@ -55,9 +55,9 @@ def _credentials(address):
     }
 
 
-def prepare(host, directory=CONFIG, *, token_only=False):
+def prepare(host, directory=None, *, token_only=False):
     address = local_ip(host)
-    directory = Path(directory)
+    directory = Path(directory) if directory is not None else credentials_dir(address)
     directory.mkdir(exist_ok=True, mode=0o700, parents=True)
     files = {} if token_only else _credentials(address)
     files['pairing.txt'] = (secrets.token_urlsafe(18) + '\n').encode('ascii')
@@ -78,7 +78,7 @@ def prepare(host, directory=CONFIG, *, token_only=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('ip', help='Stable private IPv4 address of this robot')
-    parser.add_argument('--config-dir', default=CONFIG, type=Path)
+    parser.add_argument('--config-dir', type=Path)
     parser.add_argument('--token-only', action='store_true',
                         help='Use your own server.crt and server.key, write only pairing.txt')
     args = parser.parse_args()

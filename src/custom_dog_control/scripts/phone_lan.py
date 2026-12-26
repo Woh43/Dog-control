@@ -30,6 +30,12 @@ def local_ip(host):
     return addr
 
 
+def credentials_dir(address: ipaddress.IPv4Address):
+    """Use one complete profile per bind address, with the original single-IP layout as default."""
+    profile = CONFIG / str(address)
+    return profile if profile.exists() or profile.is_symlink() else CONFIG
+
+
 def _web_root():
     script = Path(__file__).resolve()
     source = script.parents[1] / 'phone'
@@ -59,7 +65,7 @@ class LanServer:
         self.host, self.port = host, port
         self.on_frame, self.on_close, self.snapshot = on_frame, on_close, snapshot
         self.root = Path(root) if root is not None else _web_root()
-        self.config = Path(config_dir) if config_dir is not None else CONFIG
+        self.config = Path(config_dir) if config_dir is not None else credentials_dir(addr)
         self._thread = None
         self._ready = threading.Event()
         self._error = None

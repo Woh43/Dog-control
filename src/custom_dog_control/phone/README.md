@@ -39,6 +39,15 @@ python3 src/custom_dog_control/scripts/phone_gamepad.py --monitor --transport la
 3. 同一可信网络下，打开 `https://192.168.1.23:8443/`，允许访问本地网络。确认地址正确、证书通过验证，点“局域网 → 连接”，在控制机本地查看 `pairing.txt`，输入其中的配对密钥。不要把密钥放到网址、录屏或日志里。网页只把密钥提交给同源的 `/pad`，不会将它保存在浏览器本地存储。默认端口可用 `--lan-port` 指定。
 4. `--monitor` 只打印输入，不启用 ROS。此时速度显示横线，模型显示站姿预览。完成按键和断线检查后 Ctrl+C 退出。若访问不到，检查同网段、AP 客户端隔离、防火墙和证书对应的 IP。IP 更改或证书到期后需重新配置。要撤销密钥，先停桥，移走旧 `pairing.txt` 后运行 `--token-only` 并重新连接。
 
+如果控制机同时连接路由器并提供热点，可按 IP 分开保管证书和配对密钥。例如首次为热点配置时执行
+
+```bash
+python3 src/custom_dog_control/scripts/setup_phone_lan.py 192.168.78.1 \
+  --config-dir ~/.config/custom_dog_control/phone-lan/192.168.78.1
+```
+
+手机桥按绑定 IP 优先使用 `phone-lan/<IP>/` 下的整套文件。未配置对应目录时沿用 `phone-lan/`。换手机时连接同一热点，核对并安装热点的公开证书，使用该目录中的配对密钥，无需重新生成证书。
+
 ## 蓝牙首次配对
 
 控制机需支持 BLE 外设广播、BlueZ、`python3-dbus` 和 `python3-gi`，默认适配器为 `hci0`。在 iPhone 使用 [Bluefy](https://apps.apple.com/cn/app/bluefy-web-ble-browser/id1492822055)。可以先用局域网监视模式加载页面，等站姿图加载完成后再断开局域网会话、关闭监视器并在页面选蓝牙。蓝牙独立使用时，也可将以下静态文件按相同目录结构放在自己控制的可信 HTTPS 站点。页面加载后，蓝牙控制与反馈不依赖 Wi-Fi。若需离线使用请先打开页面，刷新或浏览器回收页面后需要重新加载。
@@ -153,7 +162,7 @@ Changed stick values are coalesced, with minimum gaps of 20 ms on LAN and 25 ms 
 
 The optional iPhone pad shows a static rendering of the original URDF and live base-frame velocity estimates from `/odom`. Left translates and right turns. There is no runtime mesh download or joint stream. LAN sends up to 12 updates/s and BLE polls at up to 5 Hz. Both transports use the full stick range, including after reconnecting. Partial travel remains proportional, and the controller still applies its deadband and safety limits. A valid robot `/battery_state` with a present battery and a 0–1 charge fraction appears at the lower left for up to five seconds. Without it, that corner stays blank. Missing speeds show dashes.
 
-- **LAN** requires python3-aiohttp and python3-cryptography for certificate setup. Substitute your stable private IPv4 address in the setup and monitor commands above. Verify the printed fingerprint and transfer only the public `dogpad-ca.cer` to the iPhone. Follow [Apple’s certificate trust guide](https://support.apple.com/en-us/102390) and remove the profile after use. Visit the robot’s trusted HTTPS page on port 8443 in Safari, choose LAN, and enter the private local pairing secret from `~/.config/custom_dog_control/phone-lan/pairing.txt`. No public exposure.
+- **LAN** requires python3-aiohttp and python3-cryptography for certificate setup. Substitute your stable private IPv4 address in the setup and monitor commands above. Verify the printed fingerprint and transfer only the public `dogpad-ca.cer` to the iPhone. Follow [Apple’s certificate trust guide](https://support.apple.com/en-us/102390) and remove the profile after use. Visit the robot’s trusted HTTPS page on port 8443 in Safari, choose LAN, and enter the private local pairing secret from `~/.config/custom_dog_control/phone-lan/pairing.txt`. No public exposure. For separate hotspot and LAN certificates, use `--config-dir ~/.config/custom_dog_control/phone-lan/<IP>` during setup, replacing `<IP>` with the bind address. The bridge uses the complete matching profile when present and the original directory otherwise.
 - **BLE** requires a peripheral-capable BlueZ adapter, python3-dbus, python3-gi, and [Bluefy](https://bluefy.app/guide.html) on iPhone. Use the same page or serve the five static files listed above over trusted HTTPS. With motors disconnected, use `--enroll` and verify the paired BlueZ identity before saving one address in `~/.config/custom_dog_control/phone.address`. Test with `--monitor`. Neither mode starts ROS. To switch in the page, provision both and run one bridge with `--transport both --lan-host 192.168.1.23`.
 
 Fortress accepts `phone_gamepad:=true` and a separate `--publish` bridge in an isolated simulation domain. Hardware uses `joy_source:=phone` with `phone_transport:=ble`, `lan` or `both`. LAN requires `phone_lan_host:=192.168.1.23`. Hardware launches its own bridge with startup alignment disabled and listens only to `/phone_joy`. Hold the top-right 标定 button for one second to calibrate, Stance to stand or park, Trot to enable walking, Passive to lie down or reset a fault. Releasing the sticks requests zero velocity. Disconnection or a 180 ms gap disarms the bridge and emits neutral once. The controller has a separate 200 ms input timeout. Reconnect centered and explicitly re-enable. Keep an independent physical emergency stop. Local browser and simulation checks do not validate the iPhone, real wireless latency, SBC load or robot motion.

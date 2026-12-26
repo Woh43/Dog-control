@@ -9,7 +9,7 @@ import ssl
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from phone_lan import ASSETS, LanServer, local_ip
@@ -17,6 +17,26 @@ from setup_phone_lan import prepare
 
 
 class Settings(unittest.TestCase):
+    def test_address_profiles_do_not_mix_credentials(self):
+        with tempfile.TemporaryDirectory() as temp, patch('phone_lan.CONFIG', Path(temp)):
+            default = Path(temp)
+            hotspot = default / '192.168.78.1'
+            hotspot.mkdir()
+            with redirect_stdout(io.StringIO()):
+                prepare('192.168.3.109', token_only=True)
+                prepare(hotspot.name, token_only=True)
+            self.assertTrue((hotspot / 'pairing.txt').is_file())
+            self.assertTrue((default / 'pairing.txt').is_file())
+            self.assertEqual(LanServer('192.168.3.109', 8443, None, None, None).config, default)
+            server = LanServer(hotspot.name, 8443, None, None, None)
+            self.assertEqual(server.config, hotspot)
+            explicit = LanServer(hotspot.name, 8443, None, None, None, config_dir=default)
+            self.assertEqual(explicit.config, default)
+            (hotspot / 'pairing.txt').unlink()
+            with self.assertRaises(FileNotFoundError) as error:
+                server.start()
+            self.assertEqual(Path(error.exception.filename), hotspot / 'pairing.txt')
+
     def test_opt_in_binding(self):
         for host in ('0.0.0.0', '8.8.8.8', '169.254.4.5', '::', '', 'localhost', '172.32.0.1'):
             with self.assertRaises(ValueError):
