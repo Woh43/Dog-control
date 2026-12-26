@@ -38,6 +38,7 @@ struct NmpcBackendConfig {
   double trot_feedforward_transition_s = 0.0;
   bool stance_reference_smoothing = false;
   bool smooth_swing_xy = false;
+  bool park_in_place = false;  // Use nominal XY only for the two scheduled parking swings.
   bool raibert_foot_placement = false;
   double nmpc_touchdown_weight = 0.;
   double rear_touchdown_backshift_m = 0.;
@@ -153,7 +154,7 @@ class NmpcBackend {
       const VelocityCommand& command, bool reanchor_position = false,
       bool reanchor_heading = false);
   // true 请求对角 Trot，false 请求四足站立；发出请求不代表新接触策略已经生效。
-  void RequestGait(bool trot);
+  void RequestGait(bool trot, const VelocityCommand& start_intent = {});
   // 仅撤销尚未起步的 Trot。若求解器已经进入对角相，则仍等到下一次落地。
   void CancelPendingTrot();
   // 接收并评估策略；成功时完整填写 output，失败时调用方不得使用本次 output。

@@ -29,7 +29,33 @@ fi
 export UNITREE_ACTUATOR_SDK_ROOT="${UNITREE_ACTUATOR_SDK_ROOT:-}"
 export CUSTOM_DOG_CONTROL_REAL_HARDWARE=1
 "${DOG_SCRIPTS_DIR}/check_dependencies.sh"
-python3 -c 'import evdev'
+joy_source=event
+phone_transport=ble
+for argument in "$@"; do
+  case "$argument" in
+    joy_source:=*) joy_source="${argument#joy_source:=}" ;;
+    phone_transport:=*) phone_transport="${argument#phone_transport:=}" ;;
+  esac
+done
+case "$joy_source" in
+  event) python3 -c 'import evdev' ;;
+  phone)
+    case "$phone_transport" in
+      ble|lan|both) ;;
+      *) echo 'ERROR: phone_transport must be ble, lan or both' >&2; exit 2 ;;
+    esac
+    if [[ "$phone_transport" != lan ]] &&
+        ! python3 -c 'import dbus, gi; from dbus.mainloop.glib import DBusGMainLoop; from gi.repository import GLib'; then
+      echo 'ERROR: Phone BLE requires python3-dbus and python3-gi.' >&2
+      exit 2
+    fi
+    if [[ "$phone_transport" != ble ]] && ! python3 -c 'from aiohttp import web'; then
+      echo 'ERROR: Phone LAN requires python3-aiohttp.' >&2
+      exit 2
+    fi
+    ;;
+  *) echo 'ERROR: joy_source must be event or phone' >&2; exit 2 ;;
+esac
 
 controller_prefix="$(ros2 pkg prefix custom_dog_control)"
 case "$controller_prefix" in

@@ -14,8 +14,7 @@ nmpc_wbc_controller:
     mpc_solver_threads: 3
     # 选择真机混合命令接口：关节目标 q/dq、FF、Kp/Kd；启动文件也会强制此模式。
     hardware_mode: real
-    # 真机按每条腿的名义足位计算落点，不叠加旧版后腿固定后移。
-    raibert_foot_placement: true
+    # 行走落点和四足承重交接继承公共配置，停车收脚不依赖行走时的 Raibert。
     # 真机无仿真位姿真值，只能使用 IMU＋关节反馈估计；不得把规划接触当成实测足底力。
     use_sim_ground_truth: false
     # SDK effort 的物理含义尚未标定，真机只记录反馈幅值。WBC 和发包各自约束命令力矩。
@@ -23,16 +22,23 @@ nmpc_wbc_controller:
     # 使用 event2joy 原始轴顺序与 LT 组合键；与公共文件的 legacy_joy_y_right 单轴符号开关不同。
     # 此布局中 vx=-LY、vy=-LX、yaw=-RX，已反射到 REP-103；需 START 标定后显式请求站立/Trot。
     legacy_joy_layout: true
-    # 左摇杆前推越过 8% 死区后请求 0.20–3.0 m/s，回中为零。倒车与横移独立限速。
-    # 手柄后拉请求 0.20–1.0 m/s，速度上限也适用于 /cmd_vel。
+    # 手柄单轴满量程与 legged_control 的 joy.yaml 一致。保留本机轴向、按键和 8% 死区。
+    # x 前进、x_reverse 后退、y 横移单位 m/s，yaw 偏航单位 rad/s。-1 表示沿用对应 /cmd_vel 限幅。
+    joystick_limit_x: 1.0
+    joystick_limit_x_reverse: 1.0
+    joystick_limit_y: 0.8
+    joystick_limit_yaw: 3.1415
+    # 死区外按轴线性换算后再判断。小于门槛的平移分量置零，等于门槛时允许移动。
+    # Trot 已使能时，轻推且无转向则零速踏步。摇杆回中按原逻辑停车或交回 /cmd_vel。
     joystick_min_forward_m_s: 0.20
-    velocity_limit_x: 3.0
     joystick_min_reverse_m_s: 0.20
+    joystick_min_lateral_m_s: 0.20
+    # 独立的 /cmd_vel 上限，单位 m/s、rad/s。该通道不使用手柄踏步门槛。
+    velocity_limit_x: 3.0
     velocity_limit_x_reverse: 1.0
     velocity_limit_y: 0.3
-    # 右摇杆水平轴控制偏航，单位 rad/s。
     velocity_limit_yaw: 3.0
-    # 微小倒车请求进入停车等待，起步和停车仍有独立门槛。
+    # 进入停车等待的平移速度门槛，单位 m/s。手柄持续请求原地踏步时不按零速自动停车。
     trot_exit_speed_m_s: 0.015
     # 禁用仿真趴姿保持；真机常规 PASSIVE/CALIBRATION/FAULT 禁止运动输出，发送停止包。
     simulation_passive_hold: false
@@ -63,8 +69,6 @@ nmpc_wbc_controller:
     wbc_hip_stiffness: 38.4
     wbc_joint_stiffness: 38.4
     wbc_calf_stiffness: 57.6
-    # WBC 单脚竖向力跟踪的残差乘数。切向力仍使用任务文件的接触力权重。
-    wbc_contact_normal_force_weight: 0.20
     # 策略高度低于名义值时，允许 WBC 高度任务请求更大的向上加速度修正。
     wbc_nominal_height_correction_limit_mps2: 2.5
     # 仅在四足稳定站立时同时平滑 WBC 与电机的关节位置和速度参考。

@@ -28,7 +28,7 @@ def main():
     profiles = yaml.safe_load(qos.read_text())
     if not isinstance(profiles, dict):
         raise RuntimeError(f'Invalid installed rosbag QoS map: {qos}')
-    for topic in ('/imu', '/joint_states', '/nmpc_wbc_controller/diagnostics'):
+    for topic in ('/imu', '/battery_state', '/joint_states', '/joy', '/phone_joy', '/nmpc_wbc_controller/diagnostics'):
         if profiles.get(topic, {}).get('reliability') != 'best_effort':
             raise RuntimeError(f'Installed QoS does not accept BEST_EFFORT on {topic}')
     for topic in ('/robot_description', '/tf_static'):

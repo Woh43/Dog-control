@@ -73,6 +73,30 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(data['abs_same_sample_ff_plus_pd_request_nm']['FR_calf_joint']['p95'], 5.)
         self.assertFalse(report['friction_identification']['identifiable_from_controller_diagnostics'])
 
+    def test_same_sample_component_budget_and_body_frame(self):
+        values = {item['key']: item['value'] for item in diagnostic('MPC_TROT', 1)['status'][0]['values']}
+        values.update(estimate_valid='true', base_vx_mps='-0.5', base_vy_mps='0.2',
+                      base_vz_mps='0.0', base_yaw_rad='3.141592653589793', base_pitch_rad='0',
+                      base_roll_rad='0', submitted_vx_mps='0.6', submitted_vy_mps='-0.2',
+                      controller_request_effort_nm=json.dumps([-3]*12),
+                      joint_effort_limits_nm=json.dumps([4, 0] + [4]*10))
+        data = analyzer.summarize([(1, 'test', values)])['by_active_mode']['MPC_TROT']
+        self.assertAlmostEqual(data['estimated_body_vx_mps']['mean'], .5)
+        self.assertAlmostEqual(data['body_vy_minus_submitted_mps']['mean'], 0)
+        self.assertAlmostEqual(data['body_vx_minus_submitted_mps']['mean'], -.1)
+        self.assertEqual(data['same_sample_l1_limit_ratio']['FR_thigh_joint']['samples'], 0)
+        self.assertEqual(data['same_sample_l1_limit_ratio']['FR_hip_joint']['samples'], 0)
+        self.assertEqual(data['same_sample_l1_limit_ratio']['FR_calf_joint']['mean'], 1.25)
+        self.assertEqual(data['abs_same_sample_ff_plus_pd_request_nm']['FR_calf_joint']['mean'], 1.)
+        del values['base_roll_rad']
+        self.assertIsNone(analyzer.body_velocity(values))
+
+    def test_fault_context_is_not_overwritten_by_latched_fault(self):
+        records = [(n, 'test', {'mode': 'FAULT', 'io_last_event': event})
+                   for n, event in enumerate(('deadline_exceeded', 'motor_error'))]
+        first = analyzer.summarize(records)['first_recorded_fault']
+        self.assertEqual(first['diagnostic_fields']['io_last_event'], 'deadline_exceeded')
+
     def test_old_log_without_joint_order_and_positions_keeps_mode_and_command(self):
         records = [(100, 'custom_dog_rs485', {'mode': 'MPC_STANCE', 'requested_vx_mps': '0.0'})]
         report = analyzer.summarize(records)

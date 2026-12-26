@@ -120,11 +120,14 @@ class NmpcWbcController final : public controller_interface::ControllerInterface
   double imu_orientation_prediction_s_ = 0.0;
 
   VelocityLimits velocity_limits_;
+  VelocityLimits joystick_limits_;
+  double joystick_min_lateral_m_s_ = 0.0;
   double joystick_min_forward_m_s_ = 0.0;
   double joystick_min_reverse_m_s_ = 0.0;
   VelocityCommandSelector velocity_command_selector_;
   TrotCommandThresholds trot_command_thresholds_;
   double joystick_deceleration_xy_ = 0.65;
+  double joystick_reverse_stop_deceleration_ = 0.0;
   double joystick_deceleration_yaw_ = 2.0;
   double command_timeout_s_ = 0.30;
   double joy_timeout_s_ = 0.30;
@@ -273,6 +276,7 @@ class NmpcWbcController final : public controller_interface::ControllerInterface
   TimingWindow<512> mpc_timing_;
   MotorPdWindowModel motor_pd_window_model_;
   MotorPdWindowBudget motor_pd_window_budget_;
+  double trot_thigh_torque_reserve_nm_ = 0.0;
   bool host_total_torque_command_ = false;
   HostTotalTorqueBudget host_total_torque_budget_;
 

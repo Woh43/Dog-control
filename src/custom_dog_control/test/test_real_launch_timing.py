@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Validate real launch parameter merging without launching nodes or opening IO."""
 
+from contextlib import closing, redirect_stderr, redirect_stdout
 import importlib.util
+import io
 import logging
 import re
 import runpy
 import numpy as np
 from pathlib import Path
 import shutil
+import sqlite3
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -57,6 +61,80 @@ class RealLaunchTimingTest(unittest.TestCase):
         return (config['controller_manager']['ros__parameters'],
                 config['nmpc_wbc_controller']['ros__parameters'])
 
+    def test_real_gamepad_sources_are_exclusive(self):
+        cfg = self.context.launch_configurations
+        cfg.update(start_joy='true', startup_alignment_enabled='true')
+        manager, event = self.configure()
+        self.assertFalse(event['phone_gamepad'])
+        self.assertEqual(event['joy_timeout_s'], .30)
+        self.assertEqual(cfg['real_startup_alignment_enabled'], 'true')
+        with patch.object(REAL, 'Node') as node:
+            self.assertEqual(REAL._gamepad_nodes(self.context), [node.return_value])
+            node.assert_called_once()
+            self.assertEqual(node.call_args.kwargs['executable'], 'event2joy.py')
+            condition = node.call_args.kwargs['condition']
+            self.assertTrue(condition.evaluate(self.context))
+            cfg['start_joy'] = 'false'
+            self.assertFalse(condition.evaluate(self.context))
+
+        cfg['joy_source'] = 'phone'
+        self.assertEqual(self.configure(), (manager, dict(event, phone_gamepad=True,
+                                                         legacy_joy_layout=True, joy_timeout_s=.20)))
+        self.assertEqual(cfg['real_startup_alignment_enabled'], 'false')
+        self.assertIn('/phone_joy', self.message)
+        with patch.object(REAL, 'Node') as node:
+            self.assertEqual(REAL._gamepad_nodes(self.context), [node.return_value])
+            node.assert_called_once_with(package='custom_dog_control', executable='phone_gamepad.py',
+                                         arguments=['--publish', '--transport', 'ble'], output='both')
+        cfg['joy_source'] = 'both'
+        with self.assertRaisesRegex(ValueError, 'joy_source'):
+            self.configure()
+
+    def test_phone_lan_and_both_share_one_gateway(self):
+        cfg = self.context.launch_configurations
+        cfg.update(joy_source='phone', phone_lan_host='192.168.1.20', startup_alignment_enabled='true')
+        for transport, port in (('lan', '8443'), ('both', '9443')):
+            with self.subTest(transport=transport), patch.object(REAL, 'Node') as node:
+                cfg['phone_transport'] = transport
+                if transport == 'both':
+                    cfg['phone_lan_port'] = port
+                _, controller = self.configure()
+                self.assertTrue(controller['phone_gamepad'])
+                self.assertEqual(controller['joy_timeout_s'], .20)
+                self.assertEqual(cfg['real_startup_alignment_enabled'], 'false')
+                self.assertEqual(REAL._gamepad_nodes(self.context), [node.return_value])
+                node.assert_called_once_with(
+                    package='custom_dog_control', executable='phone_gamepad.py', output='both',
+                    arguments=['--publish', '--transport', transport, '--lan-host', '192.168.1.20',
+                               '--lan-port', port])
+
+    def test_invalid_phone_transport_or_bind_address_fails_before_launch(self):
+        cfg = self.context.launch_configurations
+        for name, value in (('phone_transport', 'unknown'), ('phone_lan_host', ''),
+                            ('phone_lan_host', '0.0.0.0'), ('phone_lan_host', '8.8.8.8'),
+                            ('phone_lan_port', '0'), ('phone_lan_port', '65536'),
+                            ('phone_lan_port', 'not-a-port')):
+            with self.subTest(name=name, value=value), patch.object(REAL, 'Node') as node:
+                cfg.update(joy_source='phone', phone_transport='lan',
+                           phone_lan_host='10.0.0.5', phone_lan_port='8443')
+                cfg[name] = value
+                with self.assertRaisesRegex(ValueError, name):
+                    REAL._gamepad_nodes(self.context)
+                node.assert_not_called()
+
+    def test_fortress_phone_is_opt_in_and_uses_same_layout_and_timeout(self):
+        configure = runpy.run_path(str(PACKAGE / 'launch/fortress.launch.py'))['_configure_gamepad']
+        self.context.launch_configurations.update(legacy_joy_layout='false')
+        params = dict(joy_timeout_s=.30)
+        configure(params, self.context)
+        self.assertEqual(params, dict(legacy_joy_layout=False, phone_gamepad=False, joy_timeout_s=.30))
+        self.context.launch_configurations['phone_gamepad'] = 'true'
+        configure(params, self.context)
+        self.assertEqual(params, dict(legacy_joy_layout=True, phone_gamepad=True, joy_timeout_s=.20))
+        self.context.launch_configurations['phone_gamepad'] = 'unknown'
+        with self.assertRaisesRegex(ValueError, 'phone_gamepad'):
+            configure(params, self.context)
+
     def test_opt_in_profiles(self):
         self.context.launch_configurations['trot_stop_recovery'] = 'true'
         for name in ('baseline', 'load_transfer', 'wbc_smooth', 'compliant', 'optimized'):
@@ -66,7 +144,10 @@ class RealLaunchTimingTest(unittest.TestCase):
             self.assertEqual(cfg['trot_period_s'], .60)
             self.assertEqual(cfg['trot_feedforward_transition_s'], .012)
             self.assertEqual(cfg['trot_double_support_s'], .060 if experimental_transfer else .050)
-            self.assertEqual(cfg['wbc_contact_force_ramp_s'], .048 if experimental_transfer else 0.)
+            self.assertEqual(cfg['wbc_contact_force_ramp_s'], .048 if experimental_transfer else .040)
+            self.assertTrue(cfg['wbc_limit_trot_contact_reference'])
+            self.assertEqual(cfg['wbc_max_contact_force_feedback_az_mps2'], 2.)
+            self.assertEqual(cfg['wbc_contact_normal_force_weight'], .40)
             self.assertEqual(cfg['stand_up_hip_kp'], 200.)
             self.assertEqual(cfg['hardware_mode'], 'real')
             self.assertFalse(cfg['use_sim_ground_truth'])
@@ -77,9 +158,8 @@ class RealLaunchTimingTest(unittest.TestCase):
             if name == 'optimized':
                 self.assertEqual(cfg, dict(baseline, reverse_neutral_rearm=True, posture_recovery=True))
             self.assertEqual(cfg['wbc_joint_damping'], 2.2)
-            if name != 'optimized':
-                self.assertEqual(cfg.get('wbc_redistribute_trot_load', False), name != 'baseline')
-                self.assertEqual(cfg['wbc_use_joint_acceleration_decision'], name in ('wbc_smooth','compliant'))
+            self.assertTrue(cfg['wbc_redistribute_trot_load'])
+            self.assertEqual(cfg['wbc_use_joint_acceleration_decision'], name != 'load_transfer')
             self.assertEqual(cfg['wbc_hip_stiffness'], 34.56 if name == 'compliant' else 38.4)
         self.context.launch_configurations['control_profile'] = 'unknown'
         with self.assertRaises(ValueError):
@@ -99,6 +179,9 @@ class RealLaunchTimingTest(unittest.TestCase):
         self.assertTrue(controller['legacy_joy_layout'])
         self.assertEqual(controller['joystick_min_forward_m_s'], .20)
         self.assertEqual(controller['joystick_deceleration_xy'], .65)
+        self.assertEqual(controller['joystick_reverse_stop_deceleration'], 1.30)
+        self.assertEqual(controller['wbc_support_torque_continuity_weight'], 2.)
+        self.assertEqual(controller['trot_thigh_torque_reserve_nm'], 3.)
         self.assertEqual(controller['joystick_deceleration_yaw'], 2.0)
         self.assertEqual(controller['velocity_limit_x_reverse'], 1.0)
         self.assertEqual(controller['joystick_min_reverse_m_s'], .20)
@@ -112,7 +195,12 @@ class RealLaunchTimingTest(unittest.TestCase):
 
     def test_run_dog_joystick_limits_are_independent_of_simulation(self):
         common = yaml.safe_load((PACKAGE / 'config/controllers.yaml').read_text())
-        self.assertEqual(common['nmpc_wbc_controller']['ros__parameters']['velocity_limit_y'], .3)
+        limits = {f'joystick_limit_{axis}': val for axis, val in
+                  zip(('x', 'x_reverse', 'y', 'yaw'), (1., 1., .8, 3.1415))}
+        limits.update({f'joystick_min_{direction}_m_s': .2 for direction in ('forward', 'reverse', 'lateral')})
+        for key, value in limits.items():
+            self.assertEqual(common['nmpc_wbc_controller']['ros__parameters'][key], value)
+            common['nmpc_wbc_controller']['ros__parameters'][key] = .05
         common['nmpc_wbc_controller']['ros__parameters'].update(
             legacy_joy_layout=False, joystick_min_forward_m_s=0.0,
             velocity_limit_x=2.0, velocity_limit_x_reverse=0.2,
@@ -121,6 +209,8 @@ class RealLaunchTimingTest(unittest.TestCase):
         profile.write_text(yaml.safe_dump(common))
         self.context.launch_configurations['trot_stop_recovery'] = 'true'
         _, controller = self.configure(common_file=profile)
+        for key, value in limits.items():
+            self.assertEqual(controller[key], value)
         self.assertTrue(controller['legacy_joy_layout'])
         self.assertEqual(controller['joystick_min_forward_m_s'], .20)
         self.assertEqual([controller[f'velocity_limit_{axis}']
@@ -160,22 +250,24 @@ class RealLaunchTimingTest(unittest.TestCase):
     def test_real_raibert_default_and_single_launch_override(self):
         self.context.launch_configurations['trot_stop_recovery'] = 'true'
         _, baseline = self.configure()
-        self.assertIs(baseline['raibert_foot_placement'], True)
+        self.assertIs(baseline['raibert_foot_placement'], False)
         self.assertIs(baseline['park_in_place'], True)
         self.assertIs(baseline['posture_recovery'], True)
         self.assertIs(baseline['stop_contact_transfer'], True)
-        self.assertIn('Raibert placement True', self.message)
-        self.assertIs(baseline['smooth_swing_xy'], True)
+        self.assertIn('Raibert placement False', self.message)
+        self.assertIs(baseline['smooth_swing_xy'], False)
         for value in ('true', 'false'):
             self.context.launch_configurations['raibert_foot_placement'] = value
             _, cfg = self.configure()
-            self.assertEqual(cfg, dict(baseline, raibert_foot_placement=value == 'true'))
+            self.assertEqual(cfg, dict(baseline, raibert_foot_placement=value == 'true',
+                                       smooth_swing_xy=value == 'true'))
             self.assertIn(f"Raibert placement {value == 'true'}", self.message)
         self.context.launch_configurations['raibert_foot_placement'] = 'unknown'
         with self.assertRaises(ValueError):
             self.configure()
 
     def test_touchdown_cost_weight_requires_raibert_and_preserves_other_settings(self):
+        self.context.launch_configurations['raibert_foot_placement'] = 'true'
         _, baseline = self.configure()
         self.assertEqual(baseline['nmpc_touchdown_weight'], 0.)
         for value in ('30', '0'):
@@ -197,7 +289,7 @@ class RealLaunchTimingTest(unittest.TestCase):
         self.assertEqual(controller['nominal_height_m'], .32)
         self.assertEqual(controller['nominal_joint_positions'], nominal)
         self.assertIs(controller['stance_recenter'], True)
-        self.assertIs(controller['smooth_swing_xy'], True)
+        self.assertIs(controller['smooth_swing_xy'], False)
         self.assertAlmostEqual(controller['rear_touchdown_backshift_m'], 0.030)
         for filename, key, offset in [('reference.info', 'defaultJointState', 0),
                                       ('task.info', 'initialState', 12)]:
@@ -321,6 +413,127 @@ class RealLaunchTimingTest(unittest.TestCase):
 
 
 class MeasurementReplayTest(unittest.TestCase):
+    @staticmethod
+    def _exporter():
+        tools = PACKAGE.parents[1] / 'tools'
+        with patch.object(sys, 'path', [str(tools), *sys.path]):
+            return runpy.run_path(str(tools / 'export_sim_measurements.py'))
+
+    @staticmethod
+    def _imu_bag(path, defect='', timing=True):
+        # Exercise the actual SQLite/CDR exporter without starting a ROS node.
+        from rclpy.serialization import serialize_message
+        from sensor_msgs.msg import Imu
+        from std_msgs.msg import Int64MultiArray
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript("""
+                CREATE TABLE topics (id INTEGER, name TEXT, type TEXT);
+                CREATE TABLE messages (id INTEGER, topic_id INTEGER, timestamp INTEGER, data BLOB);
+                INSERT INTO topics VALUES (1, '/imu', 'sensor_msgs/msg/Imu');
+            """)
+            if timing:
+                db.execute("INSERT INTO topics VALUES (2, '/imu/timing', 'std_msgs/msg/Int64MultiArray')")
+            for i in range(260):
+                m = Imu()
+                stamp = 1_000_000_000 + (i//2) * 5_000_000
+                received = 1_000_000_000 + i * 2_500_000
+                m.header.frame_id = 'base'
+                m.header.stamp.sec, m.header.stamp.nanosec = divmod(stamp, 10**9)
+                m.orientation.w = 1.
+                m.linear_acceleration.z = 9.81
+                m.angular_velocity.x = .12 if defect == 'rotation' else (i % 5) * .0001
+                if defect == 'gap' and i in (64, 65):
+                    continue
+                if i == 64 and defect == 'impact':
+                    m.linear_acceleration.x = 1.
+                if i == 64 and defect == 'unpaired':
+                    m.orientation.x = .001
+                if i in (64, 65) and defect == 'tilt':
+                    m.orientation.y = .015
+                db.execute('INSERT INTO messages VALUES (?, 1, ?, ?)',
+                           (i, received + 2000, serialize_message(m)))
+                if timing:
+                    raw = i * 2500 + (2500 if i == 64 and defect == 'device' else 0)
+                    data = [raw, (i//2)*5000, received, stamp, received + 200]
+                    db.execute('INSERT INTO messages VALUES (?, 2, ?, ?)',
+                               (i+260, received + 1000, serialize_message(Int64MultiArray(data=data))))
+            db.commit()
+
+    def test_imu_only_export_and_replay(self):
+        export = self._exporter()['main']
+        replay = runpy.run_path(str(PACKAGE/'launch/simulation_measurements.py'))
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            bag, source = root / 'bag.db3', root / 'residual.npz'
+            self._imu_bag(bag)
+            # Both receipt window boundaries bisect an AHRS pair.
+            times = ['--imu-ns', '1002502000', '1647502000']
+            export(['--imu-only', str(bag), str(source), *times])
+            with np.load(source, allow_pickle=False) as data:
+                self.assertCountEqual(data.files, replay['IMU_FIELDS'])
+                self.assertEqual(data['gyro_rad_s'].shape, (256, 3))
+                np.testing.assert_allclose(data['gyro_rad_s'].mean(axis=0), 0., atol=1e-12)
+            for scenario in ('joints', 'timing', 'combined', 'jump'):
+                with self.assertRaisesRegex(ValueError, 'IMU-only'):
+                    replay['prepare'](source, root, scenario, 3)
+            self.assertFalse((root/'motors.bin').exists())
+            for scenario in ('clean', 'imu', 'imu'):
+                replay['prepare'](source, root, scenario, 3, samples=137)
+                np.testing.assert_array_equal(np.fromfile(root/'motors.bin'), np.zeros(137 * 25))
+                result = np.load(root/'imu.npy')
+                self.assertEqual(result.shape, (274, 9))
+                if scenario == 'clean':
+                    self.assertFalse(result.any())
+                    previous = None
+                else:
+                    self.assertTrue(result[:, 0].any())
+                    if previous is not None:
+                        np.testing.assert_array_equal(previous, result)
+                    previous = result
+
+    def test_export_rejects_bad_clock_pairing_or_motion(self):
+        inertial = self._exporter()['inertial']
+        with tempfile.TemporaryDirectory() as tmp:
+            for defect, reason in [('gap', 'discontinuous'), ('device', '/imu/timing'),
+                                   ('unpaired', 'paired'), ('rotation', 'nonstationary'),
+                                   ('impact', 'nonstationary'), ('tilt', 'nonstationary')]:
+                with self.subTest(defect=defect):
+                    bag = Path(tmp)/f'{defect}.db3'
+                    self._imu_bag(bag, defect, timing=defect == 'device')
+                    with self.assertRaisesRegex(ValueError, reason):
+                        inertial(bag, (0, 2_000_000_000))
+
+    def test_export_motor_measurements_require_explicit_trace(self):
+        export = self._exporter()['main']
+        with tempfile.TemporaryDirectory() as tmp, redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            bag, source = root / 'legacy.db3', root / 'full.npz'
+            self._imu_bag(bag, timing=False)
+            args = [str(bag), str(root), str(source), '--imu-ns', '0', '2000000000']
+            for invalid in (args, [str(bag), *args[2:]], ['--imu-only', *args]):
+                with self.assertRaises(SystemExit):
+                    export(invalid)
+            self.assertFalse(source.exists())
+            actuator = Mock(return_value=dict(q_rad=np.zeros((64, 12)), trot_bout=np.zeros(128)))
+            with patch.dict(export.__globals__, actuator=actuator):
+                export([*args, '--motor-ns', '0', '100', '--motor-ns', '200', '300'])
+            actuator.assert_called_once_with(root, [[0, 100], [200, 300]])
+
+    def test_imu_only_file_rejects_invalid_arrays_and_partial_motor_capture(self):
+        prepare = runpy.run_path(str(PACKAGE/'launch/simulation_measurements.py'))['prepare']
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'data.npz'
+            data = dict(gyro_rad_s=np.zeros((128,3)), accel_mps2=np.zeros((128,3)),
+                        ahrs_body_rotvec_rad=np.zeros((128,3)), ahrs_update=np.arange(128)%2 == 0)
+            mismatched = data['ahrs_body_rotvec_rad'].copy()
+            mismatched[1, 1] = .001
+            for invalid in (dict(ahrs_body_rotvec_rad=mismatched), dict(ahrs_update=~data['ahrs_update']),
+                            dict(accel_mps2=np.full((128,3), np.nan)), dict(gyro_rad_s=np.ones((128,3))),
+                            dict(accel_mps2=np.zeros((64,3))), dict(q_rad=np.zeros((64,12)))):
+                np.savez(path, **dict(data, **invalid))
+                with self.assertRaises(ValueError):
+                    prepare(path, tmp, 'imu', 1, 128)
+
     def test_imu_sampling_on_one_millisecond_world(self):
         from sensor_msgs.msg import Imu
         bridge = runpy.run_path(str(PACKAGE/'scripts/simulation_imu_replay.py'))['ImuReplay']
@@ -365,6 +578,9 @@ class MeasurementReplayTest(unittest.TestCase):
                 return np.fromfile(tmp/'motors.bin').reshape(-1,25), np.load(tmp/'imu.npy')
 
             motor, imu = sample('combined')
+            # The complete-capture seed must reproduce the pre-IMU-only draws.
+            np.testing.assert_array_equal(motor[::64, 1], [158., 186., 178., 130.])
+            np.testing.assert_array_equal(imu[::128, 0], [127., 11., 59., 79.])
             self.assertTrue(np.all(motor[:,0] == 6.))
             np.testing.assert_array_equal(motor[:,1:13], -motor[:,13:])
             np.testing.assert_array_equal(np.diff(motor[:,1].reshape(-1,64), axis=1), 1.)

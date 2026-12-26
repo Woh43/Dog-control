@@ -458,6 +458,32 @@ TEST(ReferenceGeometry, RaibertResetsEachFootToItsOwnNominalInTheLandingHeading)
         EXPECT_LT((foot(ref, i) - foot(measured, i)).norm(), .0001);
     }
   }
+  // With no walking override, neither the policy bias nor the legacy rear
+  // offset may leak into the two parking swings. Resume mid-swing as above.
+  StopLandingReference parking_only(robot.pin, slots, true, .030);
+  parking_only.ConfigureNominalFeet(kDefaultNominalJointPositions);
+  for (auto mode : {kTrotFrRlMode, kTrotFlRrMode}) {
+    p.mode = mode;
+    p.touchdown_time_s += .30;
+    p.observation_time = p.touchdown_time_s - .25;
+    auto walking = measured;
+    walking(6 + slots[0]) += .025;
+    const auto unmodified = walking;
+    EXPECT_FALSE(parking_only.FinishingParkingSwing(mode));
+    ASSERT_EQ(parking_only.ShapeSwing(p, measured, lower, upper, walking, {}, true, {}, false), 0u);
+    EXPECT_TRUE(walking.isApprox(unmodified));
+    for (double phase : {0., .55, .98}) {
+      p.observation_time = p.touchdown_time_s - (1. - phase) * .25;
+      auto ref = measured;
+      StopSwingDescent park;
+      park.nominal_step = phase == 0.;
+      ASSERT_EQ(parking_only.ShapeSwing(p, measured, lower, upper, ref, park, true, {}, false), 2u);
+      EXPECT_TRUE(parking_only.FinishingParkingSwing(mode));
+      for (std::size_t i = 0; i < kLegCount; ++i)
+        EXPECT_LT((foot(ref, i) - foot(measured, i)).norm(), .0001);
+    }
+    EXPECT_FALSE(parking_only.FinishingParkingSwing(kStanceMode));
+  }
   // A different nominal hip must move only that foot. The reference
   // should brake an overspeed and move behind the hip for acceleration.
   measured(0) = p.touchdown_q[3] = measured(20) = measured(21) = measured(22) = 0.;

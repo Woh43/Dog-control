@@ -125,10 +125,33 @@ def joint_metrics(values):
     kd = joint_vector(values, 'controller_request_kd_nm_s_rad')
     eq = joint_vector(values, 'controller_request_position_rad') - joint_vector(values, 'joint_position_rad')
     edq = joint_vector(values, 'controller_request_velocity_rad_s') - joint_vector(values, 'joint_velocity_rad_s')
-    pd = np.where(kp == 0, 0., kp * eq) + np.where(kd == 0, 0., kd * edq)
+    p = np.where(kp == 0, 0., kp * eq)
+    d = np.where(kd == 0, 0., kd * edq)
+    limits = joint_vector(values, 'joint_effort_limits_nm')
+    # Cancellation is valid for the same-sample sum, but not for an L1 budget.
+    # Neither proves which command reached the motor after transport and limiting.
+    ratio = np.divide(abs(ff) + abs(p) + abs(d), limits, out=np.full(12, np.nan),
+                      where=valid & np.isfinite(limits) & (limits > 0))
     return {'abs_position_error_rad': np.where(valid & (kp > 0), abs(eq), np.nan),
             'abs_velocity_error_rad_s': np.where(valid & (kd > 0), abs(edq), np.nan),
-            'abs_same_sample_ff_plus_pd_request_nm': np.where(valid, abs(ff + pd), np.nan)}
+            'abs_same_sample_p_request_nm': np.where(valid, abs(p), np.nan),
+            'abs_same_sample_d_request_nm': np.where(valid, abs(d), np.nan),
+            'same_sample_l1_limit_ratio': ratio,
+            'abs_same_sample_ff_plus_pd_request_nm': np.where(valid, abs(ff + p + d), np.nan)}
+
+
+def body_velocity(values):
+    """Rotate the world-frame estimate with the same R_zyx.T as /odom."""
+    keys = ('base_vx_mps', 'base_vy_mps', 'base_vz_mps',
+            'base_yaw_rad', 'base_pitch_rad', 'base_roll_rad')
+    if any(values.get(k) in (None, 'null') for k in keys):
+        return None
+    x, y, z, yaw, pitch, roll = (float(values[k]) for k in keys)
+    if not all(map(math.isfinite, (x, y, z, yaw, pitch, roll))):
+        return None
+    x, y = math.cos(yaw)*x + math.sin(yaw)*y, -math.sin(yaw)*x + math.cos(yaw)*y
+    x, z = math.cos(pitch)*x - math.sin(pitch)*z, math.sin(pitch)*x + math.cos(pitch)*z
+    return x, math.cos(roll)*y + math.sin(roll)*z
 
 
 def summarize(records):
@@ -145,16 +168,30 @@ def summarize(records):
         mode_counts[mode] += 1
         if mode == 'FAULT' and first_fault is None:
             first_fault = {'diagnostic_stamp_ns': stamp, 'reason': values.get('controller_fault_reason')}
+            # Keep the first observed snapshot. Latched FAULT samples may
+            # report unrelated, later transport events.
+            keys = ('communication_ok', 'io_last_event', 'io_event_joint', 'io_motor_error',
+                    'io_period_ms', 'io_timeout_count', 'imu_valid', 'imu_age_s', 'mpc_solver_healthy')
+            first_fault['diagnostic_fields'] = {k: values[k] for k in keys if k in values}
         if mode not in ACTIVE:
             continue
         data = by_mode[mode]
         for key in ('requested_vx_mps', 'requested_vy_mps', 'requested_yaw_rad_s',
-                    'control_period_ms', 'mpc_policy_age_s'):
+                    'submitted_vx_mps', 'submitted_vy_mps', 'submitted_yaw_rad_s',
+                    'control_period_ms', 'mpc_policy_age_s', 'mpc_solve_ms', 'wbc_solve_ms',
+                    'io_period_ms', 'imu_age_s'):
             data[key].append(float(values[key]) if values.get(key) not in (None, 'null') else math.nan)
         if values.get('estimate_valid') == 'true':
-            for key in ('base_z_m', 'base_vx_mps', 'base_vy_mps'):
+            for key in ('base_z_m', 'base_vx_mps', 'base_vy_mps', 'rear_knee_clearance_est_m'):
                 if values.get(key) not in (None, 'null'):
                     data[key].append(float(values[key]))
+            velocity = body_velocity(values)
+            if velocity is not None:
+                for axis, speed in zip(('x', 'y'), velocity):
+                    data[f'estimated_body_v{axis}_mps'].append(speed)
+                    target = data[f'submitted_v{axis}_mps'][-1]
+                    if math.isfinite(target):
+                        data[f'body_v{axis}_minus_submitted_mps'].append(speed - target)
         if values.get('joint_array_order') != ORDER:
             order_skipped[mode] += 1
             continue
@@ -173,7 +210,7 @@ def summarize(records):
         'joint_records_skipped_unknown_order_by_mode': order_skipped,
         'friction_identification': {'identifiable_from_controller_diagnostics': False,
             'reason': 'Controller/SDK efforts lack independently calibrated joint output torque and separated gravity, inertia and external loads. No Fc/B estimates.'},
-        'scope': 'Retained diagnostic samples only. Torques are host requests. Position/velocity errors require enabled Kp/Kd respectively. Base velocity is estimated in the world frame; commands are in the body frame. Diagnostic sampling can miss events and inter-sample peaks.'})
+        'scope': 'Retained diagnostics only. L1 uses (|FF|+|P|+|D|)/limit at the host sample, before any hardware limiting. Torques are requests. Base velocity is world-frame. Body velocity and submitted commands are body-frame. Errors include transients. Diagnostics may miss peaks.'})
 
 
 def analyze(path):

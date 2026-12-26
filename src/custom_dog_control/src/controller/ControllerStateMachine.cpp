@@ -164,7 +164,7 @@ void NmpcWbcController::UpdateLocomotionSupervisor(
   }
 
   const auto request_gait = [&](bool trot) {
-    backend_->RequestGait(trot);
+    backend_->RequestGait(trot, selected_velocity_intent_);
     gait_request_policy_sequence_ = policy.sequence;
     last_gait_dwell_started_ros_s_ = gait_condition_since_seconds_;
     last_gait_request_ros_s_ = now_seconds;
@@ -187,8 +187,11 @@ void NmpcWbcController::UpdateLocomotionSupervisor(
       (estimate_.valid && estimate_.foot_vertical.valid && dt > 0. && dt <= .020 &&
        StanceSupportGuard::GeometrySafe(estimate_.euler_zyx.y(), estimate_.foot_vertical.rear_knee_clearance_m) &&
        (gait_transition_ == GaitTransition::STARTING_TROT || stance_support_guard_.ready()));
+  // Only a fresh selected stick can ask for continued stepping at zero speed.
+  // A centered or stale stick still follows the regular parking path.
+  const bool step_in_place = trot_enabled_ && intent.active && velocity_command_selector_.step_in_place();
   const bool wants_trot = start_permitted && !attitude_guard_.active() && trot_enabled_ && intent.active &&
-      (live_axis(command.vx, intent.vx, gates.entry_speed_m_s, gates.exit_speed_m_s) ||
+      (step_in_place || live_axis(command.vx, intent.vx, gates.entry_speed_m_s, gates.exit_speed_m_s) ||
        live_axis(command.vy, intent.vy, gates.entry_speed_m_s, gates.exit_speed_m_s) ||
        live_axis(command.yaw, intent.yaw, gates.entry_yaw_rate_rad_s, gates.exit_yaw_rate_rad_s));
   // Cancellation and a fresh diagonal policy can cross in either order.
@@ -302,7 +305,7 @@ void NmpcWbcController::UpdateLocomotionSupervisor(
   // A manual stance request brakes through SelectVelocityCommand too.
   // Do not count that moving swing as a step in place.
   const bool stop_requested = (!park_in_place_ && !trot_enabled_) ||
-      IsBelowTrotExitThreshold(command, trot_command_thresholds_) || !command.active;
+      (!step_in_place && IsBelowTrotExitThreshold(command, trot_command_thresholds_)) || !command.active;
   // A live input can cancel the neutral dwell before the asynchronous
   // STANCE request. Once sent, wait for safe support rather than racing it.
   const auto& submitted = last_submitted_velocity_;
@@ -366,6 +369,9 @@ bool NmpcWbcController::ApplyStateMachine(
       request == RequestedMode::CALIBRATE;
 
   if (request == RequestedMode::ESTOP) {
+    if (mode_ != OperatingMode::FAULT && controller_fault_reason_.empty()) {
+      controller_fault_reason_ = "Software emergency stop";
+    }
     TransitionTo(OperatingMode::FAULT, now_seconds);
   }
   if (mode_ == OperatingMode::FAULT) {
@@ -633,6 +639,7 @@ bool NmpcWbcController::ApplyStateMachine(
     prone_return_.Ready(false, dt);
     ++consecutive_wbc_failures_;
     if (consecutive_wbc_failures_ >= max_consecutive_wbc_failures_) {
+      controller_fault_reason_ = "WBC consecutive failures";
       RCLCPP_ERROR(
           get_node()->get_logger(),
           "WBC failed for %d consecutive control cycles; entering FAULT",

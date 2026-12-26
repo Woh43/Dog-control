@@ -67,9 +67,9 @@ void NmpcWbcController::GroundTruthCallback(
 void NmpcWbcController::JoyCallback(
     const sensor_msgs::msg::Joy::SharedPtr message) {
   JoyInput input = MapJoystickInput(
-      message->axes, message->buttons, velocity_limits_, legacy_joy_layout_,
+      message->axes, message->buttons, joystick_limits_, legacy_joy_layout_,
       legacy_joy_y_right_, get_node()->get_clock()->now().seconds(), joystick_min_forward_m_s_,
-      joystick_min_reverse_m_s_);
+      joystick_min_reverse_m_s_, joystick_min_lateral_m_s_);
   const auto& source_stamp = message->header.stamp;
   if (source_stamp.sec >= 0 && source_stamp.nanosec < 1000000000U) {
     input.source_stamp_seconds = source_stamp.sec + 1e-9 * source_stamp.nanosec;
@@ -92,8 +92,11 @@ void NmpcWbcController::CmdVelCallback(
 
 VelocityCommand NmpcWbcController::SelectVelocityCommand(
     const JoyInput& joy, const VelocityCommand& cmd_vel, double now_seconds, double dt) {
-  selected_velocity_intent_ = ClampVelocity(velocity_command_selector_.Select(
-      joy, cmd_vel, now_seconds, joy_timeout_s_, command_timeout_s_), velocity_limits_);
+  const auto selected = velocity_command_selector_.Select(
+      joy, cmd_vel, now_seconds, joy_timeout_s_, command_timeout_s_);
+  const auto& limits = velocity_command_selector_.last_source_was_joystick()
+      ? joystick_limits_ : velocity_limits_;
+  selected_velocity_intent_ = ClampVelocity(selected, limits);
   if (prone_return_.pending() || mode_ == OperatingMode::LIE_DOWN) {
     // Neither the stick nor /cmd_vel may restart a gait during manual parking.
     selected_velocity_intent_ = {};
@@ -108,6 +111,7 @@ VelocityCommand NmpcWbcController::SelectVelocityCommand(
     const double age = now_seconds - stamp;
     if (reverse_motion_guard_.ObserveNeutral(stamp,
             input.active && age >= 0 && age <= (reverse_from_joy_ ? joy_timeout_s_ : command_timeout_s_)
+            && (!reverse_from_joy_ || !joy.step_in_place)
             && target.vx >= 0. && input.vy == 0. && input.yaw == 0., input.vx)) {
       limited_command_.vx = std::max(0., limited_command_.vx);
       RCLCPP_INFO(get_node()->get_logger(), "Reverse ready after neutral");
@@ -125,8 +129,7 @@ VelocityCommand NmpcWbcController::SelectVelocityCommand(
       }
     }
     const double foot_speed = translation + radius * std::abs(target.yaw);
-    const double budget = std::max({translation, velocity_limits_.vx, velocity_limits_.vy,
-                                   radius * velocity_limits_.yaw});
+    const double budget = std::max({translation, limits.vx, limits.vy, radius * limits.yaw});
     const double scale = std::min(1.0, budget / foot_speed);
     target.vx *= scale;
     target.vy *= scale;
@@ -149,12 +152,20 @@ VelocityCommand NmpcWbcController::SelectVelocityCommand(
                                 ? last_submitted_velocity_ : limited_command_;
     const bool allow_floor = attitude_guard_.allowForwardFloor() && !motion_height_guard_.active() &&
         !reverse_motion_guard_.braking();
+    // Use a dedicated release rate only for straight reverse stops. Do not
+    // change the rates for reversals, turning, or supervised recovery.
+    const bool reverse_stop = previous_vx < 0. && target.vx == 0. && target.vy == 0. && target.yaw == 0. &&
+        submitted.vy == 0. && submitted.yaw == 0. && !attitude_guard_.active() &&
+        !motion_height_guard_.active() && !reverse_motion_guard_.braking();
+    const double brake_x = reverse_stop && joystick_reverse_stop_deceleration_ > 0.
+        ? joystick_reverse_stop_deceleration_ : joystick_deceleration_xy_;
     limited_command_.vx = SlewJoystickAxis(previous_vx, target_vx, submitted.vx,
-        longitudinal_acceleration, joystick_deceleration_xy_, dt,
+        longitudinal_acceleration, brake_x, dt,
         velocity_limits_.acceleration_x_reverse,
         allow_floor ? joystick_min_forward_m_s_ : 0., allow_floor ? joystick_min_reverse_m_s_ : 0.);
     limited_command_.vy = SlewJoystickAxis(limited_command_.vy, target.vy, submitted.vy,
-        velocity_limits_.acceleration_xy, joystick_deceleration_xy_, dt);
+        velocity_limits_.acceleration_xy, joystick_deceleration_xy_, dt, std::nullopt,
+        allow_floor ? joystick_min_lateral_m_s_ : 0., allow_floor ? joystick_min_lateral_m_s_ : 0.);
     limited_command_.yaw = SlewJoystickAxis(limited_command_.yaw, target.yaw, submitted.yaw,
         velocity_limits_.acceleration_yaw, joystick_deceleration_yaw_, dt);
   } else {

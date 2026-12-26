@@ -62,6 +62,10 @@ class ControlWorkload {
     config_.trot_period_s = p_["trot_period_s"].as<double>();
     config_.trot_double_support_s = Read("trot_double_support_s", dog::kTrotDoubleSupportSeconds);
     config_.contact_force_ramp_s = Read("wbc_contact_force_ramp_s", 0.0);
+    config_.max_contact_force_feedback_az_mps2 = Read("wbc_max_contact_force_feedback_az_mps2", 0.);
+    config_.limit_trot_contact_reference = p_["wbc_limit_trot_contact_reference"].as<bool>(false) ||
+        config_.max_contact_force_feedback_az_mps2 > 0.;
+    config_.redistribute_trot_load = p_["wbc_redistribute_trot_load"].as<bool>(false);
     config_.nominal_height_m = p_["nominal_height_m"].as<double>();
     config_.max_hip_angle_rad = p_["locomotion_max_hip_angle_rad"].as<double>();
     config_.joint_limit_margin_rad = p_["locomotion_joint_limit_margin_rad"].as<double>();
@@ -70,6 +74,7 @@ class ControlWorkload {
     config_.max_nominal_height_correction_mps2 = p_["wbc_nominal_height_correction_limit_mps2"].as<double>();
     config_.use_joint_acceleration_decision = p_["wbc_use_joint_acceleration_decision"].as<bool>();
     config_.contact_normal_force_weight = p_["wbc_contact_normal_force_weight"].as<double>(-1.0);
+    config_.support_torque_continuity_weight = Read("wbc_support_torque_continuity_weight", 0.0);
     config_.nominal_joint_reference = p_["wbc_nominal_joint_reference"].as<bool>();
     config_.host_total_torque_command = p_["host_total_torque_command"].as<bool>();
     config_.motor_pd_window_model.horizon_seconds = p_["motor_pd_budget_horizon_s"].as<double>();

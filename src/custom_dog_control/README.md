@@ -23,22 +23,26 @@ ROS 2 Humble 四足模型式 NMPC＋WBC 控制包。真机与 Gazebo 复用控�
 | 站姿 | 地面到 `base` 原点 0.32 m；名义髋角 0 rad，左右足心间距约 0.2787 m |
 | PD 起身／起身稳定 | 髋／大腿／小腿 Kp **66／66／99**，Kd 均为 **1.2**；可能受预算缩放 |
 | MPC_STANCE／TROT 关节 PD | 髋／大腿／小腿 Kp **38.4／38.4／57.6**，Kd 均为 **2.2**；可能受预算缩放 |
-| 公共速度限制 | 手柄前推 0.20–3.0 m/s，手柄倒车 0.20–1.0 m/s，侧向 ±0.3 m/s，偏航 ±3.0 rad/s |
+| 手柄速度 | 手柄前后 ±1.0 m/s，左右 ±0.8 m/s，偏航 ±3.1415 rad/s。Trot 使能后，轻推且两轴均低于 0.20 m/s 时原地踏步，回中停车 |
 | 速度变化率限制 | 平移 0.40 m/s²，倒车 0.24 m/s²，偏航 2.0 rad/s² |
-| 手柄减速 | 平移 0.65 m/s²，偏航 2.0 rad/s²，从最近提交给 NMPC 的速度参考减速 |
+| 手柄减速 | 直线倒车收至零 1.30 m/s²，其余平移 0.65 m/s²，偏航 2.0 rad/s²，从最近提交给 NMPC 的速度参考减速 |
 | Trot 启停滞回 | 平移单轴进入 0.020 m/s，退出真机 0.015 m/s、仿真 0.010 m/s。偏航 0.05／0.025 rad/s；仍需驻留和新策略确认 |
 | 关节目标速度变化率限制 | 400 rad/s²；用于 WBC 和电机 `dq_des` |
 | 名义高度加速度修正 | 真机上限 2.5 m/s²，仿真上限 2.0 m/s² |
 | 横向参考位置误差记忆 | 上限 0.04 m，定义在估计坐标系，不保证真实横漂小于 4 cm |
 | 球足滚动估计 | `estimator_rolling_foot_radius_m=0`，默认关闭 |
 | 姿态前推 | `imu_orientation_prediction_max_s=0`，默认保持最新 AHRS 姿态 |
-| 实验执行模式 | 延迟窗口预算、主机总力矩输出、名义关节参考、关节加速度耦合均默认关闭 |
+| 实验执行模式 | 延迟窗口预算、主机总力矩输出和名义关节参考默认关闭 |
 
 起身 PD 的位置目标直接使用表中的名义站姿角。纯 PD 在承重时通过位置误差产生支撑力矩，因此实际站高可能低于名义高度。PASSIVE、CALIBRATION、FAULT 不使用上表主动阶段高增益保持。
 
 真机的髋／大腿／小腿关节 Kp 在起身和起身稳定阶段为 200／200／200，在 MPC_STANCE 和 TROT 为 38.4／38.4／57.6。实际下发增益受采样力矩预算约束。[真机配置](config/real_controller.yaml)
 
-手柄前推在 8% 死区内请求零速，越过死区后线性映射到 `joystick_min_forward_m_s` 至 `velocity_limit_x`。默认总行程 54% 对应 1.60 m/s。Trot 确认后，持续直行的首个正向参考从 0.20 m/s 起步，再按 0.40 m/s² 加速。速度跟踪限制在此基础上允许的上限为 `max(0.20, 同向估计速度 + 0.20)` m/s。回中、超时和换向允许减速经过 0.20 m/s 以下，组合转向的足端速度预算和下沉保护仍可降低参考。手柄后拉越过死区后映射到 `joystick_min_reverse_m_s` 至 `velocity_limit_x_reverse`，默认倒车 0.20–1.0 m/s，倒车加速度 0.24 m/s²，转向加速度 2.0 rad/s²。松杆平移与转向减速度保持 0.65 m/s² 与 2.0 rad/s²。侧移、转向与 `/cmd_vel` 均不套用纵向起步下限。`/cmd_vel` 共用前进上限 3.0 m/s。设置下限为 0 可恢复连续低速映射。
+手柄速度范围取自上游 [legged_control 的 joy.yaml](https://github.com/qiayuanl/legged_control/blob/a7f381c0367e98e31c01336e678eef47e304d40d/legged_controllers/config/joy.yaml#L6-L16)。保留本机轴顺序、LT 组合键和 8% 死区。死区外先按剩余行程线性换算，再逐轴应用 `joystick_min_forward_m_s`、`joystick_min_reverse_m_s`、`joystick_min_lateral_m_s`。默认前后推到全行程的 26.4%、左右推到 31% 时达到 0.20 m/s。全行程 54% 对应纵向 0.50 m/s 或横向 0.40 m/s。
+
+- 任一平移轴低于 0.20 m/s 时该分量归零。若平移手柄偏出死区、两轴均低于门槛且无转向，已使能的 Trot 以零速参考原地踏步。按 `joy_step_in_place_requested`、`submitted_vx_mps`、`submitted_vy_mps` 和 `policy_mode` 核对请求与实际模式。
+- 全部回中后，有效的 `/cmd_vel` 可以接管，否则减速停车。手柄超时不会保持踏步。自动停车保留 Trot 使能，明确请求站立会撤销使能。保护制动优先。
+- `joystick_limit_*` 与 `velocity_limit_*` 分别设置手柄和 `/cmd_vel` 范围。后者前进 3.0、后退 1.0、横移 ±0.3 m/s、偏航 ±3.0 rad/s，不使用手柄门槛。前进和侧移加速度 0.40 m/s²，倒车加速度 0.24 m/s²，转向加速度 2.0 rad/s²。平移与转向的常规减速度为 0.65 m/s² 与 2.0 rad/s²。直线倒车收至零使用 `joystick_reverse_stop_deceleration=1.30` m/s²，设为 0 可沿用常规减速度。换向、减速、组合转向、跟踪限制和保护都可以使最终参考低于平移门槛。
 
 10 Hz 诊断记录 Joy 发布、接收和使用的时间关系，以及步态驻留、请求和策略确认时间。
 
@@ -49,11 +53,21 @@ NMPC 的主要 Q 对角项为：归一化线动量 100／20／100、角动量 10
 | 摆足任务 PD | Kp 500，Kd 45 |
 | 机身位置 PD，xyz | Kp 0／0／80，Kd 15／15／15 |
 | 机身姿态 PD，yaw／pitch／roll | Kp 150／100／100，Kd 30／20／20 |
-| 任务权重：摆足／机身／接触力／关节限位松弛 | 100／**1**／真机竖向 0.20、切向 0.01（仿真各向 0.01）／100 |
+| 任务权重：摆足／机身／接触力／关节限位松弛 | 100／**1**／竖向 0.40、切向 0.01（真机与仿真相同）／100 |
 | 足地摩擦锥系数 | 0.5，与小腿传动摩擦是不同参数 |
 | 关节名义力矩上限，髋／大腿／小腿 | 23.7／23.7／45 N·m |
 
 WBC 先用权重乘任务残差，再计算平方代价。参数 `wbc_contact_normal_force_weight` 仅设置支撑足的竖向力跟踪权重，取 `-1` 时继承任务文件的 `weight.contactForce`。接触力上限和关节力矩上限分别由约束指定。任务空间 PD 生成期望加速度，电机关节 PD 作用于关节位置和速度误差。
+
+### 横移和制动
+
+手机备用输入见 [iPhone 双摇杆手柄](phone/README.md)。真机 `joy_source:=phone` 与实体手柄互斥，Fortress 可用 `phone_gamepad:=true`。可选择蓝牙、局域网或双通道，页面显示原始 URDF 静态站姿、实时估计速度和控制模式。双摇杆固定为 100% 量程，按推杆幅度连续输入。若整机 BMS 提供有效的 `/battery_state`，左下角显示电量，否则留空。趴姿下长按右上角「标定」1 s 可请求标定。左上角 Logs 可查阅中文故障原因，通信异常的关节在模型上标红。此时控制器仅订阅 `/phone_joy`，不再回退到 `/cmd_vel`。手机链路中断需要重新回中和使能。手机模式的 Joy 超时为 0.20 s，物理手柄默认 0.30 s。
+
+平地扫速脚本在每段 `rear_geometry` 和每次停车的 `release_to_end_of_hold.rear_geometry` 中分别记录后髋最低高度及两后膝最小估计净空。里程计姿态与关节反馈按仿真时间配对，膝壳用膝轴下方 22 mm 估算。净空到达或低于零、配对数据间断超过 50 ms 都会使该段验证失败。模型没有大腿和小腿碰撞体，此指标不能证明实机无接触。
+
+- 从站立发起以横移为主的 Trot 时，左移首个支撑对角为 FR＋RL，右移为 FL＋RR。已有计划中的下一组对角优先。原地踏步中切换方向不重排步态，水平落点仍由 NMPC 决定。
+- NMPC 对俯仰和横滚的权重分别为 `Q(10,10)=1600`、`Q(11,11)=900`。WBC 在同一对角稳定承重时用 `wbc_support_torque_continuity_weight=2.0` 惩罚支撑关节前馈力矩相对上一拍的变化。接触切换和卸载阶段不沿用旧支撑的惩罚。在电机侧 PD 且预测窗口关闭的 Trot 中，`trot_thigh_torque_reserve_nm=3.0` 将四个大腿的采样预算从 23.7 降至 20.7 N·m。若前馈、P 和 D 三项绝对值之和超过预算，则同比缩放这三项，保持关节位置与速度目标。预留量设为 0 可关闭。执行侧 FF＋PD 仍可能超过名义力矩，必须分开看 `over_nominal` 与 `over_guard`。
+- 在隔离的 Fortress 仿真中，用 `simulation_speed_sweep_test.py` 的 `--direction both` 和 `--direction negative-first` 对照左右顺序。停车阶段报告 `release_to_end_of_hold` 从回中覆盖到站立保持结束，分别记录首次收到站立诊断的耗时、最大后移、净位移、最低高度和姿态峰值。诊断确认可能晚于控制器实际切换。
 
 ### 算法与执行边界
 
@@ -78,7 +92,7 @@ NMPC 状态为 24 维：归一化质心动量 6 维、基座位置与姿态 6 �
 
 WBC 读入当前状态、NMPC 评估状态／输入和接触模式，用 qpOASES 解加权最小二乘 QP。物理决策量为广义加速度、四足力及 12 个关节前馈力矩，另有关节限位松弛量。约束包含全身动力学、力矩边界、支撑足零加速度、摆动足零接触力、足地摩擦锥及带松弛的预测关节限位；软任务跟踪摆足、机身加速度、接触力和限位松弛。
 
-Trot 的关节 `q_des` 来自 NMPC，`dq_des` 经变化率限制后送给 WBC 和电机 PD。真机配置启用 `wbc_stance_reference_smoothing`，在稳定四足 `MPC_STANCE` 使用同一对限变化率的关节 `q_des`／`dq_des`。位置由速度积分，关节安全范围优先。短暂的 Trot 四足重叠不触发站立整形。
+Trot 行走默认保留 NMPC 的水平落点，关闭额外的水平整形和 Raibert 修正。关节 `q_des` 来自 NMPC，`dq_des` 经变化率限制后送给 WBC 和电机 PD。真机配置启用 `wbc_stance_reference_smoothing`，在稳定四足 `MPC_STANCE` 使用同一对限变化率的关节 `q_des`／`dq_des`。位置由速度积分，关节安全范围优先。短暂的 Trot 四足重叠不触发站立整形。
 
 输出保留五分量 `q_des、dq_des、tau_ff、kp、kd`，电机侧请求为：
 
@@ -88,9 +102,11 @@ tau_request = tau_ff + kp*(q_des-q) + kd*(dq_des-dq)
 
 发送前以当前反馈检查 `abs(tau_ff)+kp*abs(q_des-q)+kd*abs(dq_des-dq)`，超出预算时同比缩小 FF、Kp、Kd，保留位置／速度目标。WBC 约束求解中的前馈力矩。发包预算约束当前采样对应的总请求，延迟执行时的总请求还取决于关节状态变化。真机默认关闭 `fault_on_effort_limit`，将物理含义尚未标定的 SDK effort 幅值用于诊断。仿真默认按名义值的 1.1 倍检查 effort，髋／大腿阈值为 26.07 N·m，小腿为 49.5 N·m。
 
-`motor_pd_budget_horizon_s=0`、`motor_pd_nominal_execution_time_s=0`、`host_total_torque_command=false`、`wbc_nominal_joint_reference=false` 和 `wbc_use_joint_acceleration_decision=false` 保持默认。延迟窗口依赖尚未辨识的加速度包络，主机总力矩模式也未通过完整运动回归，不作为推荐方案。失败与限制见[执行预算／参考一致性记录](../../docs/validation/execution-budget-consistency-20261115.md)。
+`motor_pd_budget_horizon_s=0`、`motor_pd_nominal_execution_time_s=0`、`host_total_torque_command=false` 和 `wbc_nominal_joint_reference=false` 保持默认。延迟窗口依赖尚未辨识的加速度包络，主机总力矩模式也未通过完整运动回归，不作为推荐方案。失败与限制见[执行预算／参考一致性记录](../../docs/validation/execution-budget-consistency-20261115.md)。
 
-`wbc_limit_trot_contact_reference` 可将 Trot 反馈后的力参考限制到 WBC 的法向力与摩擦约束内。桌面 `run_dog.sh` 保留该约束和停车恢复。默认每段对角支撑 250 ms，接着四足共同支撑 50 ms（`trot_double_support_s=0.05`），再切换到另一组对角腿。WBC 默认关闭新支撑腿的力斜坡（`wbc_contact_force_ramp_s=0`）。停车仍通过四足接触交接进入静站。逐周期记录包含名义策略、反馈策略、WBC 参考和 QP 解的四足模型竖向力，支持定位换相时的承重变化。
+默认每段对角支撑 250 ms，接着四足共同支撑 50 ms（`trot_double_support_s=0.05`）。`wbc_contact_force_ramp_s=0.040` 在重叠期前 40 ms 逐渐放开新腿法向力上限，在后 40 ms 逐渐收紧离地腿上限。两段重合 30 ms。上限约束 QP 的模型力，实际分担比例由求解结果和执行情况决定。
+
+`wbc_limit_trot_contact_reference=true` 将力参考限制到法向力和摩擦约束内。反馈相对名义力的总竖向加速度改变量限制为 2.0 m/s²。`wbc_redistribute_trot_load=true` 按足端力臂和剩余容量补偿竖向缺口。`wbc_use_joint_acceleration_decision=true` 让机身动量率任务直接使用 QP 关节加速度，减少换相时对速度参考差分的敏感性。评估交接时应同时检查进入和离开四足支撑两端的 FF＋PD 请求。逐周期记录中的法向力均为模型量。
 
 `wbc_max_contact_force_feedback_az_mps2` 用同一比例再限制力反馈带来的合计竖向加速度，0 关闭这一限制。`stop_contact_transfer` 在停车时让原对角腿先保持承重，按新脚相对原支撑面的高度、速度逐步接力，并在 WBC 与状态估计中使用该进度。`stop_height_recovery` 在停车后给 WBC 垂直任务独立的限速恢复参考。四足交接完成后，若机身处于高度恢复状态，或静站时俯仰、横滚任一轴偏离水平至少 1° 并持续 300 ms，控制器会结合关节反馈和 IMU 校验支撑几何。通过校验后，控制器固定四足锚点、机身水平位置和航向，向名义高度和水平姿态生成同一组受限关节参考，供 WBC 和电机 PD 共用。两轴均回到 0.5° 以内持续 400 ms 后退出单独的调平请求，独立高度与重心恢复不受影响。调平每轴限速 0.08 rad/s、限加速度 0.30 rad/s²，并按 0.04 rad 的姿态领先量预留刹停距离。前腿分担依据模型中的质心和可行接触力逐步调整。`run_dog.sh` 默认启用该组合及下文的 `posture_recovery` 承重校验，传入 `trot_stop_recovery:=false` 可覆盖。直接 `run_real.sh` 默认关闭该组合。实际启用值记录在 `real-controllers.yaml`，真机运动仍待验收。
 
@@ -154,7 +170,17 @@ python3 src/custom_dog_control/scripts/simulation_speed_sweep_test.py \
   --output log/forward-speed-sweep.json
 ```
 
-该脚本会检查仿真时钟、仿真硬件诊断和独立真值，再自动请求仿真起身／运动；不能用于真机，也不会代为放开控制器限速。完整复现还应保留 profile、有效启动参数、task、模型／库指纹、记录器频率和脚本门限；上面的简短命令不等同于下面展示的完整验收配置。
+单独验证轻推踏步、回中停车、倒车和免重新使能的再起步时，在新启动且处于 PASSIVE 的独立 Fortress 中使用 `legacy_joy_layout:=true`。在同一 ROS 域另开终端运行
+
+```bash
+source src/custom_dog_control/scripts/env.sh
+python3 src/custom_dog_control/scripts/simulation_fortress_test.py \
+  --legacy-joy --check-step-in-place --speed=-0.30 --walk-duration 5 --resume-duration 4 \
+  --max-horizontal-speed 0.80 --min-height 0.28 --max-height 0.36 --max-tilt 0.25 \
+  --output log/step-reverse-resume.json
+```
+
+上述脚本会检查仿真时钟、仿真硬件诊断和独立真值，再自动请求仿真起身／运动；不能用于真机，也不会代为放开控制器限速。完整复现还应保留 profile、有效启动参数、task、模型／库指纹、记录器频率和脚本门限；上面的简短命令不等同于下面展示的完整验收配置。
 
 ### IMU、延迟和摩擦假设
 
@@ -233,7 +259,7 @@ src/custom_dog_control/scripts/run_fortress.sh gui:=true \
 2026-11-16 晚间两次真机站立在首次交接中触发策略过期。控制器会保存故障当周期的策略年龄与门限。直接真机入口和桌面 Run Dog 均默认 250／50 Hz，策略年龄上限为 40 ms，MPC_STANCE／TROT 中一次 WBC 求解无效即进入 FAULT。真实持续站立仍待验收。有效参数保存到本次 ROS 日志目录的 `real-controllers.yaml`。
 
 真机起身目标在 1.0 秒内过渡到固定站姿。关节位置、速度、机身速度和四足策略满足条件连续 0.30 秒后，才进入 MPC 站立。
-真机 Trot 的平移起步门槛为 0.020 m/s，退出门槛为 0.015 m/s。首个对角支撑生效前，起步还需要同一轴上有同向、有效的输入。松杆时撤销待执行的起步，诊断记录 `gait_last_start_cancel_ros_s`。若对角策略已经生效，仍要完成落脚交接。真机默认开启 `park_in_place`，与 Raibert 落脚、停车交接及承重验证配合使用。正常停车时先减速并提交零速度，在原来的 0.30 秒退出等待期间开始收脚。当前已起摆的半步不计入，随后两组对角腿各起摆一次，第二组落地时切换到四足计划。每只摆动脚对准预测机身位置和航向下的名义足位，保留 25 mm 水平修正上限。已承重的脚保持支撑，交接通过后进入 MPC 静站。该过程不强制关节回到固定角度。
+真机 Trot 的平移起步门槛为 0.020 m/s，退出门槛为 0.015 m/s。平移起步需要同一轴上有同向、有效的输入。手柄原地踏步有独立的零速请求，仍须通过使能、稳定性检查、起步驻留和新策略确认。松杆时撤销待执行的起步，诊断记录 `gait_last_start_cancel_ros_s`。若对角策略已经生效，仍要完成落脚交接。桌面真机入口默认开启 `park_in_place`、停车交接及姿态恢复。收脚独立于行走中的 Raibert 开关。正常停车时先减速并提交零速度，在原来的 0.30 秒退出等待期间开始收脚。当前已起摆的半步不计入，随后两组对角腿各起摆一次，第二组落地时切换到四足计划。每只摆动脚对准预测机身位置和航向下的名义足位，保留 25 mm 水平修正上限。已承重的脚保持支撑，交接通过后进入 MPC 静站。该过程不强制关节回到固定角度。
 
 发出静站请求前，新的有效运动指令可取消收脚。额外踏步有时间上限，按默认周期从进入停止门槛起最多等 0.75 秒（1.25 个周期）就申请静站，实际交接仍须通过承重验证。姿态、下沉和倒车保护制动不等待额外换腿，趴下请求也不增加踏步。诊断 `parking_steps_active` 和 `parking_diagonals_started` 记录收脚流程和已开始的对角摆动数。
 
@@ -295,6 +321,8 @@ source src/custom_dog_control/scripts/env.sh
 python3 tools/analyze_control_recording.py --output log/analysis/control-summary.json
 ```
 
+[12 月 25 日的三份录包分析与对照](../../docs/rosbag-validation-20261225.md)包含首次通信故障、分腿跟踪时移、同拍 P／D 分量和仿真结果。`python3 tools/analyze_joint_tracking.py 录包目录` 读取所有分片，要求诊断和 `/joint_states` 时间与关节值能够配对。闭环跟踪时移不能直接替代电机延迟。
+
 普通运动包中的 SDK effort 缺少独立的关节侧力矩标定。台架若另有已标定的 `JointState` 同步记录，应使用关节侧速度（rad/s）和克服传动阻力所需的有符号力矩（N·m）。测量条件为无接触、已消除重力与夹具负载、包含双向多档匀速及重复段。[`fit_calf_friction.py`](../../tools/fit_calf_friction.py) 从该话题提取匀速段，按腿拟合库仑摩擦和黏滞系数，并报告留出数据上的力矩预测误差。运行 `python3 tools/fit_calf_friction.py --help` 可查看输入字段和试验参数。
 
 真机入口默认另开 `cycle_trace:=true`，在**本次 ROS 日志目录的 `cycle-trace/`** 保存逐周期二进制记录（默认 Run Dog 约 250 Hz，随实际 update/read 执行，不额外补帧）。真机启动进程正常退出时，按同一 ROS 日志根目录下的启动时间保留最近三次有数据的真机逐周期记录。仅清理已关闭且可识别的真机二进制记录，保留文字日志、诊断和仿真数据。控制记录包含策略序号、同一查询时刻的新旧名义参考、插值节点、WBC 参考及 QP 力矩/建模 PD、最终控制接口五分量和同反馈样本的 FF/P/D；硬件记录包含上一 `write()` 的整数时间戳与序号、限幅后的命令、下一 `read()` 各电机最终 17 字节发送包、16 字节接收缓冲及 SDK 调用时刻/验收标志。本机控制管理器会分别采样 `update()`／`write()` 的 ROS 时间，不能假设两者相等；分析器使用源 `write()` 的单调时间落在控制结束至下一周期开始的唯一区间，并核对完整五分量命令，不能按文件行号或最近 ROS 时间硬配。后台写盘，控制线程仅复制到预分配队列，满队列丢记录且计数；每流按 64 MiB 分片，保留首片及最新三片，约 256 MiB。写盘失败仅停记录。`cycle_trace:=false` 可关闭；它独立于 rosbag 和 10 Hz 诊断，也不启用仿真 trace。
@@ -336,9 +364,9 @@ colcon test-result --verbose
 
 | 配置 | 相对基线的变化 |
 |---|---|
-| `load_transfer` | 在 60 ms 四足重叠期使用 48 ms 支撑力斜坡。限幅后有垂向缺口时先分给仍在承重的对角腿，再用新腿的剩余容量。根据足端力臂减小横滚和俯仰力矩变化，保留逐脚上限。 |
-| `wbc_smooth` | 在重分配基础上让 QP 求关节加速度，取消该任务中对关节速度参考的直接差分。 |
-| `compliant` | 叠加上述两项后，MPC 髋、大腿、小腿 Kp 取 34.56、34.56、51.84，Kd 仍为 2.2。 |
+| `load_transfer` | 四足支撑改为 60 ms，法向力斜坡改为 48 ms，保留承重重分配。机身任务改用关节速度参考差分作为对照。 |
+| `wbc_smooth` | 四足支撑改为 60 ms，法向力斜坡改为 48 ms，沿用基线的 QP 关节加速度耦合。 |
+| `compliant` | 在 `wbc_smooth` 的基础上，MPC 髋、大腿、小腿 Kp 取 34.56、34.56、51.84，Kd 仍为 2.2。 |
 | `optimized` | 启用倒车回中确认。真机停车支撑校验与桌面默认配置相同。NMPC 权重、关节 PD、力矩保护均沿用基线。原有高度、安静站立和后腿力矩恢复条件满足后，原输入源三轴连续回中 100 ms 才重新允许倒车。重复时间戳不计时，断流超过 50 ms 重新计时。 |
 
 所有配置共用以下站姿、摆腿参考和转向保护。
@@ -350,10 +378,10 @@ colcon test-result --verbose
 - 横向以四足中心相对模型质心的偏移为准，向左为正。静稳时间与前后恢复相同，偏移达到 15 mm 开始回正，进入 5 mm 内停止。每次站立累计横移约束为 30 mm，速度上限 25 mm/s，加速度上限 0.10 m/s²，提前 10 mm 制动。见 `stance_lateral_error_m` 和 `park_lateral_shift_m`。旧版水平摆动整形在接近直行且前后两组脚都偏向同侧时，起摆锁定最多 10 mm 的反向修正，随摆动相位平滑加入。主动横移和转弯时不新建纠偏。
 - 姿态减速后，倾角回到 0.10 rad 以内且倾斜角速度不超过 1.2 rad/s 持续 80 ms，仍有同向输入时允许按加速斜率恢复至限加速请求的 70% 以内，前进、倒车、横移和转向上限分别为 0.60、0.20、0.25 m/s 和 0.90 rad/s。见 `attitude_recovering`。下沉恢复和强制停车仍优先。
 - 默认快抬慢落轨迹使用 `swing_trajectory_config.softLandingApexPhase=0.40`、`descentEasing=0` 和 `touchDownVelocity=0`。默认摆动 250 ms，第 100 ms 达到 10 cm，余下 150 ms 下降。默认开启 `slowApproach=true`，按下降时长分段制动。默认平地轨迹的下降速度峰值约 1.36 m/s。最后 66 ms 从距落足平面 13.2 mm 处以 0.50 m/s 进入低速接近段，距平面 10 mm 时约 0.47 m/s，计划触地时速度和加速度归零。关闭 `slowApproach` 可恢复原快抬慢落曲线。关闭低速接近并省略顶点比例或设为 0 时使用原样条。实际抬脚高度及触地速度取决于地面和执行跟踪，控制器没有足底触地传感器。
-- `smooth_swing_xy` 从反馈推算的起摆点向目标落点做世界系五次插值。快抬慢落配置下，在摆动 50% 时更新一次落点，至 80% 完成修正（最多 12 mm、0.4 m/s）。水平参考在摆动 85% 时到达落点并保持零速度，给提前落地留出 37.5 ms（250 ms 摆动）。旧版对称轨迹在最后 30% 混回实时策略。水平平滑修正限制为 25 mm，旧路径另有后腿偏移。水平速度修正上限仍为 0.8 m/s。触发限幅、落点无效、逆解越界或已进入停车交接时，不能保证执行零速端点。WBC 与电机共用修正后的关节参考，诊断字段为 `shaped_swing_legs`。
-- `raibert_foot_placement` 在真机配置中默认开启，仿真默认关闭。直接运行 `run_dog.sh` 使用名义落脚修正，`run_dog.sh raibert_foot_placement:=false` 可单次切回原路径。需要 `smooth_swing_xy=true` 和快抬慢落轨迹。开启后，控制器用 URDF 和 `nominal_joint_positions` 计算各腿相对水平机身的基准足位。每次起摆和半程更新只取 NMPC 预测的触地机身位置及航向，忽略该时刻预测腿形。上一脚只决定起点。此时关闭固定后移和直行横向纠偏。
+- 行走时 `smooth_swing_xy` 默认关闭。开启后从反馈推算的起摆点向目标落点做世界系五次插值。快抬慢落配置下，在摆动 50% 时更新一次落点，至 80% 完成修正（最多 12 mm、0.4 m/s）。水平参考在摆动 85% 时到达落点并保持零速度，给提前落地留出 37.5 ms（250 ms 摆动）。旧版对称轨迹在最后 30% 混回实时策略。水平平滑修正限制为 25 mm，旧路径另有后腿偏移。水平速度修正上限仍为 0.8 m/s。触发限幅、落点无效、逆解越界或已进入停车交接时，不能保证执行零速端点。WBC 与电机共用修正后的关节参考，诊断字段为 `shaped_swing_legs`。
+- 真机和仿真默认关闭 `raibert_foot_placement`。真机启动参数 `raibert_foot_placement:=true` 可单次启用该修正，并同时开启 `smooth_swing_xy`。该路径需要快抬慢落轨迹。开启后，控制器用 URDF 和 `nominal_joint_positions` 计算各腿相对水平机身的基准足位。每次起摆和半程更新只取 NMPC 预测的触地机身位置及航向，忽略该时刻预测腿形。上一脚只决定起点。此时关闭固定后移和直行横向纠偏。
 - 在机身航向系内，以半个支撑时长乘估计速度，再加 0.035 s 乘估计速度与有效速度指令的差，形成平移前伸量。相同规则用于转向角，限制在 ±0.30 rad。旋转名义足位后叠加平移，相对名义足位的总前后、左右偏移分别限制在 ±100、±65 mm。默认步态下半个支撑时长为 175 ms。相对实时策略的水平修正仍限制在 25 mm。两条腿均完成整形且对角支撑直接切换时，用 40 ms 接回支撑参考。默认四足重叠时不触发该回接。这是 WBC 和电机共享的有界摆动参考，NMPC 没有新增硬约束，支撑脚也不会被主动拖回名义位置。
-- `nmpc_touchdown_weight` 控制 NMPC 触地事件的横向位置软代价，前后权重为其一半。默认 0，仅使用既有的 Raibert 摆动参考。正权重要求开启 `raibert_foot_placement`。启动参数允许单次覆盖，试验权重 30 对应前后 15、横向 30。真机配置未自动启用这项试验。
+- `nmpc_touchdown_weight` 控制 NMPC 触地事件的横向位置软代价，前后权重为其一半。默认 0，关闭此软代价。正权重要求开启 `raibert_foot_placement`。启动参数允许单次覆盖，试验权重 30 对应前后 15、横向 30。真机配置未自动启用这项试验。
 - 每次 SQP 求解前固定一组与 WBC 共用公式的航向系目标。只在计划接触变化时，对即将进入支撑的足端计算水平误差。使用预测关节角及机身俯仰、横滚计算足位，去掉基座平移与偏航。SQP 通过动力学和接触约束联合优化接触力及关节速度。代价按事件计，不乘离散时间步长。静态支撑、离地和原有支撑脚不加此项。WBC 仍按实际起摆状态和半程更新执行有界轨迹，两层采样时刻不同。软代价无法保证实际接触位置或阻止静站滑移。
 - `python3 tools/compare_control_trials.py --footprint 旧试验目录 新试验目录` 校验手柄输入一致性，计算仿真中完整对角支撑中点及末尾 300 ms 四足静站的水平足位均方根偏差。计算用仿真姿态和关节角，在机身航向系内比较，单位 mm。接触时段取自计划，不能作为足底实测。
 - 2026-12-23 的五段手柄输入在平地 Fortress、250 Hz 控制下对照。开启后支撑中点和停车足位偏差均减小，但运动期间控制器侧合成力矩请求的单拍变化 P99 均上升。直行俯仰峰值从 2.48° 升至 3.98°。换向停车片段中左前小腿请求峰值为 44.74 Nm。尚未在真机验证，不能据此认定落地冲击已减小。
@@ -420,9 +448,13 @@ python3 tools/replay_wbc.py --redistribute "$out/baseline"/trace/wbc_replay.*.bi
 
 用 `cmake --build build/custom_dog_control --target replay_wbc` 构建离线工具。采集完整求解输入需同时打开周期记录和环境变量 `CUSTOM_DOG_WBC_REPLAY=1`，上面的脚本已设置。先用原分支复算前馈，允许误差 0.001 Nm。重分配复算需要新的 2496 字节记录，逐帧沿用录制状态与上一拍历史。闭环结果另看模拟电机、独立物理真值和停车恢复。
 
+仅有 rosbag 时，`python3 tools/export_sim_measurements.py --imu-only BAG.db3 OUT.npz --imu-ns 起点 终点` 可提取机械静止窗口的 IMU 残差，要求原始 IMU 400 Hz、每两帧更新一次姿态。仅限 `clean` 和 `imu`，保留已有仿真电机延迟、摩擦设置。其他场景需要完整电机记录。
+
 `measurement_scenario` 默认 `off`。使用同一 NPZ 和种子比较 `clean`、`imu`、`joints`、`timing`、`combined`、`jump`。这六组都按 400 Hz 惯性和 200 Hz 姿态采样。`jump` 在仿真约 10 秒注入一次 4.3° 偏航扰动。时序组取同一轮 12 轴最晚的反馈解析至下一包 SDK 调用间隔，扣除已有的一轮等待，不再叠加默认的 5 ms。该近似不含电机内部延迟。静止关节残差含量化、微动和测量噪声，未辨识足底摩擦和实测关节力矩。
 
 ## English
+
+The [iPhone BLE/LAN backup pad](phone/README.md#english) is opt-in. It uses a dedicated `/phone_joy` input with no fallback to `/cmd_vel`. The flat-ground speed sweep reports rear hip height and estimated knee clearance during both motion and braking. It combines independent odometry with joint feedback and subtracts a 22 mm housing allowance from the knee axis. The point-foot model has no thigh or calf collisions.
 
 **On hardware, LT+B requests an active return to the calibrated START pose.** During Trot the controller parks first. The default 2.5 s PD trajectory follows a 0.25 s handoff. Once settled, the controller fades the gains over 0.25 s and enters PASSIVE. LT+Y takes priority and immediately requests a software emergency stop. In FAULT, LT+B only acknowledges the fault. A new calibration is required. Loaded physical operation remains unverified.
 
@@ -430,7 +462,7 @@ On this RK3588 board the optional root-owned `qr-controller-rt` launcher moves o
 
 The default soft landing profile uses `softLandingApexPhase=0.40`, `descentEasing=0` and `touchDownVelocity=0`. A 250 ms swing reaches its 10 cm peak at 100 ms and descends for 150 ms with zero scheduled terminal velocity and vertical acceleration. With `slowApproach=true`, downward reference speed peaks at about 1.36 m/s on level ground. The final 66 ms begin 13.2 mm above the landing plane at 0.50 m/s. At 10 mm the speed is about 0.47 m/s. Set `slowApproach=false` to restore the squared cubic descent. With `smooth_swing_xy`, the horizontal target is refreshed once at 50% of swing. A quintic correction of up to 12 mm finishes by 80%. The foot reaches the target at 85% of swing and holds zero horizontal reference velocity for the remainder. Tracking error, joint limits, fallback paths and early or late contact can change the actual landing speed. Disable `slowApproach`, set the apex option to zero and `descentEasing=0.60` for the previous profile.
 
-Hardware enables `raibert_foot_placement` by default. Simulation leaves it off. It requires `smooth_swing_xy` and the soft landing profile. Use `run_dog.sh raibert_foot_placement:=false` for one run with legacy placement. Each foot starts from its own nominal FK in a level base frame. Predicted touchdown XY and yaw anchor the target. Half a stance of measured motion (175 ms by default) plus 35 ms of measured minus requested velocity sets the lead and turn. Turn is limited to ±0.30 rad and the combined fore-aft and lateral offsets to ±100 and ±65 mm. The current policy correction remains capped at 25 mm. This bypasses the fixed rear offset and straight-line lateral correction. Both legs blend back over 40 ms only on a direct diagonal change after a fully shaped swing. The default four-foot overlap skips this blend. These bounded WBC and motor references do not constrain NMPC touchdown or move a planted foot. Use `tools/compare_control_trials.py --footprint` on matched Fortress runs to check mid-support and parked horizontal RMS errors in mm.
+Hardware and simulation both retain the NMPC horizontal swing reference by default. Set `raibert_foot_placement:=true` on the hardware launch for an optional comparison. This also enables `smooth_swing_xy` and requires the soft landing profile. Each foot starts from its own nominal FK in a level base frame. Predicted touchdown XY and yaw anchor the target. Half a stance of measured motion (175 ms by default) plus 35 ms of measured minus requested velocity sets the lead and turn. Turn is limited to ±0.30 rad and the combined fore-aft and lateral offsets to ±100 and ±65 mm. The current policy correction remains capped at 25 mm. This bypasses the fixed rear offset and straight-line lateral correction. Both legs blend back over 40 ms only on a direct diagonal change after a fully shaped swing. The default four-foot overlap skips this blend. These bounded WBC and motor references do not constrain NMPC touchdown or move a planted foot. Use `tools/compare_control_trials.py --footprint` on matched Fortress runs to check mid-support and parked horizontal RMS errors in mm.
 
 The experimental `nmpc_touchdown_weight` defaults to zero. With Raibert enabled, a positive value adds a per-event cost for newly supporting feet only. Each solve freezes a heading-frame target from the shared placement rule. The squared horizontal errors use half weight fore-aft and full weight laterally. The event cost includes predicted pitch, roll and joint angles. It leaves the force and swing constraints intact. A soft target cannot enforce actual ground contact or prevent drift after parking. In new Fortress traces, `--footprint` also compares the incoming joints' raw NMPC positions with the controller commands immediately before a diagonal change.
 
@@ -444,21 +476,21 @@ With stop height recovery enabled, confirmed parking and 40 ms of quiet support 
 
 After confirmed parking the controller captures a fresh fore-aft hold target. A forward footprint error above 75 mm together with front QP load below 25% of body weight for 60 ms requests planted recovery. With valid anchors and 5–25% front load, a lagging body can receive up to 0.20 m/s² of forward correction, without adding it to the position hold. Joint tracking errors from 0.08 to 0.18 rad progressively slow the reference. Check `stance_support_recovery` and `wbc_lift_status`. The simulation-only `parked_recovery_trial` doubles the 20 mm/s and 30 mm travel limits and adds bounded height and pitch feedback during quiet, planted parking. It defaults to off.
 
-With Raibert placement, transfer and posture recovery enabled, `park_in_place` collects two new diagonal swings after the command reaches zero. The exit dwell runs concurrently. The feet target their nominal positions relative to the predicted base heading within the existing 25 mm correction limit. A new command can cancel this before stance is requested. Protective braking skips extra swings. The default 0.75 s deadline for requesting stance never authorizes contact. During an attitude warning, a lagging priority foot can use up to 5 mm of additional search inside the existing descent limits if both returning feet are unloaded and the old diagonal is consistent.
+With transfer and posture recovery enabled, independently of walking placement, `park_in_place` collects two new diagonal swings after the command reaches zero. The exit dwell runs concurrently. The feet target their nominal positions relative to the predicted base heading within the existing 25 mm correction limit. A new command can cancel this before stance is requested. Protective braking skips extra swings. The default 0.75 s deadline for requesting stance never authorizes contact. During an attitude warning, a lagging priority foot can use up to 5 mm of additional search inside the existing descent limits if both returning feet are unloaded and the old diagonal is consistent.
 
 Parallel motor IO normally allows 3.25 ms for a recovery round. If the only delays are readable, fully queued final replies on one or more ports, the driver can read them once without waiting or resending. Each must arrive at the decoder within 3.10 ms of the request and the round must pass validation within 3.50 ms. Missing or invalid feedback and motor errors still disable motion.
 
 The hardware wrapper `run_dog.sh` enables `posture_recovery` through `trot_stop_recovery:=true`. The final 100 ms of a stopping swing can lower the common joint reference by up to 11.5 mm at the foot, fading near the support plane. Transfer requires four qualified feet, at least 85% of body weight in total and 2% per foot in the WBC solution, roll and pitch within 0.25 rad and angular speed within 0.35 rad/s for 12 ms. A stalled priority leg may receive bounded thigh and calf tracking assistance during parking only. A delayed priority foot or a sustained load deficit triggers redistribution among qualified supports, subject to force caps and slew limits. Contact geometry and forces are estimates. An unsupported foot cannot be made load bearing by changing the reference alone.
 
-Quiet stance height baselines are capped at the nominal target. Tilt and tilt rate trigger early slowdown or braking, with the forward speed floor suspended until stable stance. Joystick release slews at 0.65 m/s² and 2.0 rad/s² from the submitted reference.
+Quiet stance height baselines are capped at the nominal target. Tilt and tilt rate trigger early slowdown or braking, with the forward speed floor suspended until stable stance. Rightward starts mirror the first diagonal of leftward starts when lateral motion dominates. A running gait keeps its phase. NMPC uses pitch and roll weights of 1600 and 900 and WBC penalizes changes in established support torque with a residual multiplier of 2.0. In Trot with motor-side PD and a zero prediction horizon, the sampled thigh budget reserves 3 N·m. It scales FF, Kp and Kd together above 20.7 N·m and cannot guarantee the torque at delayed execution. Straight reverse stops use 1.30 m/s². Other joystick releases use 0.65 m/s² for translation and 2.0 rad/s² for yaw. The controller brakes from the submitted reference.
 
-Each default 250 ms diagonal support phase leads into 50 ms of four-foot support, with no additional WBC force ramp. The 12 ms feedforward transition applies only to direct diagonal exchanges without overlap or a force ramp. All profiles use a 320 mm nominal body height and feet 20 mm behind the thigh axes. They share bounded fore-aft recovery after stand-up and confirmed parking, and smooth horizontal swing interpolation to the predicted touchdown. Turn slowdown now uses estimated height, absolute roll and rear knee clearance in all profiles. Following confirmed parking, a quiet stance uses measured kinematics and the model COM to distribute body weight with zero roll and pitch moments. The target respects per-foot bounds and changes at up to 250 N/s per component. The default profile is `baseline`. The opt-in choices are `load_transfer` (bounded diagonal load redistribution), `wbc_smooth` (adds joint acceleration decisions), `compliant` (also reduces MPC Kp by 10%) and `optimized` (100 ms reverse neutral re-arm). See the [replay instructions](#复现实验) for isolated Fortress comparisons. All are experimental. Solver forces are estimates and simulated effort is a request. Hardware walking remains unverified.
+Each default 250 ms diagonal support phase leads into 50 ms of four-foot support. WBC opens incoming normal-force caps over the first 40 ms and tightens outgoing caps over the last 40 ms. It redistributes missing vertical load subject to per-foot bounds. The base task uses the QP joint accelerations. The 12 ms feedforward transition applies only to direct diagonal exchanges without overlap or a force ramp. All profiles use a 320 mm nominal body height and feet 20 mm behind the thigh axes. They share bounded fore-aft recovery after stand-up and confirmed parking. Turn slowdown now uses estimated height, absolute roll and rear knee clearance in all profiles. Following confirmed parking, a quiet stance uses measured kinematics and the model COM to distribute body weight with zero roll and pitch moments. The target respects per-foot bounds and changes at up to 250 N/s per component. The default profile is `baseline`. The opt-in choices are `load_transfer` (60 ms overlap, 48 ms ramp and joint velocity differencing), `wbc_smooth` (60 ms overlap and 48 ms ramp with QP joint accelerations), `compliant` (also reduces MPC Kp by 10%) and `optimized` (100 ms reverse neutral re-arm). See the [replay instructions](#复现实验) for isolated Fortress comparisons. All are experimental. Solver forces are estimates and simulated effort is a request. Hardware walking remains unverified.
 
 [切换中文](#中文)
 
 This ROS 2 Humble package provides model-based quadruped velocity control with OCS2 SQP NMPC and weighted whole-body QP control. Hardware and simulation share the controller core but use different actuator interfaces. RL policies and the removed precision-footstep runtime are outside this repository. Development and merges target `RC2027`.
 
-Shared YAML defaults are **250 Hz** controller/WBC, **50 Hz** NMPC with two runtime solver threads, a **0.60 s** Standing Trot cycle with 350 ms of stance (58.3%) and 250 ms of swing per leg, **0.10 m** planned swing height with zero vertical speed at scheduled touchdown, and a **0.32 m** nominal base-origin height. PD stand-up and settling use joint-side Kp **200/200/200** on hardware and **66/66/99** in Fortress, with Kd **1.2**. MPC_STANCE and TROT use Kp **38.4/38.4/57.6** on hardware and in Fortress, with Kd **2.2**. Hardware sets the WBC vertical contact-force tracking weight to **0.20**. Tangential weights and the default simulation weights are **0.01**. The sampled torque budget can scale the gains. The nominal-height acceleration correction is capped at **2.5 m/s²** on hardware and **2.0 m/s²** in Fortress. With event2joy, the left stick controls translation and the right stick controls yaw. Hardware and default Fortress map forward stick travel beyond an 8% deadband to **0.20–3.0 m/s**. The first straight-ahead Trot reference starts at 0.20 m/s. Braking, combined-turn limits and protection can request less. The 3.0 m/s forward cap also applies to `/cmd_vel`. Reverse stick travel maps to 0.20–1.0 m/s. Translation, reverse and yaw acceleration limits are 0.40 m/s², 0.24 m/s² and 2.0 rad/s². Neither stick floor applies to `/cmd_vel`, lateral motion (±0.3 m/s), yaw (±3.0 rad/s) or braking.
+Shared YAML defaults are **250 Hz** controller/WBC, **50 Hz** NMPC with two runtime solver threads, a **0.60 s** Standing Trot cycle with 350 ms of stance (58.3%) and 250 ms of swing per leg, **0.10 m** planned swing height with zero vertical speed at scheduled touchdown, and a **0.32 m** nominal base-origin height. PD stand-up and settling use joint-side Kp **200/200/200** on hardware and **66/66/99** in Fortress, with Kd **1.2**. MPC_STANCE and TROT use Kp **38.4/38.4/57.6** on hardware and in Fortress, with Kd **2.2**. Hardware and Fortress use WBC contact-force tracking weights of **0.40** vertically and **0.01** tangentially. The sampled torque budget can scale the gains. The nominal-height acceleration correction is capped at **2.5 m/s²** on hardware and **2.0 m/s²** in Fortress. With event2joy, the left stick controls translation and the right stick controls yaw. The stick commands ±1.0 m/s fore-aft, ±0.8 m/s laterally and ±3.1415 rad/s in yaw. With Trot armed, a small translation below 0.20 m/s on both axes requests stepping in place. Centering the sticks allows parking. Each translation axis has an 8% deadband and an independent travel threshold. Forward/reverse travel starts at 26.4% deflection and lateral travel at 31%. Yaw remains independent. A fresh `/cmd_vel` can take over when centered. Its forward, reverse, lateral and yaw limits remain 3.0, 1.0, ±0.3 m/s and ±3.0 rad/s. Braking and safety limits can take the reference below the stick thresholds.
 
 PD stand-up targets the nominal joint angles directly. Under load, it relies on position error to generate holding torque.
 
@@ -492,7 +524,7 @@ Current hardware work is restricted to zero-torque, zero-gain communication and 
 
 Run Dog / `run_real.sh` also records selected existing sensor, joint, command, diagnostic, mode, contact-plan, odometry, TF and model topics to `log/rosbag/latest/bag` in this workspace, without increasing publisher rates. While recording, new data goes to the sibling `.recording/bag`. After an interruption the recorder tries to recover persisted SQLite data on exit or next start. Recovered bags require controller diagnostics and carry a `.recovered` marker. The latest unverified interruption is kept separately in `interrupted/bag`. A verified, nonempty bag rotates into `latest/bag`, with the two older recordings in `previous-1/bag` and `previous-2/bag`. Each run keeps the first and newest seven 64 MiB splits, approximately 512 MiB plus write-boundary overhead. Long runs lose intermediate segments. Disable with `record_bag:=false` or change the directory with `bag_directory:=/absolute/path/latest`. Direct `ros2 launch` without `CUSTOM_DOG_ROSBAG_DIR` defaults to `~/.ros/custom_dog/rosbag/latest/bag`; a topic is recorded only when its publisher exists.
 
-After sourcing the workspace, run `python3 tools/analyze_control_recording.py --output log/analysis/control-summary.json` offline from the workspace root. With no input path it selects the most recently modified recording from the project bag and ROS launch-log locations. It also accepts an explicit bag directory or the initial `control-diagnostics.jsonl` with its retained segments. It reports sampled joint tracking, modeled FF + PD requests, and the first recorded fault. For bench measurements with independently calibrated joint-side torque, [fit_calf_friction.py](../../tools/fit_calf_friction.py) estimates each calf’s Coulomb and viscous friction from bidirectional constant-speed trials and validates the estimates on held-out data.
+See [December 25 replay results](../../docs/rosbag-validation-20261225.md) for offline tracking offsets and IMU-only export. After sourcing the workspace, run `python3 tools/analyze_control_recording.py --output log/analysis/control-summary.json` offline from the workspace root. With no input path it selects the most recently modified recording from the project bag and ROS launch-log locations. It also accepts an explicit bag directory or the initial `control-diagnostics.jsonl` with its retained segments. It reports sampled joint tracking, modeled FF + PD requests, and the first recorded fault. For bench measurements with independently calibrated joint-side torque, [fit_calf_friction.py](../../tools/fit_calf_friction.py) estimates each calf’s Coulomb and viscous friction from bidirectional constant-speed trials and validates the estimates on held-out data.
 
 To compare WBC acceleration tasks on the same inputs, set `CUSTOM_DOG_WBC_REPLAY=1` with cycle tracing enabled. The extra `wbc_replay.*.bin` stream captures diagonal support and the four-foot overlap leading into the next diagonal, including velocity history, contact motion weights and torque bounds. Build the offline tool with `cmake --build build/custom_dog_control --target replay_wbc`, source the workspace environment and run `python3 tools/replay_wbc.py /path/to/cycle-trace/wbc_replay.*.bin`. Replay checks the recorded feedforward torques before reporting the alternatives.
 

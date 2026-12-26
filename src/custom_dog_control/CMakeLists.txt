@@ -327,6 +327,21 @@ install(FILES
   DESTINATION share/${PROJECT_NAME}/launch
 )
 install(DIRECTORY rviz worlds DESTINATION share/${PROJECT_NAME})
+# Install only the static client and attribution. Never copy the viewer build
+# tree (including node_modules) onto the robot.
+install(FILES
+  phone/index.html
+  phone/pad.css
+  phone/pad.js
+  phone/README.md
+  DESTINATION share/${PROJECT_NAME}/phone
+)
+install(FILES
+  phone/viewer/stand.png
+  phone/viewer/alerts.png
+  phone/viewer/README.md
+  DESTINATION share/${PROJECT_NAME}/phone/viewer
+)
 install(FILES urdf/custom_dog.ros2_control.xacro DESTINATION share/${PROJECT_NAME}/urdf)
 install(FILES custom_dog_control_controller_plugins.xml DESTINATION share/${PROJECT_NAME})
 install(FILES
@@ -351,6 +366,8 @@ endif()
 install(PROGRAMS
   scripts/record_latest_rosbag.py
   scripts/event2joy.py
+  scripts/phone_gamepad.py
+  scripts/setup_phone_lan.py
   scripts/fortress_odom_adapter.py
   scripts/record_fortress_kinematics.py
   scripts/record_control_diagnostics.py
@@ -367,6 +384,12 @@ install(PROGRAMS
   scripts/simulation_speed_sweep_test.py
   scripts/simulation_motion_guard.py
   scripts/simulation_terrain_test.py
+  DESTINATION lib/${PROJECT_NAME}
+)
+install(FILES
+  scripts/phone_lan.py
+  scripts/phone_diagnostics.py
+  scripts/phone_telemetry.py
   DESTINATION lib/${PROJECT_NAME}
 )
 install(DIRECTORY patches repos DESTINATION share/${PROJECT_NAME})
@@ -392,6 +415,31 @@ if(BUILD_TESTING AND CUSTOM_DOG_CONTROL_BUILD_TESTING)
             ${CMAKE_INSTALL_PREFIX}
   )
   add_test(
+    NAME test_phone_gamepad
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test/test_phone_gamepad.py
+  )
+  add_test(
+    NAME test_phone_bluez
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test/test_phone_bluez.py
+  )
+  add_test(
+    NAME test_phone_diagnostics
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test/test_phone_diagnostics.py
+  )
+  add_test(
+    NAME test_phone_telemetry
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test/test_phone_telemetry.py
+  )
+  add_test(
+    NAME test_phone_lan
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test/test_phone_lan.py
+  )
+  add_test(
     NAME test_real_launch_timing
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/test/test_real_launch_timing.py
@@ -405,6 +453,11 @@ if(BUILD_TESTING AND CUSTOM_DOG_CONTROL_BUILD_TESTING)
     NAME test_analyze_control_recording
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/test/test_analyze_control_recording.py
+  )
+  add_test(
+    NAME test_analyze_joint_tracking
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_analyze_joint_tracking.py
   )
   add_test(
     NAME test_fit_calf_friction

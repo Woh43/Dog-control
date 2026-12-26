@@ -36,7 +36,7 @@ MAX_SEGMENTS = 8
 CACHE_SIZE = 4 * 1024 * 1024
 POLL_SECONDS = 0.25
 TOPICS = (
-    '/imu', '/imu/timing', '/joint_states', '/joy', '/cmd_vel',
+    '/imu', '/imu/timing', '/battery_state', '/joint_states', '/joy', '/phone_joy', '/cmd_vel',
     '/nmpc_wbc_controller/diagnostics',
     '/nmpc_wbc_controller/control_mode',
     '/nmpc_wbc_controller/contact_plan',

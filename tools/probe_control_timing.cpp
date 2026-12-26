@@ -377,6 +377,7 @@ int main(int argc, char** argv) {
          << ",\"mpc_hz\":" << (workload ? workload->config().frequency_hz : 0)
          << ",\"mpc_use_friction_cone_cost\":" << (workload && workload->config().use_friction_cone_cost ? "true" : "false")
          << ",\"wbc_contact_normal_force_weight\":" << (workload ? workload->config().contact_normal_force_weight : -1.0)
+         << ",\"wbc_support_torque_continuity_weight\":" << (workload ? workload->config().support_torque_continuity_weight : 0.0)
          << ",\"mpc_frequency_test_override\":" << (override_mpc ? "true" : "false")
          << ",\"policy_age_limit_ms\":" << (workload ? 2000.0 / workload->config().frequency_hz : 0)
          << ",\"motor_ports_opened\":" << (motor_io ? "true" : "false")
