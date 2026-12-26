@@ -58,13 +58,12 @@ nmpc_wbc_controller:
     trot_period_s: 0.60
     # 每个半周期先对角支撑 0.25 s，再四足共同支撑 0.05 s。设为 0 可取消重叠。
     trot_double_support_s: 0.05
-    # 四足重叠的前 40 ms 放开新腿法向力上限，后 40 ms 收紧离地腿上限，两段部分重叠。
-    # 限制的是 WBC 模型力，单位 s。250 Hz 下每段约 10 拍。
-    wbc_contact_force_ramp_s: 0.040
-    # 重叠时按足端力臂和逐脚剩余容量补偿竖向力参考缺口。
+    # WBC 法向力上限的渐变时长，单位 s。0 关闭渐变，保留步态的四足重叠。
+    wbc_contact_force_ramp_s: 0.0
+    # 启用渐变时，按足端力臂和逐脚剩余容量补偿重叠阶段的竖向力参考缺口。
     wbc_redistribute_trot_load: true
     # 单脚法向力跟踪的残差乘数。切向力仍使用 task.info 的接触力权重。
-    wbc_contact_normal_force_weight: 0.40
+    wbc_contact_normal_force_weight: 0.20
     # 仅连续 Trot 直接切换对角腿时过渡前馈力矩。0 关闭，单位 s。保留当前 q、dq 和 PD。
     trot_feedforward_transition_s: 0.012
     # 仿真策略最大年龄＝此周期数/mpc_frequency_hz，当前 0.040 s；真机固定两周期，不读此项。
@@ -80,9 +79,9 @@ nmpc_wbc_controller:
     max_reference_lead_yaw_rad_s: 0.40
     # 达到进入 Trot 的速度阈值后需持续的时间，单位 s；随后还须等新策略确认对角接触模式。
     trot_entry_dwell_s: 0.15
-    # 满足停车条件后需持续的时间，单位 s；随后还须等新策略确认四足支撑，才退出 Trot。
+    # 常规停车最短驻留，单位 s。有重叠时与落脚和承重验证并行，须有新策略确认持续四足支撑。
     trot_exit_dwell_s: 0.30
-    # 启用停车交接和姿态恢复时，普通停车用两组零速摆动收脚，独立于行走落点设置。
+    # 启用停车交接和姿态恢复时，延续最近可用的四足重叠。无重叠步态仍用两组零速摆动收脚。
     park_in_place: true
     # 启停使用绝对速度门槛，平移按单轴 m/s，偏航按 rad/s。两组门槛均要求退出值小于进入值。
     trot_entry_speed_m_s: 0.02
@@ -170,10 +169,10 @@ nmpc_wbc_controller:
     # 实验性同策略/同时间的名义 q/dq 成对采样；true 时共同绕过 dq 单独整形，安全投影仍保留。
     # false 保留当前策略评估路径；该开关不等于 nominal_joint_positions 是否被用作 NMPC 姿态参考。
     wbc_nominal_joint_reference: false
-    # 机身质心动量率任务使用 QP 的关节加速度变量，避免换相时差分 dq 参考放大跳变。
-    wbc_use_joint_acceleration_decision: true
+    # 机身质心动量率任务默认差分关节速度参考。true 改用 QP 的关节加速度变量。
+    wbc_use_joint_acceleration_decision: false
     # 同一对角的已承重阶段，约束内对支撑关节前馈变化增加软代价。0 关闭，按 4 ms 归一化。
-    wbc_support_torque_continuity_weight: 2.0
+    wbc_support_torque_continuity_weight: 0.0
     # 对角摆动小腿向预测限位运动时，在 70 ms 窗口整形 WBC 和电机共用的 q/dq。
     wbc_swing_calf_brake: false
     # 行走时默认保留 NMPC 的水平参考。开启后在起摆与计划落地之间额外整形。

@@ -290,8 +290,23 @@ class StanceContactTransfer {
         ? std::min(.012, output_.supported_s + std::min(dt, .004)) : 0.;
   }
 
+  // Carry only the geometrically qualified part of an uninterrupted, loaded
+  // overlap. Recheck the current sample and collect fresh QP evidence in stance.
+  void ContinueOverlap(const StanceContactTransfer& overlap) {
+    const auto& prior = overlap.output_;
+    if (!verify_load_ || !output_.active || !prior.active || !prior.attitude_ok ||
+        prior.previous_contact_mode != output_.previous_contact_mode ||
+        prior.qp_load_ratio < .85 || prior.min_return_ratio < .02) return;
+    const auto original = ContactFlags(output_.previous_contact_mode);
+    for (std::size_t i = 0; i < kLegCount; ++i) {
+      if (original[i] || !overlap.consistent_time_[i]) continue;
+      consistent_time_[i] = overlap.consistent_time_[i];
+      output_.load_fraction[i] = prior.load_fraction[i];
+    }
+  }
+
   void Advance(const FootVerticalKinematics& feet, double dt, bool quiet_for_probe = false,
-               bool attitude_ok = false, bool attitude_warning = false) {
+               bool attitude_ok = false, bool attitude_warning = false, bool allow_completion = true) {
     if (!output_.active || output_.complete) return;
     output_.attitude_ok = attitude_ok && std::isfinite(dt) && dt > 0.;
     if (verify_load_ && attitude_warning) {
@@ -524,7 +539,7 @@ class StanceContactTransfer {
     if (!AllQualified()) output_.supported_s = 0.;
     if (output_.priority_leg && (output_.load_fraction[*output_.priority_leg] > 0. ||
         output_.load_fraction[3 - *output_.priority_leg] < 1.)) output_.weak_tripod_s = 0.;
-    output_.complete = AllQualified() && (!verify_load_ || output_.supported_s >= .012);
+    output_.complete = allow_completion && AllQualified() && (!verify_load_ || output_.supported_s >= .012);
   }
 
   const StanceContactTransferOutput& output() const { return output_; }

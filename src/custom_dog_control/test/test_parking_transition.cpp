@@ -412,6 +412,7 @@ class ParkingTransitionTest : public ::testing::Test {
 
   void BeginParkingSteps() {
     controller.park_in_place_ = controller.posture_recovery_ = true;
+    controller.parking_overlap_s_ = 0.;  // Legacy gait without a four-foot window.
     controller.TransitionTo(OperatingMode::MPC_TROT, now);
     controller.trot_enabled_ = true;
     controller.estimate_.angular_velocity_world.setZero();
@@ -426,6 +427,167 @@ class ParkingTransitionTest : public ::testing::Test {
     Step();
     ASSERT_TRUE(controller.parking_steps_.active());
     EXPECT_EQ(controller.parking_steps_.count(), 0u);
+  }
+
+  void BeginOverlapStop() {
+    controller.park_in_place_ = controller.posture_recovery_ = true;
+    controller.parking_period_s_ = .60;
+    controller.parking_overlap_s_ = .05;
+    controller.trot_exit_dwell_s_ = .30;
+    controller.TransitionTo(OperatingMode::MPC_TROT, now);
+    controller.trot_enabled_ = true;
+    controller.estimate_.angular_velocity_world.setZero();
+    controller.estimate_.euler_zyx.setZero();
+    controller.last_submitted_velocity_ = {};
+    controller.last_wbc_trot_diagonal_ = kTrotFrRlMode;
+    policy.mode = kTrotFrRlMode;
+    policy.next_contact_mode = kStanceMode;
+    policy.time_to_contact_change_s = .076;
+    command = {};
+  }
+
+  void CheckOverlapStopPhases() {
+    // Sweep every 250 Hz release phase, both diagonals, and three offsets
+    // to the 50 Hz solver. Emulate 20 ms from solve start to usable policy.
+    const std::vector<double> events{.25, .30, .55, .60, .85, .90};
+    for (const auto first : {kTrotFrRlMode, kTrotFlRrMode}) {
+      const auto second = first == kTrotFrRlMode ? kTrotFlRrMode : kTrotFrRlMode;
+      const std::vector<std::size_t> modes{first, 15, second, 15, first, 15, second};
+      const auto index = [&](double t) {
+        return std::upper_bound(events.begin(), events.end(), t + 1e-6) - events.begin();
+      };
+      for (const double latency : {0., .008, .019}) {
+        for (int offset = 0; offset < 75; ++offset) {
+          SCOPED_TRACE(::testing::Message() << first << "/" << latency << "/" << offset);
+          BeginOverlapStop();
+          controller.last_wbc_trot_diagonal_ = first;
+          const double start = now + dt;
+          double landing = 1., arrival = 1.;
+          for (int tick = 0; tick < 95; ++tick) {
+            const double t = (offset + tick) * dt;
+            const auto phase = index(t);
+            policy.mode = modes.at(phase);
+            policy.next_contact_mode = modes.at(phase + 1);
+            policy.time_to_contact_change_s = events.at(phase) - t;
+            if (t >= arrival) {
+              ++policy.sequence;
+              policy.next_contact_mode = kStanceMode;
+              if (t + 1e-6 >= landing) policy.mode = kStanceMode;
+            }
+            Step();
+            if (controller.gait_transition_ == Phase::STOPPING_TROT && arrival == 1.) {
+              const double solve = t + latency;
+              const auto event = GaitTransitionTime(GaitRequest::Stance, index(solve),
+                  events, modes, solve, solve + 1., 50.);
+              // The solver removes a 15 -> 15 event when extending an overlap.
+              landing = modes.at(index(event)) == kStanceMode ? event : event - .05;
+              arrival = solve + .020;
+              EXPECT_LE(landing - offset * dt, .30 + 1e-6);
+            }
+            if (controller.mode_ == OperatingMode::MPC_STANCE) break;
+            controller.stop_contact_transfer_.ObserveSolution(true, {37., 37., 37., 37.}, 148., dt);
+          }
+          ASSERT_EQ(controller.mode_, OperatingMode::MPC_STANCE);
+          EXPECT_GE(now - start, .30 - 1e-6);
+          EXPECT_LE(now - start, .36);
+        }
+      }
+    }
+  }
+
+  void CheckOverlapRequiresSupport() {
+    BeginOverlapStop();
+    controller.last_submitted_velocity_.vx = .04;
+    Step();
+    EXPECT_EQ(controller.gait_transition_, Phase::NONE);
+    controller.last_submitted_velocity_ = {};
+    Step();
+    ASSERT_EQ(controller.gait_transition_, Phase::STOPPING_TROT);
+    EXPECT_EQ(controller.parking_steps_.count(), 0u);
+    Apply(JoystickModeRequest::NONE);
+    Apply(JoystickModeRequest::NONE);
+    EXPECT_GT(controller.stop_contact_transfer_.output().descent.depth_m, 0.);
+    policy.mode = kStanceMode;
+    policy.next_contact_mode = kTrotFlRrMode;
+    ++policy.sequence;
+    Step();
+    EXPECT_FALSE(controller.stop_contact_transfer_.output().active);
+    policy.next_contact_mode = kStanceMode;
+    ++policy.sequence;
+    auto& transfer = controller.stop_contact_transfer_;
+    for (int tick = 0; tick < 110; ++tick) {
+      Step();
+      transfer.ObserveSolution(true, {70., 0., 0., 78.}, 148., dt);
+    }
+    EXPECT_EQ(controller.mode_, OperatingMode::MPC_TROT);
+    EXPECT_FALSE(transfer.output().complete);
+    for (int tick = 0; tick < 3; ++tick) {
+      transfer.ObserveSolution(true, {37., 37., 37., 37.}, 148., dt);
+      Step();
+    }
+    EXPECT_EQ(controller.mode_, OperatingMode::MPC_STANCE);
+  }
+
+  void CheckOverlapCancellation() {
+    BeginOverlapStop();
+    policy.time_to_contact_change_s = .20;
+    Step();
+    EXPECT_TRUE(controller.parking_steps_.active());
+    command.active = true;
+    command.vy = .24;
+    Step();
+    EXPECT_EQ(controller.gait_transition_, Phase::NONE);
+    EXPECT_FALSE(controller.parking_steps_.active());
+    EXPECT_LT(controller.gait_condition_since_seconds_, 0.);
+    // A sustained zero with no usable event falls back to the dwell alone.
+    command = {};
+    policy.time_to_contact_change_s = std::numeric_limits<double>::infinity();
+    for (int i = 0; i < 78; ++i) Step();
+    EXPECT_EQ(controller.gait_transition_, Phase::STOPPING_TROT);
+    EXPECT_FALSE(controller.stop_contact_transfer_.output().complete);
+  }
+
+  void CheckStopWhileAlreadyLoaded() {
+    BeginOverlapStop();
+    policy.mode = kStanceMode;
+    policy.next_contact_mode = kTrotFlRrMode;
+    policy.time_to_contact_change_s = .048;
+    Step();
+    ASSERT_EQ(controller.gait_transition_, Phase::STOPPING_TROT);
+    auto& prior = controller.overlap_transfer_;
+    prior.Start(kTrotFrRlMode, std::nullopt, true);
+    for (int i = 0; i < 9; ++i) {
+      prior.Advance(controller.estimate_.foot_vertical, dt, false, true, false, false);
+      prior.ObserveSolution(true, {37., 37., 37., 37.}, 148., dt);
+      Step();
+    }
+    ASSERT_EQ(prior.output().load_fraction[1], 1.);
+    ASSERT_EQ(prior.output().load_fraction[2], 1.);
+    // The new sequence must not unload a qualified foot or reuse a previous
+    // QP confirmation. Even after the dwell, bad attitude prevents completion.
+    policy.next_contact_mode = kStanceMode;
+    ++policy.sequence;
+    Step();
+    auto& transfer = controller.stop_contact_transfer_;
+    ASSERT_FALSE(prior.output().active);
+    ASSERT_EQ(transfer.output().contactMode(), kStanceMode);
+    EXPECT_EQ(transfer.output().load_fraction[1], 1.);
+    EXPECT_EQ(transfer.output().load_fraction[2], 1.);
+    EXPECT_DOUBLE_EQ(transfer.output().supported_s, 0.);
+    for (int tick = 0; tick < 80; ++tick) {
+      if (tick == 60) controller.estimate_.euler_zyx.z() = .26;
+      transfer.ObserveSolution(true, {37., 37., 37., 37.}, 148., dt);
+      Step();
+      ASSERT_EQ(controller.mode_, OperatingMode::MPC_TROT);
+    }
+    EXPECT_EQ(transfer.output().supported_s, 0.);
+    controller.estimate_.euler_zyx.setZero();
+    Step();
+    for (int i = 0; i < 3; ++i) {
+      transfer.ObserveSolution(true, {37., 37., 37., 37.}, 148., dt);
+      Step();
+    }
+    EXPECT_EQ(controller.mode_, OperatingMode::MPC_STANCE);
   }
 
   void CheckParkingSteps(bool cancel) {
@@ -615,7 +777,11 @@ TEST(GaitRequests, MirrorRightSidestepOnceAndKeepTheRunningPhase) {
 TEST_F(ParkingTransitionTest, SteppingDoesNotQualifyAsNeutral) { CheckStepDoesNotRearmReverse(); }
 TEST_F(ParkingTransitionTest, SmallStickStepsUntilCentered) { CheckStepping(false); }
 TEST_F(ParkingTransitionTest, StaleStickCannotKeepStepping) { CheckStepping(true); }
-TEST_F(ParkingTransitionTest, TwoNewSwingsThenVerifiedTransfer) { CheckParkingSteps(false); }
+TEST_F(ParkingTransitionTest, NoOverlapUsesTwoParkingSwings) { CheckParkingSteps(false); }
+TEST_F(ParkingTransitionTest, OverlapStopSweepsAllPhases) { CheckOverlapStopPhases(); }
+TEST_F(ParkingTransitionTest, OverlapNeverOverridesLoadChecks) { CheckOverlapRequiresSupport(); }
+TEST_F(ParkingTransitionTest, OverlapAllowsCancellationAndBoundedFallback) { CheckOverlapCancellation(); }
+TEST_F(ParkingTransitionTest, KeepLoadedOverlapAndRecheckAttitude) { CheckStopWhileAlreadyLoaded(); }
 TEST_F(ParkingTransitionTest, NewDemandCancelsCollection) { CheckParkingSteps(true); }
 TEST_F(ParkingTransitionTest, HardBrakeDoesNotWaitForSwings) { CheckParkingFallback(true); }
 TEST_F(ParkingTransitionTest, MissingPhaseOnlyRequestsVerifiedStop) { CheckParkingFallback(false); }
@@ -679,15 +845,19 @@ TEST_F(ParkingTransitionTest, ReversalCannotConfirmTheOldRampedDirection) {
   CheckReleaseBeforeStart(true);
 }
 
-TEST(GaitTransitionTiming, CancelBeforeFirstLiftAndStopDuringOverlapUseDifferentEvents) {
+TEST(GaitTransitionTiming, ExtendOverlapUnlessLiftOffIsAlreadyCommitted) {
   const std::vector<double> times{20.666, 20.806, 20.866, 21.006};
   const std::vector<std::size_t> modes{15, 9, 15, 6, 15};
-  EXPECT_DOUBLE_EQ(GaitTransitionTime(GaitRequest::CancelStart, 0, times, modes, 20.50, 21.50), 20.666);
-  EXPECT_DOUBLE_EQ(GaitTransitionTime(GaitRequest::Stance, 0, times, modes, 20.50, 21.50), 20.806);
-  EXPECT_DOUBLE_EQ(GaitTransitionTime(GaitRequest::CancelStart, 1, times, modes, 20.69, 21.69), 20.806);
-  EXPECT_DOUBLE_EQ(GaitTransitionTime(GaitRequest::Stance, 2, times, modes, 20.83, 21.83), 21.006);
-  EXPECT_DOUBLE_EQ(GaitTransitionTime(GaitRequest::Trot, 2, times, modes, 20.83, 21.83), 20.866);
-  EXPECT_DOUBLE_EQ(GaitTransitionTime(GaitRequest::CancelStart, 0, {}, {15}, 1., 2.), 1.05);
+  EXPECT_DOUBLE_EQ(GaitTransitionTime(GaitRequest::CancelStart, 0, times, modes, 20.65, 21.65, 50.), 20.666);
+  EXPECT_DOUBLE_EQ(GaitTransitionTime(GaitRequest::Stance, 0, times, modes, 20.50, 21.50, 50.), 20.666);
+  EXPECT_DOUBLE_EQ(GaitTransitionTime(GaitRequest::CancelStart, 1, times, modes, 20.69, 21.69, 50.), 20.806);
+  EXPECT_DOUBLE_EQ(GaitTransitionTime(GaitRequest::Stance, 2, times, modes, 20.81, 21.81, 50.), 20.866);
+  EXPECT_DOUBLE_EQ(GaitTransitionTime(GaitRequest::Stance, 2, times, modes, 20.84, 21.84, 50.), 21.006);
+  EXPECT_DOUBLE_EQ(GaitTransitionTime(GaitRequest::Trot, 2, times, modes, 20.84, 21.84, 50.), 20.866);
+  EXPECT_DOUBLE_EQ(GaitTransitionTime(GaitRequest::CancelStart, 0, {}, {15}, 1., 2., 50.), 1.05);
+  const std::vector<double> short_overlap{.23, .25, .48, .50};
+  EXPECT_DOUBLE_EQ(GaitTransitionTime(GaitRequest::Stance, 0, short_overlap,
+                                      {9, 15, 6, 15, 9}, .225, 1.225, 50.), .48);
 }
 
 TEST_F(ParkingTransitionTest, CancellationCoincidesWithDiagonalPolicy) { CheckCancellation(false); }

@@ -518,6 +518,7 @@ if(BUILD_TESTING AND CUSTOM_DOG_CONTROL_BUILD_TESTING)
   target_include_directories(test_host_total_torque_command PRIVATE include)
 
   ament_add_gtest(test_absolute_swing_reference test/test_absolute_swing_reference.cpp)
+  target_include_directories(test_absolute_swing_reference PRIVATE include)
   target_link_libraries(test_absolute_swing_reference custom_dog_control_legged_interface)
   target_compile_definitions(test_absolute_swing_reference PRIVATE
     CUSTOM_DOG_CONTROL_NMPC_TASK_FILE="${CMAKE_CURRENT_SOURCE_DIR}/config/nmpc/task.info")
