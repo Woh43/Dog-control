@@ -14,7 +14,8 @@ nmpc_wbc_controller:
     mpc_solver_threads: 3
     # 选择真机混合命令接口：关节目标 q/dq、FF、Kp/Kd；启动文件也会强制此模式。
     hardware_mode: real
-    # 行走落点和四足承重交接继承公共配置，停车收脚不依赖行走时的 Raibert。
+    # 真机行走按名义足位计算 Raibert 落点。real.launch.py 同步开启水平摆动平滑。
+    raibert_foot_placement: true
     # 真机无仿真位姿真值，只能使用 IMU＋关节反馈估计；不得把规划接触当成实测足底力。
     use_sim_ground_truth: false
     # SDK effort 的物理含义尚未标定，真机只记录反馈幅值。WBC 和发包各自约束命令力矩。

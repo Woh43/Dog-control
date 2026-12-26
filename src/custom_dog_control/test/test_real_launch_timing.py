@@ -251,12 +251,15 @@ class RealLaunchTimingTest(unittest.TestCase):
     def test_real_raibert_default_and_single_launch_override(self):
         self.context.launch_configurations['trot_stop_recovery'] = 'true'
         _, baseline = self.configure()
-        self.assertIs(baseline['raibert_foot_placement'], False)
+        self.assertIs(baseline['raibert_foot_placement'], True)
+        self.assertIs(baseline['smooth_swing_xy'], True)
+        self.assertEqual(baseline['nmpc_touchdown_weight'], 0.)
+        self.assertEqual(baseline['trot_period_s'], .60)
+        self.assertEqual(baseline['trot_double_support_s'], .05)
         self.assertIs(baseline['park_in_place'], True)
         self.assertIs(baseline['posture_recovery'], True)
         self.assertIs(baseline['stop_contact_transfer'], True)
-        self.assertIn('Raibert placement False', self.message)
-        self.assertIs(baseline['smooth_swing_xy'], False)
+        self.assertIn('Raibert placement True', self.message)
         for value in ('true', 'false'):
             self.context.launch_configurations['raibert_foot_placement'] = value
             _, cfg = self.configure()
@@ -290,7 +293,7 @@ class RealLaunchTimingTest(unittest.TestCase):
         self.assertEqual(controller['nominal_height_m'], .32)
         self.assertEqual(controller['nominal_joint_positions'], nominal)
         self.assertIs(controller['stance_recenter'], True)
-        self.assertIs(controller['smooth_swing_xy'], False)
+        self.assertIs(controller['smooth_swing_xy'], True)
         self.assertAlmostEqual(controller['rear_touchdown_backshift_m'], 0.030)
         for filename, key, offset in [('reference.info', 'defaultJointState', 0),
                                       ('task.info', 'initialState', 12)]:
