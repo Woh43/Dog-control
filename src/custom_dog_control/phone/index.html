@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#f5f5f5">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>RC2027 · 四足遥控</title>
+<link href="pad.css" rel="stylesheet">
+<script defer src="pad.js"></script>
+</head>
+<body>
+<svg width="0" height="0" hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+ <defs>
+  <symbol id="wifi" viewBox="0 0 24 24"><path d="M2 8a15 15 0 0 1 20 0M5.4 11.7a10 10 0 0 1 13.2 0M9 15.4a4.8 4.8 0 0 1 6 0"/><circle cx="12" cy="19" r="1.2" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="ble" viewBox="0 0 24 24"><path d="m5 6 12.5 11L11.6 22V2l5.9 5L5 18"/></symbol>
+  <symbol id="stopIcon" viewBox="0 0 24 24"><path d="M8.5 2h7L22 8.5v7L15.5 22h-7L2 15.5v-7Z"/><rect x="8.4" y="8.4" width="7.2" height="7.2" rx="1.1" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="lockIcon" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14.4v2.1"/></symbol>
+  <symbol id="arrow" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6" stroke-width="2.3"/></symbol>
+  <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+ </defs>
+</svg>
+<main>
+ <header>
+  <button id="logs" class="brand" aria-label="Logs 控制日志" aria-expanded="false" aria-controls="logPanel">
+   <span class="brandTitle"><b>RC2027</b><span class="logLabel">Logs<svg><use href="#arrow"/></svg><i id="notice" hidden></i></span></span>
+   <span class="status"><i id="dot"></i><span id="state">未连接</span><span id="mode"></span></span>
+  </button>
+  <section id="logPanel" aria-labelledby="logTitle" hidden>
+   <div class="title"><b id="logTitle">控制日志</b><span id="logStatus"></span>
+    <button id="logClose" aria-label="关闭日志"><svg><use href="#close"/></svg></button>
+   </div>
+   <div id="logTiming" hidden>指令往返 P95 <b></b></div>
+   <ol id="logList"></ol>
+   <p id="logEmpty">暂无故障或警告</p>
+  </section>
+  <div class="transport" role="group" aria-label="控制链路">
+   <button data-transport="ble" aria-pressed="true"><svg><use href="#ble"/></svg>蓝牙</button>
+   <button data-transport="lan" aria-pressed="false"><svg><use href="#wifi"/></svg>局域网</button>
+  </div>
+  <div class="tools">
+   <button id="calibrate" class="action" data-action="1" aria-label="长按 1 秒标定" disabled>标定</button>
+   <button id="link"><span>连接</span></button>
+   <button id="estop" aria-label="软件急停" disabled><svg><use href="#stopIcon"/></svg>急停</button>
+  </div>
+ </header>
+
+ <div class="deck">
+  <section class="stick left">
+   <div class="dialbox">
+    <div id="move" class="dial" aria-label="平移摇杆">
+     <svg class="up"><use href="#arrow"/></svg><svg class="down"><use href="#arrow"/></svg>
+     <svg class="west"><use href="#arrow"/></svg><svg class="east"><use href="#arrow"/></svg>
+     <div class="knob"></div>
+    </div>
+   </div>
+  </section>
+  <section class="center" aria-label="机器人遥测">
+   <div class="scene">
+    <div id="model">
+     <img alt="由原始 URDF 渲染的名义站姿" src="viewer/stand.png" draggable="false">
+     <svg id="linkAlerts" viewBox="0 0 570 390" aria-hidden="true">
+      <defs><image id="redParts" href="viewer/alerts.png" width="2280" height="1170"/></defs>
+      <svg id="highlight" width="570" height="390" overflow="hidden"></svg>
+     </svg>
+    </div>
+    <span id="jointAlert" role="status" hidden></span>
+   </div>
+   <div class="meters" aria-label="机身估计速度">
+    <div><strong id="vx">—</strong><label>vx <small>m/s</small></label></div>
+    <div><strong id="vy">—</strong><label>vy <small>m/s</small></label></div>
+    <div><strong id="wz">—</strong><label>wz <small>rad/s</small></label></div>
+   </div>
+  </section>
+  <section class="stick right">
+   <div class="dialbox">
+    <div id="turn" class="dial" aria-label="转向摇杆">
+     <svg class="west"><use href="#arrow"/></svg><svg class="east"><use href="#arrow"/></svg>
+     <div class="knob"></div>
+    </div>
+   </div>
+  </section>
+ </div>
+
+ <footer>
+  <div class="power">
+   <div id="battery" aria-label="机器人电池电量" hidden>
+    <svg viewBox="0 0 30 16"><rect x="1" y="1" width="24" height="14" rx="4"/><path d="M28 6.4v3.2"/><rect id="charge" x="3.5" y="3.5" width="0" height="9" rx="1.6" fill="currentColor" stroke="none"/></svg>
+    <span></span>
+   </div>
+  </div>
+  <div class="actions" aria-label="长按切换模式">
+   <button class="action" data-action="2" disabled>Stance</button>
+   <button class="action" data-action="3" disabled>Trot</button>
+   <button class="action" data-action="4" disabled>Passive</button>
+  </div>
+  <button id="lock" disabled><svg><use href="#lockIcon"/></svg><span>已锁定</span></button>
+ </footer>
+ <div id="tip" role="status" hidden></div>
+ <div id="sheet" hidden>
+  <section class="sheetBody" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+   <div class="title"><b id="sheetTitle">局域网配对</b><button id="dismiss" aria-label="关闭"><svg><use href="#close"/></svg></button></div>
+   <form id="pair" autocomplete="off">
+    <p>请确认地址属于自己的机器人，再输入控制机生成的配对密钥。</p>
+    <input id="token" type="password" placeholder="配对密钥" aria-label="局域网配对密钥" required maxlength="160" autocorrect="off" autocapitalize="off" spellcheck="false">
+    <button type="submit">连接局域网</button>
+   </form>
+  </section>
+ </div>
+</main>
+</body>
+</html>

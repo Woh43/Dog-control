@@ -31,6 +31,10 @@ class LatestBagTests(unittest.TestCase):
         for index in range(count):
             (directory / f'bag_{index}.db3').write_bytes(b'closed')
 
+    def test_gamepad_and_battery_topics_are_recorded_separately(self):
+        for topic in ('/joy', '/phone_joy', '/cmd_vel', '/battery_state'):
+            self.assertEqual(bag.TOPICS.count(topic), 1)
+
     def test_abandoned_v1_bag_is_cleaned_only_when_owned(self):
         untouched = self.root / 'unrelated.log'
         untouched.write_text('keep')

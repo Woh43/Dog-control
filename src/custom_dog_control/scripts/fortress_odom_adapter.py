@@ -39,6 +39,8 @@ def world_twist(orientation_xyzw, linear_body_xyz, euler_rates_rpy):
 def main():
     import rclpy
     from nav_msgs.msg import Odometry
+    from rclpy.executors import ExternalShutdownException
+    from rclpy.impl.implementation_singleton import rclpy_implementation
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data
 
@@ -83,8 +85,14 @@ def main():
     node = Adapter()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except rclpy_implementation.RCLError as error:
+        # Humble can invalidate the context as the executor builds a wait set.
+        # Never hide a live-node error or an unrelated exception during teardown.
+        if node.context.ok() or not any(reason in str(error) for reason in (
+                "context is not valid", "publisher's context is invalid")):
+            raise
     finally:
         node.destroy_node()
         rclpy.try_shutdown()

@@ -20,8 +20,8 @@ def apply_profile(parameters, name, *, real):
                       wbc_limit_trot_contact_reference=True,
                       wbc_max_contact_force_feedback_az_mps2=2.0,
                       wbc_redistribute_trot_load=True)
-    if name in ('wbc_smooth', 'compliant'):
-        parameters['wbc_use_joint_acceleration_decision'] = True
+    # Keep load_transfer as the finite-difference control case.
+    parameters['wbc_use_joint_acceleration_decision'] = name in ('wbc_smooth', 'compliant')
     if name == 'compliant':
         parameters.update(wbc_hip_stiffness=34.56, wbc_joint_stiffness=34.56,
                           wbc_calf_stiffness=51.84, wbc_joint_damping=2.2)

@@ -60,6 +60,16 @@ def _simulation_contact_confidence(parameters, custom_profile, actuator_model,
             'estimator_planned_contact_ramp_s': ramp}
 
 
+def _configure_gamepad(parameters, context):
+    phone = LaunchConfiguration('phone_gamepad', default='false').perform(context).lower()
+    if phone not in ('true', 'false'):
+        raise ValueError('phone_gamepad must be true or false')
+    parameters['phone_gamepad'] = phone == 'true'
+    parameters['legacy_joy_layout'] = LaunchConfiguration('legacy_joy_layout').perform(context).lower() == 'true'
+    if parameters['phone_gamepad']:
+        parameters.update(legacy_joy_layout=True, joy_timeout_s=0.20)
+
+
 def _setup(context):
     share = Path(get_package_share_directory('custom_dog_control'))
     description = Path(get_package_share_directory('custom_dog_description'))
@@ -154,7 +164,7 @@ def _setup(context):
     parameters['mpc_frequency_hz'] = float(LaunchConfiguration('mpc_frequency_hz').perform(context))
     parameters['mpc_solver_threads'] = int(LaunchConfiguration('mpc_solver_threads').perform(context))
     parameters['use_sim_ground_truth'] = LaunchConfiguration('use_sim_ground_truth').perform(context).lower() == 'true'
-    parameters['legacy_joy_layout'] = LaunchConfiguration('legacy_joy_layout').perform(context).lower() == 'true'
+    _configure_gamepad(parameters, context)
     config['controller_manager']['ros__parameters']['use_sim_time'] = True
     profile = LaunchConfiguration('control_profile', default='baseline').perform(context)
     profiles = runpy.run_path(str(Path(__file__).resolve().with_name('control_profiles.py')))
@@ -304,6 +314,8 @@ def generate_launch_description():
         DeclareLaunchArgument('mpc_solver_threads', default_value='2'),
         DeclareLaunchArgument('use_sim_ground_truth', default_value='false'),
         DeclareLaunchArgument('legacy_joy_layout', default_value='false'),
+        DeclareLaunchArgument('phone_gamepad', default_value='false', choices=['true', 'false'],
+                              description='Listen to /phone_joy only. Start the phone bridge separately.'),
         DeclareLaunchArgument('partition', default_value='custom_dog_fortress'),
         OpaqueFunction(function=_setup),
     ])

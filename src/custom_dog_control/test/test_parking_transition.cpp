@@ -129,6 +129,70 @@ class ParkingTransitionTest : public ::testing::Test {
     EXPECT_FALSE(controller.require_stand_release_);
   }
 
+  void CheckTrotMotorBudget() {
+    // Bind controller commands to local memory only, without hardware or physics.
+    std::array<double, kJointCount * 5 + 1> data{};
+    std::vector<hardware_interface::CommandInterface> handles;
+    handles.reserve(data.size());
+    for (std::size_t i = 0; i < data.size(); ++i) {
+      handles.emplace_back("test", std::to_string(i), &data[i]);
+      controller.command_interfaces_.emplace_back(handles.back());
+      if (i < kJointCount * 5) controller.command_interface_indices_[i / 5][i % 5] = i;
+    }
+    controller.system_command_interface_indices_[0] = kJointCount * 5;
+    controller.hardware_mode_ = "fortress_hybrid";
+    controller.joints_state_.valid.fill(1.);
+    SafetyLimits limits;
+    limits.effort_limit.fill(23.7);
+    controller.safety_monitor_ = std::make_unique<SafetyMonitor>(limits);
+    controller.trot_thigh_torque_reserve_nm_ = 3.;
+    HybridJointCommand input{};
+    input.position.fill(.1);
+    input.velocity.fill(1.);
+    input.kp.fill(40.);
+    input.kd.fill(2.);
+    input.effort.fill(17.);
+    for (auto mode : {OperatingMode::STAND_UP, OperatingMode::MPC_TROT, OperatingMode::MPC_STANCE}) {
+      controller.mode_ = mode;
+      controller.WriteHybridCommand(input, true);
+      for (std::size_t j = 0; j < kJointCount; ++j) {
+        const double expected = mode == OperatingMode::MPC_TROT && j % 3 == 1 ? 20.7 / 23. : 1.;
+        EXPECT_DOUBLE_EQ(data[5*j], .1);
+        EXPECT_DOUBLE_EQ(data[5*j+1], 1.);
+        EXPECT_NEAR(data[5*j+2], 17. * expected, 1e-10);
+        EXPECT_NEAR(data[5*j+3], 40. * expected, 1e-10);
+        EXPECT_NEAR(data[5*j+4], 2. * expected, 1e-10);
+        EXPECT_NEAR(controller.motor_pd_window_budget_.scale[j], expected, 1e-10);
+      }
+    }
+    controller.command_interfaces_.clear();
+  }
+
+  void CheckReverseRelease() {
+    controller.TransitionTo(OperatingMode::MPC_TROT, now);
+    controller.trot_enabled_ = true;
+    controller.joystick_deceleration_xy_ = .65;
+    controller.joystick_reverse_stop_deceleration_ = 1.30;
+    controller.joystick_limits_.vx_reverse = 1.;
+    const auto release = [&](double vx, double vy, double target) {
+      joy.stamp_seconds = now;
+      joy.active = joy.velocity.active = true;
+      joy.velocity.vx = vx;
+      controller.SelectVelocityCommand(joy, {}, now, dt);
+      controller.last_submitted_velocity_ = controller.limited_command_ = {vx, vy, 0., now, true};
+      joy.active = target != 0.;
+      joy.velocity.vx = target;
+      return controller.SelectVelocityCommand(joy, {}, now, dt);
+    };
+    EXPECT_NEAR(release(-.6, 0., 0.).vx, -.6 + 1.30 * dt, 1e-9);
+    EXPECT_NEAR(release(-.6, .2, 0.).vx, -.6 + .65 * dt, 1e-9);
+    EXPECT_NEAR(release(-.6, 0., -.2).vx, -.6 + .65 * dt, 1e-9);
+    EXPECT_NEAR(release(-.6, 0., .2).vx, -.6 + .65 * dt, 1e-9);
+    EXPECT_NEAR(release(.4, 0., 0.).vx, .4 - .65 * dt, 1e-9);
+    controller.joystick_reverse_stop_deceleration_ = 0.;
+    EXPECT_NEAR(release(-.6, 0., 0.).vx, -.6 + .65 * dt, 1e-9);
+  }
+
   void CheckManualParking() {
     CalibrateForReturn();
     controller.TransitionTo(OperatingMode::MPC_TROT, now);
@@ -191,6 +255,53 @@ class ParkingTransitionTest : public ::testing::Test {
     ++policy.sequence;
     Step();
     EXPECT_EQ(controller.gait_transition_, Phase::STOPPING_TROT);
+  }
+
+  void CheckStepDoesNotRearmReverse() {
+    controller.guarded_rearm_ = controller.reverse_from_joy_ = true;
+    controller.reverse_motion_guard_.RequireNeutral();
+    joy.velocity.active = true;
+    for (bool stepping : {true, false}) {
+      joy.step_in_place = joy.active = stepping;
+      for (int k = 0; k < 40; ++k) {
+        now += dt;
+        joy.stamp_seconds = now;
+        controller.SelectVelocityCommand(joy, {}, now, dt);
+      }
+      EXPECT_EQ(controller.reverse_motion_guard_.waitingNeutral(), stepping);
+    }
+  }
+
+  void CheckStepping(bool timeout) {
+    joy.active = joy.velocity.active = joy.step_in_place = true;
+    const auto tick = [&](bool fresh) {
+      if (fresh) joy.stamp_seconds = now;
+      command = controller.SelectVelocityCommand(joy, {}, now, dt);
+      Step();
+      EXPECT_DOUBLE_EQ(command.vx, 0.);
+      EXPECT_DOUBLE_EQ(command.vy, 0.);
+    };
+    for (int i = 0; i < 50; ++i) tick(true);
+    ASSERT_EQ(controller.gait_transition_, Phase::NONE);  // Unarmed.
+    joy.requested_mode = JoystickModeRequest::TROT;
+    for (int i = 0; i < 45; ++i) tick(true);
+    ASSERT_EQ(controller.gait_transition_, Phase::STARTING_TROT);
+    joy.requested_mode = JoystickModeRequest::NONE;
+    policy.mode = kTrotFlRrMode;
+    ++policy.sequence;
+    for (int i = 0; i < 260; ++i) tick(true);
+    ASSERT_EQ(controller.mode_, OperatingMode::MPC_TROT);
+    EXPECT_EQ(controller.gait_transition_, Phase::NONE);
+    EXPECT_FALSE(controller.parking_steps_.active());
+    if (timeout) {
+      joy.stamp_seconds = now - 1.;
+      command = controller.SelectVelocityCommand(joy, {}, now, dt);
+    } else {
+      joy.active = joy.step_in_place = false;
+      command = controller.SelectVelocityCommand(joy, {}, now, dt);
+    }
+    for (int i = 0; i < 100; ++i) Step();
+    ASSERT_EQ(controller.gait_transition_, Phase::STOPPING_TROT);
   }
 
   void RequestStart() {
@@ -490,6 +601,20 @@ class ParkingTransitionTest : public ::testing::Test {
   }
 };
 
+TEST_F(ParkingTransitionTest, OnlyStraightReverseReleaseUsesDedicatedBrake) { CheckReverseRelease(); }
+TEST_F(ParkingTransitionTest, MotorHeadroomIsSpecificToTrotThighs) { CheckTrotMotorBudget(); }
+TEST(GaitRequests, MirrorRightSidestepOnceAndKeepTheRunningPhase) {
+  EXPECT_EQ(TrotStartRequest({0., -.4}), GaitRequest::TrotFlRr);
+  EXPECT_EQ(TrotStartRequest({0., .4}), GaitRequest::Trot);
+  EXPECT_EQ(TrotStartRequest({-.4, -.1}), GaitRequest::Trot);
+  EXPECT_EQ(TrotStartRequest({}), GaitRequest::Trot);
+  EXPECT_TRUE(SameGaitRequest(GaitRequest::TrotFlRr, GaitRequest::Trot));
+  EXPECT_FALSE(SameGaitRequest(GaitRequest::TrotFlRr, GaitRequest::CancelStart));
+  EXPECT_FALSE(SameGaitRequest(GaitRequest::Stance, GaitRequest::TrotFlRr));
+}
+TEST_F(ParkingTransitionTest, SteppingDoesNotQualifyAsNeutral) { CheckStepDoesNotRearmReverse(); }
+TEST_F(ParkingTransitionTest, SmallStickStepsUntilCentered) { CheckStepping(false); }
+TEST_F(ParkingTransitionTest, StaleStickCannotKeepStepping) { CheckStepping(true); }
 TEST_F(ParkingTransitionTest, TwoNewSwingsThenVerifiedTransfer) { CheckParkingSteps(false); }
 TEST_F(ParkingTransitionTest, NewDemandCancelsCollection) { CheckParkingSteps(true); }
 TEST_F(ParkingTransitionTest, HardBrakeDoesNotWaitForSwings) { CheckParkingFallback(true); }

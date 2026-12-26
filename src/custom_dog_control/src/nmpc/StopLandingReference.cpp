@@ -191,10 +191,7 @@ std::array<std::optional<StopLandingLegReference>, kLegCount> StopLandingReferen
   return result;
 }
 
-void StopLandingReference::ConfigureRaibert(
-    const std::array<double, kJointCount>& nominal, double stance_time_s) {
-  if (!soft_landing_ || !std::isfinite(stance_time_s) || stance_time_s <= 0.)
-    throw std::invalid_argument("Raibert placement requires soft landing and positive stance duration");
+void StopLandingReference::ConfigureNominalFeet(const std::array<double, kJointCount>& nominal) {
   Eigen::Matrix<double, kCoordinates, 1> q = Eigen::Matrix<double, kCoordinates, 1>::Zero();
   for (std::size_t i = 0; i < kJointCount; ++i) q(joint_indices_[i]) = nominal[i];
   if (!q.allFinite()) throw std::invalid_argument("invalid nominal joint positions");
@@ -202,15 +199,24 @@ void StopLandingReference::ConfigureRaibert(
   pinocchio::framesForwardKinematics(pinocchio_.getModel(), data, q);
   for (std::size_t leg = 0; leg < kLegCount; ++leg)
     nominal_xy_[leg] = data.oMf[frames_[leg]].translation().head<2>();
-  half_stance_s_ = .5 * stance_time_s;
+  nominal_feet_ready_ = true;
+  half_stance_s_ = 0.;
   ResetSwing();
+}
+
+void StopLandingReference::ConfigureRaibert(
+    const std::array<double, kJointCount>& nominal, double stance_time_s) {
+  if (!soft_landing_ || !std::isfinite(stance_time_s) || stance_time_s <= 0.)
+    throw std::invalid_argument("Raibert placement requires soft landing and positive stance duration");
+  ConfigureNominalFeet(nominal);
+  half_stance_s_ = .5 * stance_time_s;
 }
 
 StopLandingReference::Footprint StopLandingReference::LandingTargets(
     const Eigen::Matrix<double, kCoordinates, 1>& touchdown,
     const Eigen::VectorXd& measured, const VelocityCommand& command) {
   Footprint targets;
-  if (half_stance_s_ == 0.) {
+  if (!nominal_swing_ && half_stance_s_ == 0.) {
     auto& data = pinocchio_.getData();
     pinocchio::framesForwardKinematics(pinocchio_.getModel(), data, touchdown);
     for (std::size_t leg = 0; leg < kLegCount; ++leg)
@@ -256,7 +262,7 @@ std::size_t StopLandingReference::ShapeSwing(
     const PolicySample& policy, const Eigen::VectorXd& measured,
     const std::array<double, kJointCount>& lower, const std::array<double, kJointCount>& upper,
     Eigen::VectorXd& reference, const StopSwingDescent& descent, bool correct_lateral,
-    const VelocityCommand& command) {
+    const VelocityCommand& command, bool shape_motion_xy) {
   const double now = policy.observation_time;
   if (!policy.valid || !IsTrotMode(policy.mode) || !std::isfinite(now) ||
       measured.size() != 2 * kCoordinates || reference.size() != 2 * kCoordinates ||
@@ -282,8 +288,11 @@ std::size_t StopLandingReference::ShapeSwing(
     descent_mode_ = lower_swing ? policy.mode : kStanceMode;
   }
   const double remaining = policy.touchdown_time_s - now;
-  if (!(remaining > 0. && remaining <= 1.)) swing_mode_ = kStanceMode;
-  if (swing_mode_ != policy.mode && remaining >= .05 && remaining <= 1.) {
+  if (swing_mode_ != policy.mode || !(remaining > 0. && remaining <= 1.)) swing_mode_ = kStanceMode;
+  // Only start a nominal return on a newly scheduled parking step. Once
+  // latched, finish it even if the operator resumes during this swing.
+  const bool park = descent.nominal_step && nominal_feet_ready_;
+  if ((shape_motion_xy || park) && swing_mode_ != policy.mode && remaining >= .05 && remaining <= 1.) {
     pose(measured);
     pinocchio::framesForwardKinematics(model, data, q);
     for (std::size_t leg = 0; leg < kLegCount; ++leg)
@@ -292,7 +301,7 @@ std::size_t StopLandingReference::ShapeSwing(
     // hip. Latch once at lift-off, and leave intentional side steps alone.
     lateral_offset_.setZero();
     const Eigen::Vector2d left(-std::sin(q(3)), std::cos(q(3)));
-    if (half_stance_s_ == 0. && correct_lateral && !lower_swing && std::abs(measured(kCoordinates + 2)) < .45 &&
+    if (!park && half_stance_s_ == 0. && correct_lateral && !lower_swing && std::abs(measured(kCoordinates + 2)) < .45 &&
         std::abs(left.dot(measured.segment<2>(kCoordinates + 3))) < .12) {
       const Eigen::Vector2d com = pinocchio::centerOfMass(model, data, q, false).head<2>();
       const auto offset = [&](int i) {
@@ -306,7 +315,7 @@ std::size_t StopLandingReference::ShapeSwing(
     q = Eigen::Map<const Vector>(policy.touchdown_q.data());
     if (!q.allFinite()) return 0;
     // Latch through the mid-swing refresh, including a cancelled stop.
-    nominal_swing_ = descent.nominal_step;
+    nominal_swing_ = park;
     swing_end_xy_ = LandingTargets(q, measured, command);
     // Latch the predicted touchdown yaw, not the world X axis or the
     // direction of travel. Keep the policy endpoint unbiased so that the
@@ -405,7 +414,7 @@ std::size_t StopLandingReference::ShapeSwing(
     limit(delta, dv, .025);
     Eigen::Vector2d change = blend * dv + blend_rate * delta;
     delta *= blend;
-    if (half_stance_s_ == 0. && leg >= 2 && rear_touchdown_backshift_m_ > 0.) {
+    if (!nominal_swing_ && half_stance_s_ == 0. && leg >= 2 && rear_touchdown_backshift_m_ > 0.) {
       delta += smooth(travel_phase) * rear_offset_xy_;
       change += derivative(travel_phase) / (travel_fraction * duration) * rear_offset_xy_;
       limit(delta, change, std::max(.025, rear_touchdown_backshift_m_));

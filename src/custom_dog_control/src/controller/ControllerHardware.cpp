@@ -234,6 +234,22 @@ void NmpcWbcController::WriteHybridCommand(
     motor_pd_window_budget_.total_bound_nm = signed_budget.total_abs_bound_nm;
     motor_pd_window_budget_.scale = signed_budget.scale;
     selected = &bounded;
+  } else if (locomotion && mode_ == OperatingMode::MPC_TROT && trot_thigh_torque_reserve_nm_ > 0. &&
+             (IsRealHardware() || IsHybridSimulation())) {
+    // Reserve headroom for the change in motor PD before a new packet
+    // arrives. Keep q/dq unchanged and scale FF, Kp and Kd together. This
+    // sampled budget does not bound an arbitrary impact after sampling.
+    auto limits = safety_monitor_->limits().effort_limit;
+    for (std::size_t i = 1; i < kJointCount; i += kJointsPerLeg) limits[i] -= trot_thigh_torque_reserve_nm_;
+    if (!DelayAwareBoundedMotorPdCommand(command, joints_state_, limits, motor_pd_window_model_,
+                                        bounded, &motor_pd_window_budget_)) {
+      controller_fault_reason_ = "Invalid sampled Trot motor-PD command budget";
+      RCLCPP_ERROR(get_node()->get_logger(), "%s", controller_fault_reason_.c_str());
+      TransitionTo(OperatingMode::FAULT, get_node()->get_clock()->now().seconds());
+      WriteSafeCommand();
+      return;
+    }
+    selected = &bounded;
   } else if (motor_pd_window_model_.horizon_seconds > 0.0) {
     // Preserve the previous sampled L1 boundary for startup/passive/safe
     // output even when the actuator's instantaneous recheck is signed.
@@ -245,9 +261,13 @@ void NmpcWbcController::WriteHybridCommand(
   const auto& output = *selected;
   if (locomotion) {
     const auto& effort_limits = safety_monitor_->limits().effort_limit;
+    // Preserve the original sampled demand for the rear-calf brake even
+    // when the same packet is now budgeted before hardware staging.
+    const auto& guard_request = !host_total_torque_command_ && motor_pd_window_model_.horizon_seconds == 0.
+        ? command : output;
     for (const std::size_t leg : {2u, 3u}) {
       const std::size_t joint = (leg + 1) * kJointsPerLeg - 1;
-      const double total = EquivalentEffort(output, joints_state_, joint);
+      const double total = EquivalentEffort(guard_request, joints_state_, joint);
       if (std::isfinite(total) && effort_limits[joint] > 0.0) {
         rear_calf_torque_request_ratio_ = std::max(
             rear_calf_torque_request_ratio_, std::abs(total) / effort_limits[joint]);

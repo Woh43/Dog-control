@@ -202,9 +202,10 @@ def main():
                 args.reverse_speed_threshold, args.reverse_duration)
     if not all(math.isfinite(value) and value > 0 for value in positive) or args.min_height >= args.max_height:
         parser.error("timeouts and limits must be finite positive values, min-height < max-height")
-    if ((args.speed is not None and not 0.04 < args.speed <= 0.10) or
+    cap = .20 if args.legacy_joy else .10
+    if ((args.speed is not None and not 0.04 < args.speed <= cap) or
             (args.yaw_rate is not None and not 0.15 < args.yaw_rate <= 0.30)):
-        parser.error("this basic-direction test limits speed to (0.04,0.10] and yaw rate to (0.15,0.30]")
+        parser.error(f"this basic-direction test limits speed to (0.04,{cap:g}] and yaw rate to (0.15,0.30]")
     if not 3.0 <= args.phase_duration <= 10.0:
         parser.error("phase-duration must be 3..10 simulation seconds")
     if not math.isfinite(args.soak_duration) or not 0.0 <= args.soak_duration <= 600.0:
@@ -222,7 +223,10 @@ def main():
     try:
         node.wait_standing_ready()
         if args.legacy_joy:
-            args.speed = legacy_test_speed(args.speed, max(.05, node.joy_reverse_min), (node.joy_reverse_limit, node.joy_limits[1]))
+            minimum = max(node.joy_lateral_min, node.joy_reverse_min)
+            args.speed = legacy_test_speed(args.speed, max(.05, minimum), (node.joy_reverse_limit, node.joy_limits[1], cap))
+            if args.speed < minimum:
+                raise ValueError("Joy speed below the active travel threshold would request stepping in place")
             args.yaw_rate = legacy_test_speed(args.yaw_rate, 0.20, node.joy_limits[2:])
         else:
             args.speed = 0.05 if args.speed is None else args.speed
@@ -230,6 +234,9 @@ def main():
         report["settings"].update(speed=args.speed, yaw_rate=args.yaw_rate)
         report["active_legacy_joy_limits_x_y_yaw"] = node.joy_limits
         report["active_legacy_joy_reverse_limit_mps"] = node.joy_reverse_limit
+        report["active_legacy_joy_forward_min_mps"] = node.joy_forward_min
+        report["active_legacy_joy_reverse_min_mps"] = node.joy_reverse_min
+        report["active_legacy_joy_lateral_min_mps"] = node.joy_lateral_min
         report["simulation_preflight_passed"] = True
         node.settle("initial_stance")
         cases = (

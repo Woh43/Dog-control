@@ -304,6 +304,7 @@ void NmpcWbcController::PublishDiagnostics(
       KeyValue("controller_request_semantics", "controller command-interface request; not final motor packet or measured torque; hardware may scale/disable it"),
       KeyValue("joy_requested_mode", JoystickRequestName(diagnostic_joy.requested_mode)),
       KeyValue("joy_age_s", Number(diagnostic_joy_age)),
+      KeyValue("joy_step_in_place_requested", velocity_command_selector_.step_in_place() ? "true" : "false"),
       KeyValue("joy_request_snapshot", "latest buffered Joy at diagnostic sampling; may postdate the control update snapshot; not an accepted mode"),
       KeyValue("limited_command_exceeds_trot_entry_threshold", ExceedsTrotEntryThreshold(
           limited_command_, trot_command_thresholds_) ? "true" : "false"),
@@ -435,6 +436,7 @@ void NmpcWbcController::PublishDiagnostics(
       KeyValue("wbc_pd_window_reservation_nm", JsonNumberArray(wbc.pd_window_reservation_nm)),
       KeyValue("wbc_pd_gain_scale", JsonNumberArray(wbc.joint_pd_gain_scale)),
       KeyValue("motor_pd_budget_horizon_s", Number(motor_pd_window_model_.horizon_seconds)),
+      KeyValue("trot_thigh_torque_reserve_nm", Number(trot_thigh_torque_reserve_nm_)),
       KeyValue("motor_pd_nominal_execution_time_s", Number(motor_pd_window_model_.nominal_time_seconds)),
       KeyValue("host_total_torque_command", host_total_torque_command_ ? "true" : "false"),
       KeyValue("host_total_torque_active", host_total_torque_budget_.active ? "true" : "false"),

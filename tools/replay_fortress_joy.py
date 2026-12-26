@@ -73,6 +73,14 @@ def normalize(value):
     return math.copysign(max(0.0, (magnitude - 0.08) / 0.92), value)
 
 
+def travel_speed(axis, limit, minimum):
+    """Mirror MapJoystickInput including its float32 travel threshold."""
+    speed = axis * limit
+    if abs(speed) >= minimum or speed == 0.0:
+        return speed
+    return math.copysign(minimum, speed) if minimum - abs(speed) <= 1e-7 else 0.0
+
+
 class ReplayAcceptance(FortressAcceptance):
     def __init__(self, args, files):
         self.active_replay = False
@@ -131,10 +139,9 @@ class ReplayAcceptance(FortressAcceptance):
         msg.axes = axes
         msg.buttons = buttons
         u = -normalize(msg.axes[1])
-        vx = (self.joy_forward_min + u * (self.joy_limits[0] - self.joy_forward_min)
-              if u > 0 else 0.0 if u == 0 else
-              -self.joy_reverse_min + u * (self.joy_reverse_limit - self.joy_reverse_min))
-        vy = -normalize(axes[0]) * self.joy_limits[1]
+        vx = (travel_speed(u, self.joy_limits[0], self.joy_forward_min) if u >= 0 else
+              travel_speed(u, self.joy_reverse_limit, self.joy_reverse_min))
+        vy = travel_speed(-normalize(axes[0]), self.joy_limits[1], self.joy_lateral_min)
         yaw = -normalize(axes[3]) * self.joy_limits[2]
         self.motion_guard.set_command(vx, vy)
         self.joy_publisher.publish(msg)
@@ -169,6 +176,7 @@ def run(node, samples, report, out):
     report["joy_reverse_limit_mps"] = node.joy_reverse_limit
     report["joy_reverse_min_mps"] = node.joy_reverse_min
     report["joy_forward_min_mps"] = node.joy_forward_min
+    report["joy_lateral_min_mps"] = node.joy_lateral_min
     report["input_span_sim_s"] = times[-1]
     node.active_replay = True
     held_since = None

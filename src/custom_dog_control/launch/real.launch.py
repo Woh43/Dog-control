@@ -50,7 +50,7 @@ def _desktop_console_message(record):
         'Traceback (most recent call last)', 'what():',
         'All log files can be found below', 'Real control timing:', '[control RT]',
         'Preparing NMPC model libraries', 'CppAD models ready',
-        'Configured and activated', '手柄接口已打开',
+        'Configured and activated', '手柄接口已打开', '[phone_gamepad.py-',
         '启动小力矩预对位', '预对位完成', '校准完成',
         'Control mode ', '已使能行走', '行走使能已取消',
         'Reverse ready', 'Reverse recovered', 'Motion height recovery', 'Reverse recovery braking',
@@ -79,6 +79,56 @@ def _positive_integer(value, name):
     if result <= 0:
         raise ValueError(f'{name} must be a positive integer')
     return result
+
+
+def _phone_selected(context):
+    source = LaunchConfiguration('joy_source', default='event').perform(context)
+    if source not in ('event', 'phone'):
+        raise ValueError('joy_source must be event or phone')
+    return source == 'phone'
+
+
+def _phone_arguments(context):
+    transport = LaunchConfiguration('phone_transport', default='ble').perform(context)
+    if transport not in ('ble', 'lan', 'both'):
+        raise ValueError('phone_transport must be ble, lan or both')
+    arguments = ['--publish', '--transport', transport]
+    if transport != 'ble':
+        host = LaunchConfiguration('phone_lan_host', default='').perform(context).strip()
+        port = _positive_integer(
+            LaunchConfiguration('phone_lan_port', default='8443').perform(context), 'phone_lan_port')
+        if port > 65535:
+            raise ValueError('phone_lan_port must be in 1..65535')
+        # Reuse the server's address policy before launching the hardware.
+        helper = Path(__file__).resolve().parents[1] / 'scripts/phone_lan.py'
+        if not helper.is_file():
+            helper = Path(get_package_prefix('custom_dog_control')) / 'lib/custom_dog_control/phone_lan.py'
+        try:
+            runpy.run_path(str(helper))['local_ip'](host)
+        except ValueError as error:
+            raise ValueError(f'Invalid phone_lan_host: {error}') from error
+        arguments.extend(['--lan-host', host, '--lan-port', str(port)])
+    return arguments
+
+
+def _gamepad_nodes(context):
+    # Select exactly one input at launch. A bridge exit must never switch
+    # authority to another device or a queued velocity command.
+    if _phone_selected(context):
+        return [Node(
+            package='custom_dog_control', executable='phone_gamepad.py',
+            arguments=_phone_arguments(context), output='both')]
+    return [Node(
+        package='custom_dog_control',
+        executable='event2joy.py',
+        name='event2joy_node',
+        condition=IfCondition(LaunchConfiguration('start_joy')),
+        parameters=[{
+            'event_path': LaunchConfiguration('joy_event_path'),
+            'publish_hz': 250.0,
+        }],
+        output='both',
+    )]
 
 
 def _configure_controllers(context, common_file, real_file, canonical_urdf):
@@ -115,11 +165,17 @@ def _configure_controllers(context, common_file, real_file, canonical_urdf):
     parameters['urdf_file'] = canonical_urdf
     parameters['hardware_mode'] = 'real'
     parameters['use_sim_ground_truth'] = False
+    phone = _phone_selected(context)
+    parameters['phone_gamepad'] = phone
+    if phone:
+        parameters.update(legacy_joy_layout=True, joy_timeout_s=0.20)
     placement = LaunchConfiguration('raibert_foot_placement', default='').perform(context).lower()
     if placement:
         if placement not in ('true', 'false'):
             raise ValueError('raibert_foot_placement must be true or false')
         parameters['raibert_foot_placement'] = placement == 'true'
+    if parameters.get('raibert_foot_placement', False):
+        parameters['smooth_swing_xy'] = True
     weight = LaunchConfiguration('nmpc_touchdown_weight', default='').perform(context).strip()
     if weight:
         value = float(weight)
@@ -166,10 +222,13 @@ def _configure_controllers(context, common_file, real_file, canonical_urdf):
         f'NMPC {mpc_hz:g} Hz; policy age limit {2.0 / mpc_hz:g} s; '
         f'Raibert placement {parameters.get("raibert_foot_placement", False)}; '
         f'NMPC touchdown weight {parameters.get("nmpc_touchdown_weight", 0.):g}; '
+        + ('phone input only (/phone_joy), startup alignment disabled; ' if phone else '')
         + ('candidate, requires standing validation; ' if manager['update_rate'] != previous_hz else '')
         + f'parameters saved to {snapshot}')
     return [LogInfo(msg=timing_message),
             SetLaunchConfiguration('real_controllers_file', str(path)),
+            SetLaunchConfiguration('real_startup_alignment_enabled', 'false' if phone else
+                                   LaunchConfiguration('startup_alignment_enabled', default='false')),
             SetLaunchConfiguration('real_motor_pd_signed_budget',
                 'true' if float(parameters.get('motor_pd_budget_horizon_s', 0.0)) > 0.0 else 'false')]
 
@@ -215,7 +274,7 @@ def generate_launch_description():
             ' motor_pd_signed_budget:=', LaunchConfiguration('real_motor_pd_signed_budget'),
             ' description_urdf:=', canonical_urdf,
             ' startup_alignment_enabled:=',
-            LaunchConfiguration('startup_alignment_enabled'),
+            LaunchConfiguration('real_startup_alignment_enabled'),
             ' physical_estop_verified:=',
             LaunchConfiguration('physical_estop_verified'),
             ' require_physical_estop_confirmation:=',
@@ -269,17 +328,6 @@ def generate_launch_description():
             'imu_topic': '/imu',
             'imu_frame_id_': 'base',
             'device_type_': 1,
-        }],
-        output='both',
-    )
-    joy = Node(
-        package='custom_dog_control',
-        executable='event2joy.py',
-        name='event2joy_node',
-        condition=IfCondition(LaunchConfiguration('start_joy')),
-        parameters=[{
-            'event_path': LaunchConfiguration('joy_event_path'),
-            'publish_hz': 250.0,
         }],
         output='both',
     )
@@ -394,7 +442,16 @@ def generate_launch_description():
         DeclareLaunchArgument('imu_baud', default_value='921600'),
         DeclareLaunchArgument('joy_event_path', default_value='auto'),
         DeclareLaunchArgument('start_imu', default_value='true'),
-        DeclareLaunchArgument('start_joy', default_value='true'),
+        DeclareLaunchArgument('joy_source', default_value='event', choices=['event', 'phone'],
+                              description='phone uses only /phone_joy and disables startup alignment'),
+        DeclareLaunchArgument('phone_transport', default_value='ble', choices=['ble', 'lan', 'both'],
+                              description='Transport for joy_source=phone. Both share one control session'),
+        DeclareLaunchArgument('phone_lan_host', default_value='',
+                              description='Explicit private IPv4 bind address for lan or both'),
+        DeclareLaunchArgument('phone_lan_port', default_value='8443',
+                              description='HTTPS/WSS port for lan or both'),
+        DeclareLaunchArgument('start_joy', default_value='true',
+                              description='Start event2joy when joy_source is event'),
         DeclareLaunchArgument('use_rviz', default_value='false'),
         DeclareLaunchArgument(
             'record_diagnostics', default_value='true',
@@ -411,11 +468,11 @@ def generate_launch_description():
         OpaqueFunction(
             function=_configure_controllers,
             args=[controllers, real_override, canonical_urdf]),
+        OpaqueFunction(function=_gamepad_nodes),
         bag_recorder,
         control_node,
         state_publisher,
         imu,
-        joy,
         diagnostics_recorder,
         load_controllers,
         rviz,

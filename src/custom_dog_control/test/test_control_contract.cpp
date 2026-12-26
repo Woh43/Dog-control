@@ -486,7 +486,7 @@ TEST(ControlContract, SolverBoundsPhaseRecoveryAndDropsMissedPeriods) {
   EXPECT_EQ(BoundedSolverDeadline(t + 50ms, t, t + 59ms, 50ms), t + 55ms);
 }
 
-TEST(ControlContract, ForwardStickHasADeadbandThenASeparateUsableSpeedRange) {
+TEST(ControlContract, ForwardStickKeepsLinearRangeAndRequestsStepsBelowThreshold) {
   VelocityLimits limits;
   limits.vx = 3.0;
   limits.vx_reverse = .10;
@@ -499,8 +499,12 @@ TEST(ControlContract, ForwardStickHasADeadbandThenASeparateUsableSpeedRange) {
     };
     EXPECT_FALSE(forward(.08).active);
     EXPECT_DOUBLE_EQ(forward(.08).velocity.vx, 0.);
-    EXPECT_NEAR(forward(.080001).velocity.vx, .20 + 2.8e-6 / .92, 1e-12);
-    EXPECT_NEAR(forward(.54).velocity.vx, 1.60, 1e-12);
+    EXPECT_TRUE(forward(.080001).step_in_place);
+    EXPECT_DOUBLE_EQ(forward(.080001).velocity.vx, 0.);
+    axes[3] = .03;
+    EXPECT_TRUE(forward(.10).step_in_place);
+    axes[3] = 0.;
+    EXPECT_NEAR(forward(.54).velocity.vx, 1.50, 1e-12);
     EXPECT_DOUBLE_EQ(forward(1.).velocity.vx, 3.);
     EXPECT_DOUBLE_EQ(forward(1.1).velocity.vx, 3.);
     EXPECT_DOUBLE_EQ(forward(-1.).velocity.vx, -.10);
@@ -508,6 +512,49 @@ TEST(ControlContract, ForwardStickHasADeadbandThenASeparateUsableSpeedRange) {
   VelocityCommand cmd_vel;
   cmd_vel.vx = .025;
   EXPECT_DOUBLE_EQ(ClampVelocity(cmd_vel, limits).vx, .025);
+}
+
+TEST(ControlContract, SlowStickStepsOnlyWhileFreshAndSelected) {
+  VelocityLimits limits;
+  limits.vx = limits.vx_reverse.emplace(1.);
+  limits.vy = .8;
+  limits.yaw = 3.1415;
+  const std::array<int, 10> buttons{};
+  for (bool legacy : {false, true}) {
+    const auto sample = [&](float x, float y, float yaw = 0.f) {
+      const float sign = legacy ? -1.f : 1.f;
+      const std::array<float, 6> axes{sign*y, sign*x, -1.f, sign*yaw, 0.f, -1.f};
+      return MapJoystickInput(axes, buttons, limits, legacy, false, 1., .20, .20, .20);
+    };
+    EXPECT_FALSE(sample(.08f, -.08f).active);
+    for (float sign : {-1.f, 1.f}) {
+      const auto small = sample(sign*.263f, sign*.309f);
+      ASSERT_TRUE(small.active);
+      EXPECT_TRUE(small.step_in_place);
+      EXPECT_DOUBLE_EQ(small.velocity.vx, 0.);
+      EXPECT_DOUBLE_EQ(small.velocity.vy, 0.);
+      const auto boundary = sample(sign*.264f, sign*.31f);
+      EXPECT_FALSE(boundary.step_in_place);
+      EXPECT_NEAR(boundary.velocity.vx, sign*.2, 1e-7);
+      EXPECT_NEAR(boundary.velocity.vy, sign*.2, 1e-7);
+      const auto mixed = sample(sign*.2f, sign, sign);
+      EXPECT_FALSE(mixed.step_in_place);
+      EXPECT_DOUBLE_EQ(mixed.velocity.vx, 0.);
+      EXPECT_DOUBLE_EQ(mixed.velocity.vy, sign*.8);
+      EXPECT_DOUBLE_EQ(mixed.velocity.yaw, sign*3.1415);
+      EXPECT_DOUBLE_EQ(sample(sign, 0.f).velocity.vx, sign);
+      EXPECT_TRUE(sample(0.f, sign*.15f).step_in_place);
+      EXPECT_FALSE(sample(sign*.15f, 0.f, sign).step_in_place);
+      VelocityCommand cmd{.05, 0., 0., 1., true};
+      VelocityCommandSelector selector;
+      EXPECT_DOUBLE_EQ(selector.Select(small, cmd, 1., .3, .3).vx, 0.);
+      EXPECT_TRUE(selector.step_in_place());
+      EXPECT_FALSE(selector.Select(small, {}, 1.31, .3, .3).active);
+      EXPECT_FALSE(selector.step_in_place());
+      EXPECT_DOUBLE_EQ(selector.Select(sample(0.f, 0.f), cmd, 1., .3, .3).vx, .05);
+      EXPECT_FALSE(selector.step_in_place());
+    }
+  }
 }
 
 TEST(ControlContract, ForwardFloorStartsAfterNeutralAndDoesNotOverrideBrakingOrGuards) {
@@ -844,8 +891,8 @@ TEST(ReverseStick, DirectionalFloorsDoNotOverrideReleaseOrReversal) {
   std::array<double, 6> axes{};
   std::array<int, 10> buttons{};
   for (bool legacy : {false, true}) {
-    for (auto [deflection, expected] : {std::pair{0., 0.}, {.08, 0.}, {.080001, -.20000087},
-                                       {.54, -.6}, {1., -1.}, {-.54, 1.6}}) {
+    for (auto [deflection, expected] : {std::pair{0., 0.}, {.08, 0.}, {.080001, 0.},
+                                       {.54, -.5}, {1., -1.}, {-.54, 1.5}}) {
       axes[1] = legacy ? deflection : -deflection;
       const auto input = MapJoystickInput(axes, buttons, limits, legacy, false, 0., .2, .2);
       EXPECT_NEAR(input.velocity.vx, expected, 1e-7);

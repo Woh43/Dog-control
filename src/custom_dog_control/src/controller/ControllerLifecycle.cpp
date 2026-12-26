@@ -59,6 +59,7 @@ controller_interface::CallbackReturn NmpcWbcController::on_init() {
     auto_declare<std::string>("reference_file", "");
     auto_declare<bool>("legacy_joy_y_right", true);
     auto_declare<bool>("legacy_joy_layout", false);
+    auto_declare<bool>("phone_gamepad", false);
     auto_declare<bool>("use_sim_ground_truth", true);
     auto_declare<bool>("simulation_control_trace", false);
     auto_declare<double>("ground_truth_timeout_s", 0.10);
@@ -133,6 +134,7 @@ controller_interface::CallbackReturn NmpcWbcController::on_init() {
     auto_declare<double>("nmpc_cross_track_position_error_limit_m", 0.0);
     // Optional engineering delivery/hold window, not measured motor latency.
     auto_declare<double>("motor_pd_budget_horizon_s", 0.0);
+    auto_declare<double>("trot_thigh_torque_reserve_nm", 0.0);
     auto_declare<double>("motor_pd_nominal_execution_time_s", 0.0);
     auto_declare<bool>("host_total_torque_command", false);
     auto_declare<std::vector<double>>("motor_pd_assumed_acceleration_rad_s2", {100.0, 100.0, 100.0});
@@ -162,6 +164,12 @@ controller_interface::CallbackReturn NmpcWbcController::on_init() {
     auto_declare<double>("simulation_passive_leg_kp", 60.0);
     auto_declare<double>("simulation_passive_kd", 3.0);
     auto_declare<double>("velocity_limit_x", 3.0);
+    // Missing Joy-specific limits inherit the velocity limits in older YAMLs.
+    auto_declare<double>("joystick_limit_x", -1.);
+    auto_declare<double>("joystick_limit_x_reverse", -1.);
+    auto_declare<double>("joystick_limit_y", -1.);
+    auto_declare<double>("joystick_limit_yaw", -1.);
+    auto_declare<double>("joystick_min_lateral_m_s", 0.);
     auto_declare<double>("joystick_min_forward_m_s", 0.0);
     auto_declare<double>("joystick_min_reverse_m_s", 0.0);
     auto_declare<double>("velocity_limit_x_reverse", 0.10);
@@ -171,6 +179,7 @@ controller_interface::CallbackReturn NmpcWbcController::on_init() {
     auto_declare<double>("acceleration_limit_x_reverse", 0.12);
     auto_declare<double>("acceleration_limit_yaw", 1.5);
     auto_declare<double>("joystick_deceleration_xy", joystick_deceleration_xy_);
+    auto_declare<double>("joystick_reverse_stop_deceleration", joystick_reverse_stop_deceleration_);
     auto_declare<double>("joystick_deceleration_yaw", joystick_deceleration_yaw_);
     auto_declare<double>("joint_limit_tolerance_rad", 0.005);
     const auto& defaults = kDefaultNominalJointPositions;
@@ -215,7 +224,8 @@ controller_interface::CallbackReturn NmpcWbcController::on_configure(
     }
 
     legacy_joy_y_right_ = node->get_parameter("legacy_joy_y_right").as_bool();
-    legacy_joy_layout_ = node->get_parameter("legacy_joy_layout").as_bool();
+    const bool phone_gamepad = node->get_parameter("phone_gamepad").as_bool();
+    legacy_joy_layout_ = phone_gamepad || node->get_parameter("legacy_joy_layout").as_bool();
     use_sim_ground_truth_ =
         node->get_parameter("use_sim_ground_truth").as_bool();
     ground_truth_timeout_s_ =
@@ -228,7 +238,7 @@ controller_interface::CallbackReturn NmpcWbcController::on_configure(
       throw std::invalid_argument("imu_orientation_prediction_max_s must be in [0, 0.02] s");
     }
     command_timeout_s_ = node->get_parameter("command_timeout_s").as_double();
-    joy_timeout_s_ = node->get_parameter("joy_timeout_s").as_double();
+    joy_timeout_s_ = phone_gamepad ? 0.20 : node->get_parameter("joy_timeout_s").as_double();
     max_reference_lead_xy_m_s_ =
         node->get_parameter("max_reference_lead_xy_m_s").as_double();
     max_reference_lead_yaw_rad_s_ =
@@ -339,22 +349,12 @@ controller_interface::CallbackReturn NmpcWbcController::on_configure(
       throw std::invalid_argument("stand-up timing and position gains are invalid");
     }
     velocity_limits_.vx = node->get_parameter("velocity_limit_x").as_double();
-    joystick_min_forward_m_s_ = node->get_parameter("joystick_min_forward_m_s").as_double();
-    if (!std::isfinite(velocity_limits_.vx) || !std::isfinite(joystick_min_forward_m_s_) ||
-        joystick_min_forward_m_s_ < 0.0 || joystick_min_forward_m_s_ > velocity_limits_.vx) {
-      throw std::invalid_argument("Require finite 0 <= joystick_min_forward_m_s <= velocity_limit_x");
-    }
     const double reverse_speed = node->get_parameter("velocity_limit_x_reverse").as_double();
     const double reverse_acceleration =
         node->get_parameter("acceleration_limit_x_reverse").as_double();
     if (!std::isfinite(reverse_speed) || reverse_speed < 0.0 ||
         !std::isfinite(reverse_acceleration) || reverse_acceleration <= 0.0) {
       throw std::invalid_argument("Reverse speed must be finite and nonnegative and reverse acceleration positive");
-    }
-    joystick_min_reverse_m_s_ = node->get_parameter("joystick_min_reverse_m_s").as_double();
-    if (!std::isfinite(joystick_min_reverse_m_s_) || joystick_min_reverse_m_s_ < 0. ||
-        joystick_min_reverse_m_s_ > reverse_speed) {
-      throw std::invalid_argument("Require finite 0 <= joystick_min_reverse_m_s <= velocity_limit_x_reverse");
     }
     velocity_limits_.vx_reverse = reverse_speed;
     velocity_limits_.acceleration_x_reverse = reverse_acceleration;
@@ -364,9 +364,34 @@ controller_interface::CallbackReturn NmpcWbcController::on_configure(
         node->get_parameter("acceleration_limit_xy").as_double();
     velocity_limits_.acceleration_yaw =
         node->get_parameter("acceleration_limit_yaw").as_double();
+    const auto joy_limit = [&](const char* key, double inherited) {
+      const double value = node->get_parameter(key).as_double();
+      if (!std::isfinite(inherited) || inherited < 0. || !std::isfinite(value) ||
+          (value < 0. && value != -1.)) {
+        throw std::invalid_argument(std::string("Invalid velocity limit for ") + key);
+      }
+      return value == -1. ? inherited : value;
+    };
+    joystick_limits_ = velocity_limits_;
+    joystick_limits_.vx = joy_limit("joystick_limit_x", velocity_limits_.vx);
+    joystick_limits_.vx_reverse = joy_limit("joystick_limit_x_reverse", reverse_speed);
+    joystick_limits_.vy = joy_limit("joystick_limit_y", velocity_limits_.vy);
+    joystick_limits_.yaw = joy_limit("joystick_limit_yaw", velocity_limits_.yaw);
+    const auto joy_min = [&](const char* key, double limit) {
+      const double value = node->get_parameter(key).as_double();
+      if (!std::isfinite(value) || value < 0. || value > limit)
+        throw std::invalid_argument(std::string("Expected finite Joy threshold within axis limits: ") + key);
+      return value;
+    };
+    joystick_min_forward_m_s_ = joy_min("joystick_min_forward_m_s", joystick_limits_.vx);
+    joystick_min_reverse_m_s_ = joy_min("joystick_min_reverse_m_s", joystick_limits_.reverseSpeedLimit());
+    joystick_min_lateral_m_s_ = joy_min("joystick_min_lateral_m_s", joystick_limits_.vy);
     joystick_deceleration_xy_ = node->get_parameter("joystick_deceleration_xy").as_double();
+    joystick_reverse_stop_deceleration_ =
+        node->get_parameter("joystick_reverse_stop_deceleration").as_double();
     joystick_deceleration_yaw_ = node->get_parameter("joystick_deceleration_yaw").as_double();
     if (!std::isfinite(joystick_deceleration_xy_) || joystick_deceleration_xy_ < 0.0 ||
+        !std::isfinite(joystick_reverse_stop_deceleration_) || joystick_reverse_stop_deceleration_ < 0.0 ||
         !std::isfinite(joystick_deceleration_yaw_) || joystick_deceleration_yaw_ < 0.0) {
       throw std::invalid_argument("Joystick deceleration must be finite and nonnegative");
     }
@@ -477,7 +502,8 @@ controller_interface::CallbackReturn NmpcWbcController::on_configure(
     backend_config.smooth_swing_xy = node->get_parameter("smooth_swing_xy").as_bool();
     backend_config.raibert_foot_placement = node->get_parameter("raibert_foot_placement").as_bool();
     park_in_place_ = node->get_parameter("park_in_place").as_bool() &&
-        backend_config.raibert_foot_placement && stop_contact_transfer_enabled_ && posture_recovery_;
+        stop_contact_transfer_enabled_ && posture_recovery_;
+    backend_config.park_in_place = park_in_place_;
     parking_period_s_ = backend_config.trot_period_s;
     backend_config.nmpc_touchdown_weight = node->get_parameter("nmpc_touchdown_weight").as_double();
     backend_config.rear_touchdown_backshift_m = node->get_parameter("rear_touchdown_backshift_m").as_double();
@@ -489,6 +515,7 @@ controller_interface::CallbackReturn NmpcWbcController::on_configure(
         node->get_parameter("nmpc_cross_track_position_error_limit_m").as_double();
     backend_config.max_nominal_height_correction_mps2 =
         node->get_parameter("wbc_nominal_height_correction_limit_mps2").as_double();
+    trot_thigh_torque_reserve_nm_ = node->get_parameter("trot_thigh_torque_reserve_nm").as_double();
     motor_pd_window_model_.horizon_seconds =
         node->get_parameter("motor_pd_budget_horizon_s").as_double();
     motor_pd_window_model_.nominal_time_seconds =
@@ -591,6 +618,10 @@ controller_interface::CallbackReturn NmpcWbcController::on_configure(
       safety_limits.lower_position[i] = model.lowerPositionLimit(q_index);
       safety_limits.upper_position[i] = model.upperPositionLimit(q_index);
       safety_limits.effort_limit[i] = model.effortLimit(v_index);
+      if (i % kJointsPerLeg == 1 && (!std::isfinite(trot_thigh_torque_reserve_nm_) ||
+          trot_thigh_torque_reserve_nm_ < 0. || trot_thigh_torque_reserve_nm_ >= safety_limits.effort_limit[i])) {
+        throw std::invalid_argument("trot_thigh_torque_reserve_nm must be in [0, thigh effort limit)");
+      }
       safety_limits.velocity_limit[i] =
           std::min(max_joint_velocity, model.velocityLimit(v_index));
       if (nominal_joint_positions_[i] <= safety_limits.lower_position[i] ||
@@ -619,12 +650,17 @@ controller_interface::CallbackReturn NmpcWbcController::on_configure(
                   &NmpcWbcController::GroundTruthCallback, this,
                   std::placeholders::_1));
     }
+    // Phone mode must not resume an external command when the phone stick
+    // centers or the BLE link times out, even after lifecycle reconfiguration.
+    cmd_vel_subscription_.reset();
     joy_subscription_ = node->create_subscription<sensor_msgs::msg::Joy>(
-        "/joy", rclcpp::SensorDataQoS().keep_last(1),
+        phone_gamepad ? "/phone_joy" : "/joy", rclcpp::SensorDataQoS().keep_last(1),
         std::bind(&NmpcWbcController::JoyCallback, this, std::placeholders::_1));
-    cmd_vel_subscription_ = node->create_subscription<geometry_msgs::msg::Twist>(
-        "/cmd_vel", rclcpp::QoS(1),
-        std::bind(&NmpcWbcController::CmdVelCallback, this, std::placeholders::_1));
+    if (!phone_gamepad) {
+      cmd_vel_subscription_ = node->create_subscription<geometry_msgs::msg::Twist>(
+          "/cmd_vel", rclcpp::QoS(1),
+          std::bind(&NmpcWbcController::CmdVelCallback, this, std::placeholders::_1));
+    }
 
     mode_publisher_ = node->create_publisher<std_msgs::msg::String>(
         "~/control_mode", rclcpp::QoS(1).transient_local());

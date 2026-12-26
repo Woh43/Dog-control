@@ -15,7 +15,10 @@ import unittest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
-from simulation_speed_sweep_test import body_velocity, legacy_longitudinal_cases, parse_levels, weighted_mean
+from simulation_speed_sweep_test import (
+    RearClearance, body_velocity, legacy_longitudinal_cases, parse_levels, rear_geometry,
+    stop_measurements, weighted_mean,
+)
 from simulation_fortress_test import FortressAcceptance, legacy_test_speed
 
 
@@ -61,6 +64,86 @@ class SpeedSweepMeasurements(unittest.TestCase):
         for scale in (-1.0, .2, 4.0):
             with self.subTest(scale=scale):
                 self.assert_vector_close(body_velocity(quaternion(*angles, scale), world), vector)
+
+    def test_rear_geometry_matches_model_origins_for_nonzero_roll_and_pitch(self):
+        # Transform the full URDF chain explicitly, including mirrored hip offsets.
+        truth = dict(z=.307, roll=.12, pitch=-.09)
+        angles = dict(RR_hip_joint=-.11, RR_thigh_joint=.69,
+                      RL_hip_joint=.19, RL_thigh_joint=.94)
+        hips, knees = rear_geometry(truth, angles)
+        for side, sign in (("RR", -1), ("RL", 1)):
+            hip = (-.185, sign*.055, .00018264)
+            offset = rotate_body_to_world((0., 0., -.213), 0., angles[side+"_thigh_joint"], 0.)
+            segment = rotate_body_to_world((offset[0], sign*.08415, offset[2]),
+                                           angles[side+"_hip_joint"], 0., 0.)
+            knee = tuple(x+y for x, y in zip(hip, segment))
+            rpy = (truth["roll"], truth["pitch"], 1.22)
+            self.assertAlmostEqual(hips[side], truth["z"] + rotate_body_to_world(hip, *rpy)[2])
+            self.assertAlmostEqual(knees[side], truth["z"] + rotate_body_to_world(knee, *rpy)[2] - .022)
+
+    def test_rear_clearance_uses_stamps_and_separate_stop_epoch(self):
+        truth = dict(z=.32, roll=0., pitch=0.)
+        q = dict.fromkeys(RearClearance.JOINTS, 0.)
+        moved = dict(q, RR_thigh_joint=1., RL_thigh_joint=1.)
+        motion = RearClearance(1.)
+        motion.observe_truth(1., truth)
+        motion.observe_joints(1., moved)
+        motion.observe_joints(1.004, moved)
+        motion.observe_truth(1.004, truth)
+        motion.validate(1.006)
+
+        stop = RearClearance(1.006)
+        stop.observe_truth(1.004, dict(truth, z=.01))  # queued before release
+        stop.observe_joints(1.004, q)
+        stop.observe_truth(1.008, truth)  # no synchronization bracket
+        stop.observe_truth(1.014, truth)
+        stop.observe_joints(1.012, q)
+        stop.observe_joints(1.016, moved)
+        stop.observe_truth(1.016, truth)
+        stop.observe_truth(1.016, dict(truth, z=.01))  # duplicate
+        stop.validate(1.020)
+        self.assertEqual(stop.stats["samples"], 2)
+        self.assertEqual(stop.stats["interpolated_samples"], 1)
+        self.assertAlmostEqual(stop.stats["min_rear_hip_height_m"], .32018264)
+        self.assertAlmostEqual(stop.stats["min_rear_knee_clearance_m"],
+                               .32018264 - .213*math.cos(.5) - .022)
+        self.assertGreater(motion.stats["min_rear_knee_clearance_m"],
+                           stop.stats["min_rear_knee_clearance_m"])
+
+    def test_rear_clearance_rejects_missing_feedback_and_gaps_without_extrapolating(self):
+        check = RearClearance(1.)
+        with self.assertRaisesRegex(RuntimeError, "missing"):
+            check.observe_joints(1., {})
+        q = dict.fromkeys(RearClearance.JOINTS, 0.)
+        check.observe_joints(1., q)
+        check.observe_truth(1.003, dict(z=.1, roll=0., pitch=0.))
+        check.observe_joints(1.020, q)
+        self.assertEqual(check.stats["samples"], 0)
+        with self.assertRaisesRegex(RuntimeError, "aligned"):
+            check.validate(1.02)
+
+    def test_rear_housing_floor_crossing_fails_and_retains_clearance(self):
+        check = RearClearance(1.)
+        q = dict.fromkeys(RearClearance.JOINTS, 0.)
+        check.observe_joints(1., dict(q, RL_thigh_joint=.8))
+        with self.assertRaisesRegex(RuntimeError, "RR estimated knee"):
+            check.observe_truth(1., dict(z=.23, roll=0., pitch=0.))
+        self.assertLess(check.stats["min_rear_knee_clearance_m"], 0.)
+        self.assertEqual(check.stats["knee_side"], "RR")
+
+    def test_reverse_stop_counts_overshoot_in_release_heading(self):
+        origin = dict(x=2., y=3., yaw=math.pi / 2)
+        result = stop_measurements(origin, [
+            dict(x=2., y=2.7, z=.31, roll=-.04, pitch=.01),
+            dict(x=2.02, y=2.8, z=.32, roll=.01, pitch=-.02),
+        ])
+        self.assertAlmostEqual(result["max_reverse_m"], .3)
+        self.assertAlmostEqual(result["net_forward_m"], -.2)
+        self.assertAlmostEqual(result["net_lateral_m"], -.02)
+        self.assertAlmostEqual(result["min_height_m"], .31)
+        self.assertAlmostEqual(result["max_abs_roll_rad"], .04)
+        with self.assertRaises(RuntimeError):
+            stop_measurements(origin, [])
 
     def test_nonuniform_time_weighted_mean_and_rmse(self):
         samples = [{"stamp": 0., "speed": 0.},
@@ -116,7 +199,7 @@ class SpeedSweepMeasurements(unittest.TestCase):
 
     def test_legacy_joy_normalizes_using_loaded_axis_limits(self):
         messages = []
-        node = SimpleNamespace(joy_limits=(1.0, .6, 3.0), joy_forward_min=0.,
+        node = SimpleNamespace(joy_limits=(1.0, .6, 3.0), joy_forward_min=0., joy_lateral_min=.2,
                                motion_guard=SimpleNamespace(set_command=lambda x, y: None),
                                joy_publisher=SimpleNamespace(publish=messages.append))
         FortressAcceptance.publish_legacy_joy(node, 1.0, -.6, 1.5, 2)
@@ -127,16 +210,16 @@ class SpeedSweepMeasurements(unittest.TestCase):
         FortressAcceptance.publish_legacy_joy(node, .05, 0., 0., None)
         self.assertAlmostEqual(messages[1].axes[1], -.126)
         node.joy_forward_min = .30
-        for speed in (0., .30, .65, 1.):
+        for speed in (0., .05, .30, .65, 1.):
             FortressAcceptance.publish_legacy_joy(node, speed, 0., 0., None)
             u = max(0., (-messages[-1].axes[1] - .08) / .92)
-            self.assertAlmostEqual(.30 + .70 * u if u else 0., speed, places=5)
+            self.assertAlmostEqual(u, speed, places=5)
         with self.assertRaisesRegex(ValueError, "range"):
-            FortressAcceptance.publish_legacy_joy(node, .05, 0., 0., None)
+            FortressAcceptance.publish_legacy_joy(node, 1.1, 0., 0., None)
 
     def test_legacy_joy_uses_reverse_limit_only_for_negative_vx(self):
         messages = []
-        node = SimpleNamespace(joy_limits=(1.0, .6, 3.0), joy_reverse_limit=.1, joy_reverse_min=0.,
+        node = SimpleNamespace(joy_limits=(1.0, .6, 3.0), joy_reverse_limit=.1, joy_reverse_min=0., joy_lateral_min=.2,
                                motion_guard=SimpleNamespace(set_command=lambda x, y: None),
                                joy_publisher=SimpleNamespace(publish=messages.append))
         FortressAcceptance.publish_legacy_joy(node, -.10, 0., 0., None)
@@ -146,13 +229,13 @@ class SpeedSweepMeasurements(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "range"):
             FortressAcceptance.publish_legacy_joy(node, -.11, 0., 0., None)
         node.joy_reverse_limit, node.joy_reverse_min = 1., .2
-        for speed in (.20, .60, 1.):
+        for speed in (.10, .20, .60, 1.):
             FortressAcceptance.publish_legacy_joy(node, -speed, 0., 0., None)
             u = (messages[-1].axes[1] - .08) / .92
             self.assertGreater(u, 0.)
-            self.assertAlmostEqual(.20 + .80 * u, speed, places=5)
+            self.assertAlmostEqual(u, speed, places=5)
         with self.assertRaisesRegex(ValueError, "range"):
-            FortressAcceptance.publish_legacy_joy(node, -.1, 0., 0., None)
+            FortressAcceptance.publish_legacy_joy(node, -1.01, 0., 0., None)
 
 
 if __name__ == "__main__":

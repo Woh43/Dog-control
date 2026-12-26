@@ -148,7 +148,7 @@ class GaitCommandModule final : public ocs2::SolverSynchronizedModule {
         double_support_s_(double_support_s) {}
 
   void Request(GaitRequest request, bool force = false) {
-    if (!force && request == requested_.load(std::memory_order_acquire)) return;
+    if (!force && SameGaitRequest(requested_.load(std::memory_order_acquire), request)) return;
     requested_.store(request, std::memory_order_release);
     pending_.store(true, std::memory_order_release);
   }
@@ -161,7 +161,7 @@ class GaitCommandModule final : public ocs2::SolverSynchronizedModule {
       return;
     }
     const auto request = requested_.load(std::memory_order_acquire);
-    const bool trot = request == GaitRequest::Trot;
+    const bool trot = IsTrotRequest(request);
     const auto& active_schedule = reference_manager_->getGaitTimingSchedule();
     // 沿用内部步态边界，包括未发送给求解器的站立节拍。
     const auto next_event = std::upper_bound(
@@ -169,7 +169,7 @@ class GaitCommandModule final : public ocs2::SolverSynchronizedModule {
         init_time + 1e-6);
     const std::size_t next_event_index = static_cast<std::size_t>(
         std::distance(active_schedule.eventTimes.begin(), next_event));
-    std::size_t first_diagonal = kTrotFrRlMode;
+    std::size_t first_diagonal = request == GaitRequest::TrotFlRr ? kTrotFlRrMode : kTrotFrRlMode;
     if (next_event != active_schedule.eventTimes.end()) {
       for (std::size_t i = next_event_index + 1;
            i < active_schedule.modeSequence.size(); ++i) {
@@ -316,6 +316,8 @@ class NmpcBackend::Impl {
           solve_touchdown = std::make_shared<TouchdownTargets>(pending_touchdown);
           interface->addTouchdownCost(solve_touchdown, config.nmpc_touchdown_weight);
         }
+      } else if (config.park_in_place) {
+        stop_landing_reference->ConfigureNominalFeet(config.nominal_joint_positions);
       }
       stop_support_model = std::make_unique<ocs2::PinocchioInterface>(
           interface->getPinocchioInterface());
@@ -851,7 +853,7 @@ class NmpcBackend::Impl {
           if (event != schedule.eventTimes.end() && schedule.modeSequence[index] == mode) {
             output.next_contact_mode = schedule.modeSequence[index + 1];
             output.time_to_contact_change_s = *event - evaluation_time;
-            if (config.smooth_swing_xy && IsTrotMode(mode) && times.size() >= 2 &&
+            if ((config.smooth_swing_xy || config.park_in_place) && IsTrotMode(mode) && times.size() >= 2 &&
                 primal.stateTrajectory_.size() == times.size() &&
                 (output.next_contact_mode | mode) == kStanceMode &&
                 *event >= times.front() && *event <= times.back()) {
@@ -1099,7 +1101,9 @@ class NmpcBackend::Impl {
 
       // Shape the common reference before velocity limiting, PD reservation
       // and QP assembly. Never compete with landing or limit projection.
-      if ((config.smooth_swing_xy || stop_contact.descent.depth_m > 0.) &&
+      const bool parking_swing = config.park_in_place && (stop_contact.descent.nominal_step ||
+          stop_landing_reference->FinishingParkingSwing(wbc_mode));
+      if ((config.smooth_swing_xy || parking_swing || stop_contact.descent.depth_m > 0.) &&
           IsTrotMode(wbc_mode) && !stop_contact.active &&
           std::none_of(projected_joint.begin(), projected_joint.end(), [](bool x) { return x; })) {
         auto reference = rbd_conversions->computeRbdStateFromCentroidalModel(desired_state, desired_input);
@@ -1107,7 +1111,7 @@ class NmpcBackend::Impl {
             policy, measured_rbd_state, position_lower, position_upper, reference, stop_contact.descent,
             config.smooth_swing_xy && std::abs(swing_command.vx) >= .10 &&
                 std::abs(swing_command.vy) <= .03 && std::abs(swing_command.yaw) <= .12,
-            swing_command);
+            swing_command, config.smooth_swing_xy);
         const bool handoff = (config.raibert_foot_placement || config.rear_touchdown_backshift_m > 0.) &&
             config.smooth_swing_xy &&
             rear_touchdown_handoff.BeginTick(wbc_mode, output.shaped_swing_legs == 2,
@@ -1859,9 +1863,9 @@ void NmpcBackend::SetVelocityCommand(
   impl_->SetVelocityCommand(
       command, reanchor_position, reanchor_heading);
 }
-void NmpcBackend::RequestGait(bool trot) {
+void NmpcBackend::RequestGait(bool trot, const VelocityCommand& start_intent) {
   if (impl_->gait_module) {
-    impl_->gait_module->Request(trot ? GaitRequest::Trot : GaitRequest::Stance);
+    impl_->gait_module->Request(trot ? TrotStartRequest(start_intent) : GaitRequest::Stance);
   }
 }
 void NmpcBackend::CancelPendingTrot() {

@@ -8,7 +8,21 @@
 
 namespace custom_dog_control {
 
-enum class GaitRequest { Stance, Trot, CancelStart };
+enum class GaitRequest { Stance, Trot, TrotFlRr, CancelStart };
+
+inline bool IsTrotRequest(GaitRequest request) {
+  return request == GaitRequest::Trot || request == GaitRequest::TrotFlRr;
+}
+
+// The first diagonal is part of the atomic request. Mirror a right sidestep
+// relative to a left one, without retiming an already running contact plan.
+inline GaitRequest TrotStartRequest(const VelocityCommand& intent) {
+  return -intent.vy > std::abs(intent.vx) ? GaitRequest::TrotFlRr : GaitRequest::Trot;
+}
+
+inline bool SameGaitRequest(GaitRequest current, GaitRequest next) {
+  return current == next || (IsTrotRequest(current) && IsTrotRequest(next));
+}
 
 // The same [stance, diagonal, stance] can mean either a pending first step
 // or an overlap mid-stride. Only the latter needs the extra diagonal.

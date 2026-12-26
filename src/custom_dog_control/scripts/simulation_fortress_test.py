@@ -89,6 +89,7 @@ class FortressAcceptance(Node):
         self.joy_reverse_limit = None
         self.joy_reverse_min = 0.0
         self.joy_forward_min = 0.0
+        self.joy_lateral_min = 0.0
         self.motion_guard = PhysicsMotionGuard(args)
         self.mode_history = []
         self.phases = []
@@ -177,16 +178,21 @@ class FortressAcceptance(Node):
         try:
             if not client.wait_for_service(timeout_sec=self.args.telemetry_timeout):
                 raise RuntimeError("controller parameter service unavailable")
-            keys = ["velocity_limit_x", "velocity_limit_y", "velocity_limit_yaw",
-                    "velocity_limit_x_reverse", "joystick_min_forward_m_s", "joystick_min_reverse_m_s"]
+            axes = ("x", "y", "yaw", "x_reverse")
+            keys = ([f"joystick_limit_{axis}" for axis in axes] +
+                    [f"velocity_limit_{axis}" for axis in axes] +
+                    ["joystick_min_forward_m_s", "joystick_min_reverse_m_s", "joystick_min_lateral_m_s"])
             future = client.call_async(GetParameters.Request(names=keys + ["legacy_joy_layout"]))
             rclpy.spin_until_future_complete(self, future, timeout_sec=self.args.telemetry_timeout)
             if not future.done() or future.result() is None:
                 raise RuntimeError("could not read the controller's legacy Joy limits")
             values = future.result().values
-            if len(values) != 7 or not values[6].bool_value:
+            if len(values) != len(keys)+1 or not values[-1].bool_value:
                 raise RuntimeError("legacy Joy test requires legacy_joy_layout:=true")
-            limits = tuple(value.double_value for value in values[:3])
+            def resolved_limit(i):
+                value = values[i].double_value
+                return values[i+4].double_value if value == -1. else value
+            limits = tuple(resolved_limit(i) for i in range(3))
             if not all(math.isfinite(value) and value > 0 for value in limits):
                 raise RuntimeError(f"invalid active controller velocity limits: {limits}")
             for axis, limit in zip(("x", "y", "yaw"), limits):
@@ -194,9 +200,11 @@ class FortressAcceptance(Node):
                 if expected is not None and not math.isclose(expected, limit):
                     raise ValueError(f"expected Joy limit {axis}={expected:g}, controller uses {limit:g}")
             self.joy_limits = limits
-            self.joy_reverse_limit = values[3].double_value
-            self.joy_forward_min = values[4].double_value
-            self.joy_reverse_min = values[5].double_value
+            self.joy_reverse_limit = resolved_limit(3)
+            self.joy_forward_min, self.joy_reverse_min, self.joy_lateral_min = (
+                value.double_value for value in values[8:11])
+            if not 0.0 <= self.joy_lateral_min <= limits[1]:
+                raise ValueError(f"invalid active controller lateral minimum: {self.joy_lateral_min}")
             if not 0.0 <= self.joy_reverse_min <= self.joy_reverse_limit:
                 raise ValueError(f"invalid active controller reverse minimum: {self.joy_reverse_min}")
             if not 0.0 <= self.joy_forward_min <= limits[0]:
@@ -213,19 +221,6 @@ class FortressAcceptance(Node):
                 raise ValueError("active controller does not allow reverse motion")
             limits = (self.joy_reverse_limit, *limits[1:])
         normalized = tuple(-speed / limit for speed, limit in zip((vx, vy, yaw), limits))
-        if vx < 0.0 and self.joy_reverse_min > 0.0:
-            if not self.joy_reverse_min <= -vx <= limits[0]:
-                raise ValueError(f"reverse speed {vx:g} outside Joy range [-{limits[0]:g}, -{self.joy_reverse_min:g}]")
-            span = limits[0] - self.joy_reverse_min
-            u = max(1e-6, (-vx - self.joy_reverse_min) / span) if span else 1.0
-            normalized = (u, *normalized[1:])
-        if vx > 0.0 and self.joy_forward_min > 0.0:
-            if not self.joy_forward_min <= vx <= limits[0]:
-                raise ValueError(f"forward speed {vx:g} outside Joy range [{self.joy_forward_min:g}, {limits[0]:g}]")
-            span = limits[0] - self.joy_forward_min
-            # A zero axis is neutral. Clear the deadband even after Joy float32 conversion.
-            u = max(1e-6, (vx - self.joy_forward_min) / span) if span else 1.0
-            normalized = (-u, *normalized[1:])
         if any(abs(value) > 1.000001 for value in normalized):
             raise ValueError(f"command {(vx, vy, yaw)} exceeds the active Joy range")
         axes = tuple(math.copysign(LEGACY_JOY_DEADBAND + (1.0 - LEGACY_JOY_DEADBAND) * abs(value),
@@ -237,7 +232,10 @@ class FortressAcceptance(Node):
             joy.buttons[button] = 1
             if button != 7:
                 joy.axes[2] = 1.0  # Legacy LT plus A/B/X/Y.
-        self.motion_guard.set_command(vx, vy)
+        # Send the raw stick position, but the guard expects the gated travel request.
+        self.motion_guard.set_command(
+            vx if abs(vx) >= (self.joy_reverse_min if vx < 0 else self.joy_forward_min) else 0.,
+            vy if abs(vy) >= self.joy_lateral_min else 0.)
         self.joy_publisher.publish(joy)
 
     def check_telemetry(self, active=False):
@@ -308,7 +306,7 @@ class FortressAcceptance(Node):
             if time.monotonic() - start_wall > max(30.0, sim_timeout * self.args.wall_factor):
                 raise RuntimeError(f"wall-clock timeout waiting for {expected}; physics may be stalled")
 
-    def hold(self, name, duration, mode, speed=0.0, require_disarmed=False):
+    def hold(self, name, duration, mode, speed=0.0, require_disarmed=False, step_axis=None):
         start_sim, start_wall = self.seconds(), time.monotonic()
         start_pose = dict(self.truth)
         result = {
@@ -318,11 +316,21 @@ class FortressAcceptance(Node):
             "max_abs_pitch_rad": 0.0, "min_height_m": None,
             "max_height_m": None, "policy_modes": [],
         }
+        if step_axis:
+            result["step_axis"] = step_axis
+            result["raw_stick_mps"] = speed
+            result["command_vx_mps"] = 0.
+            result["max_drift_m"] = 0.
         self.phases.append(result)
         self.motion_guard.begin_phase(result)
         seen_sequence, policy_modes, next_print = -1, set(), start_wall
         while rclpy.ok() and self.seconds() - start_sim < duration:
-            self.publish(speed)
+            if step_axis == "y":
+                if not self.simulation_verified or self.hardware_id != "gazebo":
+                    raise RuntimeError("step test requires verified simulation")
+                self.publish_legacy_joy(0., speed, 0., None)
+            else:
+                self.publish(speed)
             rclpy.spin_once(self, timeout_sec=0.03)
             self.check_telemetry(active=True)
             if self.mode != mode:
@@ -332,11 +340,18 @@ class FortressAcceptance(Node):
                 raise RuntimeError("simulation clock moved backwards")
             if time.monotonic() - start_wall > max(30.0, duration * self.args.wall_factor):
                 raise RuntimeError(f"{name}: physics failed to advance in the wall-clock budget")
+            if step_axis:
+                drift = math.hypot(self.truth["x"] - start_pose["x"], self.truth["y"] - start_pose["y"])
+                result["max_drift_m"] = max(result["max_drift_m"], drift)
             if self.diag_sequence != seen_sequence:
                 seen_sequence = self.diag_sequence
                 result["diagnostic_samples"] += 1
                 if elapsed > 0.4:
                     result["invalid_wbc_samples"] += self.latest.get("wbc_valid") != "true"
+                    if step_axis and (self.latest.get("joy_step_in_place_requested") != "true" or
+                                      any(float(self.latest.get(k, "nan")) != 0. for k in
+                                          ("submitted_vx_mps", "submitted_vy_mps", "submitted_yaw_rad_s"))):
+                        raise RuntimeError(name + ": stepping without a zero NMPC reference")
                     if require_disarmed and self.latest.get("trot_enabled") != "false":
                         raise RuntimeError("explicit A/STANCE request did not keep Trot disarmed")
                     if mode == "MPC_STANCE" and self.latest.get("policy_mode") != "15":
@@ -367,8 +382,10 @@ class FortressAcceptance(Node):
         if result["invalid_wbc_samples"]:
             raise RuntimeError(name + ": WBC produced invalid outputs")
         if mode == "MPC_TROT":
+            if step_axis and result["max_drift_m"] > .05:
+                raise RuntimeError(name + ": stepping drift exceeded 5 cm")
             commanded_displacement = math.copysign(1.0, speed) * result["forward_displacement_m"]
-            if commanded_displacement < max(0.08, abs(speed) * duration * 0.4):
+            if not step_axis and commanded_displacement < max(0.08, abs(speed) * duration * 0.4):
                 raise RuntimeError(name + ": insufficient physics displacement in the commanded direction")
             if not {6, 9}.issubset(result["policy_modes"]):
                 raise RuntimeError(name + ": both diagonal Trot contact plans were not observed")
@@ -391,6 +408,8 @@ def main():
     parser.add_argument("--telemetry-timeout", type=float, default=5.0)
     parser.add_argument("--speed", type=float,
                         help="Signed longitudinal speed in m/s, default +0.05 or the active Joy minimum")
+    parser.add_argument("--check-step-in-place", action="store_true",
+                        help="Check small longitudinal and lateral sticks before the stop/restart test")
     parser.add_argument("--walk-duration", type=float, default=10.0)
     parser.add_argument("--resume-duration", type=float, default=6.0)
     parser.add_argument("--min-height", type=float, default=0.18)
@@ -405,9 +424,11 @@ def main():
     if not all(math.isfinite(value) and value > 0 for value in positive) or args.min_height >= args.max_height:
         parser.error("timeouts/limits must be finite positive values, with min-height < max-height")
     max_forward = 0.30 if args.legacy_joy else 0.15
-    if ((args.speed is not None and not (0.02 < args.speed <= max_forward or -0.15 <= args.speed < -0.02))
+    if args.check_step_in_place and not args.legacy_joy:
+        parser.error("--check-step-in-place requires --legacy-joy")
+    if ((args.speed is not None and not 0.02 < abs(args.speed) <= max_forward)
             or min(args.walk_duration, args.resume_duration) < 2.0):
-        parser.error(f"speed must be in [-0.15,-0.02) or (0.02,{max_forward}] and movement phases at least 2 s")
+        parser.error(f"speed magnitude must be in (0.02,{max_forward}] and movement phases at least 2 s")
     rclpy.init(args=[])
     node = FortressAcceptance(args)
     report = {
@@ -423,8 +444,9 @@ def main():
         node.wait_ready()
         if args.legacy_joy:
             requested_speed = max(0.05, node.joy_forward_min) if args.speed is None else args.speed
-            if requested_speed > 0 and not node.joy_forward_min <= requested_speed <= max_forward:
-                raise ValueError("forward speed outside the active Joy range for this test")
+            minimum = node.joy_reverse_min if requested_speed < 0. else node.joy_forward_min
+            if abs(requested_speed) < minimum:
+                raise ValueError("requested speed below the active Joy travel threshold")
             limit = node.joy_reverse_limit if requested_speed < 0.0 else node.joy_limits[0]
             args.speed = math.copysign(
                 legacy_test_speed(abs(requested_speed), 0.05, (limit,)), requested_speed)
@@ -435,6 +457,8 @@ def main():
         report["active_legacy_joy_limits_x_y_yaw"] = node.joy_limits
         report["active_legacy_joy_reverse_limit_mps"] = node.joy_reverse_limit
         report["active_legacy_joy_forward_min_mps"] = node.joy_forward_min
+        report["active_legacy_joy_reverse_min_mps"] = node.joy_reverse_min
+        report["active_legacy_joy_lateral_min_mps"] = node.joy_lateral_min
         report["simulation_preflight_passed"] = True
         if args.legacy_joy:
             start = node.seconds()
@@ -452,8 +476,17 @@ def main():
         if not any(item["mode"] == "STAND_UP" for item in node.mode_history):
             raise RuntimeError("START skipped the expected position-interpolated STAND_UP phase")
         node.hold("initial_stance", 3.0, "MPC_STANCE")
+        if args.check_step_in_place:
+            small_x, small_y = -.5*node.joy_reverse_min, .5*node.joy_lateral_min
+            if not small_x < 0. < small_y:
+                raise ValueError("step test requires positive reverse and lateral thresholds")
+            node.wait_mode("MPC_TROT", 6., speed=small_x, button=2)
+            for axis, speed in (("x", small_x), ("y", small_y)):
+                node.hold("step_in_place_" + axis, 3., "MPC_TROT", speed=speed, step_axis=axis)
+            node.wait_mode("MPC_STANCE", 8.)
+            node.hold("center_after_stepping", 2., "MPC_STANCE")
         node.wait_mode("MPC_TROT", 6.0, speed=args.speed,
-                       button=2 if args.legacy_joy else None)
+                       button=2 if args.legacy_joy and not args.check_step_in_place else None)
         node.hold(f"first_{direction}_trot", args.walk_duration, "MPC_TROT", speed=args.speed)
         node.wait_mode("MPC_STANCE", 8.0)
         node.hold("automatic_zero_speed_stop", 2.0, "MPC_STANCE")

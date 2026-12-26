@@ -36,6 +36,7 @@ class StopLandingReference {
                        const std::array<int, kJointCount>& model_joint_slots, bool soft_landing = false,
                        double rear_touchdown_backshift_m = 0.);
 
+  void ConfigureNominalFeet(const std::array<double, kJointCount>& nominal);
   void ConfigureRaibert(const std::array<double, kJointCount>& nominal, double stance_time_s);
   std::array<Eigen::Vector2d, kLegCount> HeadingTargets(
       const Eigen::Vector2d& speed, double yaw_rate, const VelocityCommand& command) const;
@@ -53,8 +54,11 @@ class StopLandingReference {
   std::size_t ShapeSwing(const PolicySample& policy, const Eigen::VectorXd& measured,
       const std::array<double, kJointCount>& lower, const std::array<double, kJointCount>& upper,
       Eigen::VectorXd& reference, const StopSwingDescent& descent = {}, bool correct_lateral = false,
-      const VelocityCommand& command = {});
+      const VelocityCommand& command = {}, bool shape_motion_xy = true);
   void ResetSwing() { swing_mode_ = descent_mode_ = kStanceMode; }
+  bool FinishingParkingSwing(std::size_t mode) const {
+    return IsTrotMode(mode) && swing_mode_ == mode && nominal_swing_;
+  }
   void ResetLift();
   std::optional<PlantedStanceReference> AdvanceLift(
       const StanceHeightReference& target, const Eigen::VectorXd& measured,
@@ -67,6 +71,7 @@ class StopLandingReference {
   Footprint LandingTargets(const Eigen::Matrix<double, 6 + kJointCount, 1>& touchdown,
                            const Eigen::VectorXd& measured, const VelocityCommand& command);
   Footprint nominal_xy_;
+  bool nominal_feet_ready_ = false;
   double half_stance_s_ = 0.;
   bool soft_landing_ = false;
   double rear_touchdown_backshift_m_ = 0.;
