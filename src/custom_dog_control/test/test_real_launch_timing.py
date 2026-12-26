@@ -177,19 +177,19 @@ class RealLaunchTimingTest(unittest.TestCase):
         self.assertEqual(controller['hardware_mode'], 'real')
         self.assertFalse(controller['fault_on_effort_limit'])
         self.assertTrue(controller['legacy_joy_layout'])
-        self.assertEqual(controller['joystick_min_forward_m_s'], .20)
+        for direction in ('forward', 'reverse', 'lateral'):
+            self.assertEqual(controller[f'joystick_min_{direction}_m_s'], .03)
         self.assertEqual(controller['joystick_deceleration_xy'], .65)
         self.assertEqual(controller['joystick_reverse_stop_deceleration'], 1.30)
         self.assertEqual(controller['wbc_support_torque_continuity_weight'], 2.)
         self.assertEqual(controller['trot_thigh_torque_reserve_nm'], 3.)
         self.assertEqual(controller['joystick_deceleration_yaw'], 2.0)
         self.assertEqual(controller['velocity_limit_x_reverse'], 1.0)
-        self.assertEqual(controller['joystick_min_reverse_m_s'], .20)
         self.assertEqual([controller[f'acceleration_limit_{axis}'] for axis in ('xy', 'x_reverse', 'yaw')],
                          [.4, .24, 2.0])
         self.assertEqual(controller['trot_entry_speed_m_s'], 0.020)
         self.assertEqual(controller['trot_exit_speed_m_s'], 0.015)
-        self.assertEqual(controller['trot_exit_dwell_s'], 0.30)
+        self.assertEqual(controller['trot_exit_dwell_s'], 0.75)
         self.assertEqual([controller[f'velocity_limit_{axis}'] for axis in ('x', 'y', 'yaw')],
                          [3.0, 0.3, 3.0])
 
@@ -197,8 +197,10 @@ class RealLaunchTimingTest(unittest.TestCase):
         common = yaml.safe_load((PACKAGE / 'config/controllers.yaml').read_text())
         limits = {f'joystick_limit_{axis}': val for axis, val in
                   zip(('x', 'x_reverse', 'y', 'yaw'), (1., 1., .8, 3.1415))}
-        limits.update({f'joystick_min_{direction}_m_s': .2 for direction in ('forward', 'reverse', 'lateral')})
-        for key, value in limits.items():
+        minimum_keys = [f'joystick_min_{direction}_m_s' for direction in ('forward', 'reverse', 'lateral')]
+        simulation = {**limits, **dict.fromkeys(minimum_keys, .20), 'trot_exit_dwell_s': .30}
+        hardware = {**limits, **dict.fromkeys(minimum_keys, .03), 'trot_exit_dwell_s': .75}
+        for key, value in simulation.items():
             self.assertEqual(common['nmpc_wbc_controller']['ros__parameters'][key], value)
             common['nmpc_wbc_controller']['ros__parameters'][key] = .05
         common['nmpc_wbc_controller']['ros__parameters'].update(
@@ -209,10 +211,9 @@ class RealLaunchTimingTest(unittest.TestCase):
         profile.write_text(yaml.safe_dump(common))
         self.context.launch_configurations['trot_stop_recovery'] = 'true'
         _, controller = self.configure(common_file=profile)
-        for key, value in limits.items():
+        for key, value in hardware.items():
             self.assertEqual(controller[key], value)
         self.assertTrue(controller['legacy_joy_layout'])
-        self.assertEqual(controller['joystick_min_forward_m_s'], .20)
         self.assertEqual([controller[f'velocity_limit_{axis}']
                           for axis in ('x', 'x_reverse', 'y', 'yaw')],
                          [3.0, 1.0, .3, 3.0])

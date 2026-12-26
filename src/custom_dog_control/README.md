@@ -23,7 +23,7 @@ ROS 2 Humble 四足模型式 NMPC＋WBC 控制包。真机与 Gazebo 复用控�
 | 站姿 | 地面到 `base` 原点 0.32 m；名义髋角 0 rad，左右足心间距约 0.2787 m |
 | PD 起身／起身稳定 | 髋／大腿／小腿 Kp **66／66／99**，Kd 均为 **1.2**；可能受预算缩放 |
 | MPC_STANCE／TROT 关节 PD | 髋／大腿／小腿 Kp **38.4／38.4／57.6**，Kd 均为 **2.2**；可能受预算缩放 |
-| 手柄速度 | 手柄前后 ±1.0 m/s，左右 ±0.8 m/s，偏航 ±3.1415 rad/s。Trot 使能后，轻推且两轴均低于 0.20 m/s 时原地踏步，回中停车 |
+| 手柄速度 | 手柄前后 ±1.0 m/s，左右 ±0.8 m/s，偏航 ±3.1415 rad/s。真机 Trot 使能后，轻推超过死区、两轴均低于 0.03 m/s 且无转向时原地踏步，回中减速停车 |
 | 速度变化率限制 | 平移 0.40 m/s²，倒车 0.24 m/s²，偏航 2.0 rad/s² |
 | 手柄减速 | 直线倒车收至零 1.30 m/s²，其余平移 0.65 m/s²，偏航 2.0 rad/s²，从最近提交给 NMPC 的速度参考减速 |
 | Trot 启停滞回 | 平移单轴进入 0.020 m/s，退出真机 0.015 m/s、仿真 0.010 m/s。偏航 0.05／0.025 rad/s；仍需驻留和新策略确认 |
@@ -38,9 +38,9 @@ ROS 2 Humble 四足模型式 NMPC＋WBC 控制包。真机与 Gazebo 复用控�
 
 真机的髋／大腿／小腿关节 Kp 在起身和起身稳定阶段为 200／200／200，在 MPC_STANCE 和 TROT 为 38.4／38.4／57.6。实际下发增益受采样力矩预算约束。[真机配置](config/real_controller.yaml)
 
-手柄速度范围取自上游 [legged_control 的 joy.yaml](https://github.com/qiayuanl/legged_control/blob/a7f381c0367e98e31c01336e678eef47e304d40d/legged_controllers/config/joy.yaml#L6-L16)。保留本机轴顺序、LT 组合键和 8% 死区。死区外先按剩余行程线性换算，再逐轴应用 `joystick_min_forward_m_s`、`joystick_min_reverse_m_s`、`joystick_min_lateral_m_s`。默认前后推到全行程的 26.4%、左右推到 31% 时达到 0.20 m/s。全行程 54% 对应纵向 0.50 m/s 或横向 0.40 m/s。
+手柄速度范围取自上游 [legged_control 的 joy.yaml](https://github.com/qiayuanl/legged_control/blob/a7f381c0367e98e31c01336e678eef47e304d40d/legged_controllers/config/joy.yaml#L6-L16)。保留本机轴顺序、LT 组合键和 8% 死区。死区外先按剩余行程线性换算，再逐轴应用 `joystick_min_forward_m_s`、`joystick_min_reverse_m_s`、`joystick_min_lateral_m_s`。真机前后推到全行程的 10.76%、左右推到 11.45% 时达到 0.03 m/s。Fortress 保留 0.20 m/s 门槛，前后和左右分别对应 26.4% 和 31% 的行程。全行程 54% 对应纵向 0.50 m/s 或横向 0.40 m/s。
 
-- 任一平移轴低于 0.20 m/s 时该分量归零。若平移手柄偏出死区、两轴均低于门槛且无转向，已使能的 Trot 以零速参考原地踏步。按 `joy_step_in_place_requested`、`submitted_vx_mps`、`submitted_vy_mps` 和 `policy_mode` 核对请求与实际模式。
+- 任一平移轴低于相应门槛时该分量归零。若平移手柄偏出死区、两轴均低于门槛且无转向，已使能的 Trot 以零速参考原地踏步。按 `joy_step_in_place_requested`、`submitted_vx_mps`、`submitted_vy_mps` 和 `policy_mode` 核对请求与实际模式。
 - 全部回中后，有效的 `/cmd_vel` 可以接管，否则减速停车。手柄超时不会保持踏步。自动停车保留 Trot 使能，明确请求站立会撤销使能。保护制动优先。
 - `joystick_limit_*` 与 `velocity_limit_*` 分别设置手柄和 `/cmd_vel` 范围。后者前进 3.0、后退 1.0、横移 ±0.3 m/s、偏航 ±3.0 rad/s，不使用手柄门槛。前进和侧移加速度 0.40 m/s²，倒车加速度 0.24 m/s²，转向加速度 2.0 rad/s²。平移与转向的常规减速度为 0.65 m/s² 与 2.0 rad/s²。直线倒车收至零使用 `joystick_reverse_stop_deceleration=1.30` m/s²，设为 0 可沿用常规减速度。换向、减速、组合转向、跟踪限制和保护都可以使最终参考低于平移门槛。
 
@@ -259,7 +259,7 @@ src/custom_dog_control/scripts/run_fortress.sh gui:=true \
 2026-11-16 晚间两次真机站立在首次交接中触发策略过期。控制器会保存故障当周期的策略年龄与门限。直接真机入口和桌面 Run Dog 均默认 250／50 Hz，策略年龄上限为 40 ms，MPC_STANCE／TROT 中一次 WBC 求解无效即进入 FAULT。真实持续站立仍待验收。有效参数保存到本次 ROS 日志目录的 `real-controllers.yaml`。
 
 真机起身目标在 1.0 秒内过渡到固定站姿。关节位置、速度、机身速度和四足策略满足条件连续 0.30 秒后，才进入 MPC 站立。
-真机 Trot 的平移起步门槛为 0.020 m/s，退出门槛为 0.015 m/s。平移起步需要同一轴上有同向、有效的输入。手柄原地踏步有独立的零速请求，仍须通过使能、稳定性检查、起步驻留和新策略确认。松杆时撤销待执行的起步，诊断记录 `gait_last_start_cancel_ros_s`。若对角策略已经生效，仍要完成落脚交接。桌面真机入口默认开启 `park_in_place`、停车交接及姿态恢复。收脚独立于行走中的 Raibert 开关。正常停车时先减速并提交零速度，在原来的 0.30 秒退出等待期间开始收脚。当前已起摆的半步不计入，随后两组对角腿各起摆一次，第二组落地时切换到四足计划。每只摆动脚对准预测机身位置和航向下的名义足位，保留 25 mm 水平修正上限。已承重的脚保持支撑，交接通过后进入 MPC 静站。该过程不强制关节回到固定角度。
+真机 Trot 的平移起步门槛为 0.020 m/s，退出门槛为 0.015 m/s。平移起步需要同一轴上有同向、有效的输入。手柄原地踏步有独立的零速请求，仍须通过使能、稳定性检查、起步驻留和新策略确认。松杆时撤销待执行的起步，诊断记录 `gait_last_start_cancel_ros_s`。若对角策略已经生效，仍要完成落脚交接。桌面真机入口默认开启 `park_in_place`、停车交接及姿态恢复。收脚独立于行走中的 Raibert 开关。正常停车时先减速并提交零速度，在 0.75 秒的退出等待期间开始收脚。当前已起摆的半步不计入，随后两组对角腿各起摆一次，第二组落地时切换到四足计划。每只摆动脚对准预测机身位置和航向下的名义足位，保留 25 mm 水平修正上限。已承重的脚保持支撑，交接通过后进入 MPC 静站。该过程不强制关节回到固定角度。
 
 发出静站请求前，新的有效运动指令可取消收脚。额外踏步有时间上限，按默认周期从进入停止门槛起最多等 0.75 秒（1.25 个周期）就申请静站，实际交接仍须通过承重验证。姿态、下沉和倒车保护制动不等待额外换腿，趴下请求也不增加踏步。诊断 `parking_steps_active` 和 `parking_diagonals_started` 记录收脚流程和已开始的对角摆动数。
 
@@ -274,7 +274,7 @@ src/custom_dog_control/scripts/run_fortress.sh gui:=true \
 
 前进和倒车的静站高度基线均不超过名义高度（默认 32 cm），避免手扶抬高后，解除门槛超过控制器目标。行走时，估计高度比起步前的安静站立基线低 2.5 cm 持续 80 ms，开始限速和抬升。低 2.0 cm 持续 280 ms 则请求停车。切回站立时仍低 2.0 cm 或已进入下沉恢复的情况，会等估计高度恢复到基线以下 1 cm 以内并安静站立 200 ms，才重新允许行走。启用姿态恢复时，还要通过支撑、俯仰和后膝间隙检查。
 
-Trot 和停车交接期间，横滚或俯仰绝对值达到 0.14 rad、倾斜角速度达到 2.4 rad/s，或倾角达到 0.07 rad 且倾斜角速度达到 1.6 rad/s，持续 24 ms 开始减速。倾角达到 0.244 rad，或达到 0.14 rad 且倾斜角速度达到 2.2 rad/s，持续 20 ms 则制动至停车。角速度取世界系水平分量的模长，排除纯偏航。制动后需安静站稳 200 ms 才解除。预警后至站稳前不强制 0.20 m/s 下限。松杆及保护减速时，移动目标刷新间隔从 50 ms 缩短到 20 ms。诊断字段为 `attitude_slowdown`、`attitude_stop_requested`、`tilt_rate_rad_s`。原有倾倒保护仍生效。
+Trot 和停车交接期间，横滚或俯仰绝对值达到 0.14 rad、倾斜角速度达到 2.4 rad/s，或倾角达到 0.07 rad 且倾斜角速度达到 1.6 rad/s，持续 24 ms 开始减速。倾角达到 0.244 rad，或达到 0.14 rad 且倾斜角速度达到 2.2 rad/s，持续 20 ms 则制动至停车。角速度取世界系水平分量的模长，排除纯偏航。制动后需安静站稳 200 ms 才解除。预警后至站稳前不强制手柄最低速度。松杆及保护减速时，移动目标刷新间隔从 50 ms 缩短到 20 ms。诊断字段为 `attitude_slowdown`、`attitude_stop_requested`、`tilt_rate_rad_s`。原有倾倒保护仍生效。
 
 ```text
 若启用启动辅助：12 路反馈／接管／心跳有效 → 单次预对位 → 释放
@@ -490,7 +490,7 @@ Each default 250 ms diagonal support phase leads into 50 ms of four-foot support
 
 This ROS 2 Humble package provides model-based quadruped velocity control with OCS2 SQP NMPC and weighted whole-body QP control. Hardware and simulation share the controller core but use different actuator interfaces. RL policies and the removed precision-footstep runtime are outside this repository. Development and merges target `RC2027`.
 
-Shared YAML defaults are **250 Hz** controller/WBC, **50 Hz** NMPC with two runtime solver threads, a **0.60 s** Standing Trot cycle with 350 ms of stance (58.3%) and 250 ms of swing per leg, **0.10 m** planned swing height with zero vertical speed at scheduled touchdown, and a **0.32 m** nominal base-origin height. PD stand-up and settling use joint-side Kp **200/200/200** on hardware and **66/66/99** in Fortress, with Kd **1.2**. MPC_STANCE and TROT use Kp **38.4/38.4/57.6** on hardware and in Fortress, with Kd **2.2**. Hardware and Fortress use WBC contact-force tracking weights of **0.40** vertically and **0.01** tangentially. The sampled torque budget can scale the gains. The nominal-height acceleration correction is capped at **2.5 m/s²** on hardware and **2.0 m/s²** in Fortress. With event2joy, the left stick controls translation and the right stick controls yaw. The stick commands ±1.0 m/s fore-aft, ±0.8 m/s laterally and ±3.1415 rad/s in yaw. With Trot armed, a small translation below 0.20 m/s on both axes requests stepping in place. Centering the sticks allows parking. Each translation axis has an 8% deadband and an independent travel threshold. Forward/reverse travel starts at 26.4% deflection and lateral travel at 31%. Yaw remains independent. A fresh `/cmd_vel` can take over when centered. Its forward, reverse, lateral and yaw limits remain 3.0, 1.0, ±0.3 m/s and ±3.0 rad/s. Braking and safety limits can take the reference below the stick thresholds.
+Shared YAML defaults are **250 Hz** controller/WBC, **50 Hz** NMPC with two runtime solver threads, a **0.60 s** Standing Trot cycle with 350 ms of stance (58.3%) and 250 ms of swing per leg, **0.10 m** planned swing height with zero vertical speed at scheduled touchdown, and a **0.32 m** nominal base-origin height. PD stand-up and settling use joint-side Kp **200/200/200** on hardware and **66/66/99** in Fortress, with Kd **1.2**. MPC_STANCE and TROT use Kp **38.4/38.4/57.6** on hardware and in Fortress, with Kd **2.2**. Hardware and Fortress use WBC contact-force tracking weights of **0.40** vertically and **0.01** tangentially. The sampled torque budget can scale the gains. The nominal-height acceleration correction is capped at **2.5 m/s²** on hardware and **2.0 m/s²** in Fortress. With event2joy, the left stick controls translation and the right stick controls yaw. The stick commands ±1.0 m/s fore-aft, ±0.8 m/s laterally and ±3.1415 rad/s in yaw. On hardware with Trot armed, pushing past the deadband with both translation axes below 0.03 m/s and no yaw requests stepping in place. Centering the sticks allows parking. Each translation axis has an 8% deadband and an independent travel threshold. Hardware thresholds correspond to 10.76% fore-aft and 11.45% lateral deflection. The normal Trot exit dwell is 0.75 s on hardware. Fortress retains 0.20 m/s and 0.30 s. Yaw remains independent. A fresh `/cmd_vel` can take over when centered. Its forward, reverse, lateral and yaw limits remain 3.0, 1.0, ±0.3 m/s and ±3.0 rad/s. Braking and safety limits can take the reference below the stick thresholds.
 
 PD stand-up targets the nominal joint angles directly. Under load, it relies on position error to generate holding torque.
 

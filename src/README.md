@@ -14,7 +14,7 @@
 
 当前电机入口是 [custom_dog_control/src/hardware/IOSDK.cpp](custom_dog_control/src/hardware/IOSDK.cpp)，使用 Unitree SDK；髋／大腿总减速比为 6.33，小腿为 12.66。`third_party/legged_control`、`legged_wbc` 和 qpOASES 随控制包编译，独立 OCS2 underlay 位于 [external/ocs2_ws](../external/README.md)。来源与版本由 [依赖锁定文件](custom_dog_control/config/dependencies.lock.yaml) 管理。
 
-当前公共配置为主控／WBC 250 Hz、NMPC 50 Hz、Standing Trot 周期 0.60 s（每腿支撑 350 ms、摆动 250 ms）、规划抬脚 0.10 m、名义高度 0.32 m。各阶段关节增益见[控制包参数表](custom_dog_control/README.md)。配置目标与仿真通过不证明真机实时期限或承重运动已验收。手柄前后 ±1.0 m/s，左右 ±0.8 m/s，偏航 ±3.1415 rad/s。Trot 使能后，轻推且两轴均低于 0.20 m/s 时原地踏步，回中停车。
+当前公共配置为主控／WBC 250 Hz、NMPC 50 Hz、Standing Trot 周期 0.60 s（每腿支撑 350 ms、摆动 250 ms）、规划抬脚 0.10 m、名义高度 0.32 m。各阶段关节增益见[控制包参数表](custom_dog_control/README.md)。配置目标与仿真通过不证明真机实时期限或承重运动已验收。手柄前后 ±1.0 m/s，左右 ±0.8 m/s，偏航 ±3.1415 rad/s。真机 Trot 使能后，轻推超过死区、两轴均低于 0.03 m/s 且无转向时原地踏步，回中减速停车。
 
 精准落足与对应 `qr_*` 包已移除；RL 训练、策略和部署属于独立 `himloco_custom_dog`，不要引入本工作区。机器人没有足底接触传感器，计划／估计接触及 SDK effort 不能标成实测足底力。
 

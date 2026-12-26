@@ -22,7 +22,7 @@ The sources of truth are [controllers.yaml](src/custom_dog_control/config/contro
 | WBC task-space PD | Swing 500/45; base height 80/15; yaw/pitch/roll Kp = 150/100/100, Kd = 30/20/20 |
 | WBC task residual multipliers | Swing 100, base acceleration 1. Both hardware and simulation use 0.40 for vertical force and 0.01 for tangential force. |
 | Main NMPC weights | Normalized forward linear momentum `Q(0,0)=100`, height `Q(8,8)=2000`, pitch `Q(10,10)=1600`, roll `Q(11,11)=900`. See the task file for full Q/R |
-| Gamepad limits | The stick commands ±1.0 m/s fore-aft, ±0.8 m/s laterally and ±3.1415 rad/s in yaw. With Trot armed, a small translation below 0.20 m/s on both axes requests stepping in place. Centering the sticks allows parking. |
+| Gamepad limits | The stick commands ±1.0 m/s fore-aft, ±0.8 m/s laterally and ±3.1415 rad/s in yaw. On hardware with Trot armed, pushing past the deadband with both translation axes below 0.03 m/s and no yaw requests stepping in place. Centering the sticks allows parking. |
 | Model / transmission | 15.15 kg; internal motor ratio 6.33, total calf ratio 12.66; nominal joint torque limits 23.7/23.7/45 N·m |
 | Simulation stress defaults | 100 Hz IMU; 5 ms additional command delay; equal added calf Coulomb friction 0.45 N·m and viscous coefficient 0.0175 N·m·s/rad; zero added hip/thigh friction |
 
