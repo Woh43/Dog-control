@@ -1,0 +1,77 @@
+#!/usr/bin/python3 -I
+"""Reversible Orange Pi 5 Plus motor UART and unbound workqueue CPU placement."""
+import json
+from pathlib import Path
+import sys
+
+STATE = Path('/run/qr-uart-affinity/previous.json')
+WORKQUEUE = Path('/sys/devices/virtual/workqueue/cpumask')
+PORTS = ((3, 'feb60000', 2), (4, 'feb70000', 3),
+         (7, 'feba0000', 2), (8, 'febb0000', 3))
+
+
+def settings():
+    if (Path('/sys/firmware/devicetree/base/model').read_bytes().rstrip(b'\0') != b'RK3588 OPi 5 Plus'
+            or Path('/sys/devices/system/cpu/online').read_text().strip() != '0-7'):
+        raise RuntimeError('Expected Orange Pi 5 Plus with all eight CPUs online')
+    targets = {}
+    for port, device, cpu in PORTS:
+        tty = Path(f'/sys/class/tty/ttyS{port}')
+        irq = int((tty / 'irq').read_text())
+        if irq <= 0 or (tty / 'device').resolve().name != f'{device}.serial':
+            raise RuntimeError(f'Unexpected UART routing for {tty}')
+        targets[Path(f'/proc/irq/{irq}/smp_affinity_list')] = str(cpu)
+    if len(targets) != len(PORTS):
+        raise RuntimeError('Expected four distinct IRQs')
+    # This kernel runs flush_to_ldisc on the shared unbound worker pool.
+    # Exclude the editor CPUs only. Never promote kworkers to FIFO.
+    targets[WORKQUEUE] = 'fc'
+    return targets
+
+
+def read(path):
+    return path.read_text().strip()
+
+
+def restore(targets, previous):
+    errors = []
+    for path, target in reversed(list(targets.items())):
+        try:
+            original = previous[str(path)]
+            if read(path) == target and original != target:
+                path.write_text(original + '\n')
+                if read(path) != original:
+                    raise RuntimeError(f'Could not restore {path}')
+        except (OSError, KeyError, RuntimeError) as exc:
+            errors.append(str(exc))
+    if errors:
+        raise RuntimeError(', '.join(errors))
+    STATE.unlink()
+
+
+def start(targets):
+    previous = {str(path): read(path) for path in targets}
+    if previous[str(WORKQUEUE)] not in ('ff', 'fc'):
+        raise RuntimeError('Existing custom workqueue affinity, leaving system unchanged')
+    with STATE.open('x') as stream:
+        json.dump(previous, stream)
+    try:
+        for path, target in targets.items():
+            if previous[str(path)] != target:
+                path.write_text(target + '\n')
+            if read(path) != target:
+                raise RuntimeError(f'Unexpected affinity for {path}')
+            if path != WORKQUEUE and read(path.with_name('effective_affinity_list')) != target:
+                raise RuntimeError(f'IRQ routing did not take effect for {path}')
+    except BaseException:
+        restore(targets, previous)
+        raise
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['start']:
+        start(settings())
+    elif sys.argv[1:] == ['stop']:
+        restore(settings(), json.loads(STATE.read_text()))
+    else:
+        raise SystemExit('Expected start or stop')

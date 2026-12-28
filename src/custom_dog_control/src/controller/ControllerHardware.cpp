@@ -298,10 +298,11 @@ void NmpcWbcController::WriteHybridCommand(
     command_interfaces_[system_command_interface_indices_[0]].set_value(calibration);
     command_interfaces_[system_command_interface_indices_[1]].set_value(
         mode_ == OperatingMode::FAULT ? 1.0 : 0.0);
-    const bool motion_enabled =
+    const bool motion_enabled = locomotion_output && (
         mode_ == OperatingMode::STAND_UP || mode_ == OperatingMode::LIE_DOWN ||
+        mode_ == OperatingMode::STAND_RECOVERY ||
         mode_ == OperatingMode::MPC_STANCE ||
-        mode_ == OperatingMode::MPC_TROT;
+        mode_ == OperatingMode::MPC_TROT);
     command_interfaces_[system_command_interface_indices_[2]].set_value(
         motion_enabled ? 1.0 : 0.0);
   } else {

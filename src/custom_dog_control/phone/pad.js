@@ -16,8 +16,8 @@ let link=null, armed=false, waiting=null, pending=null, hold=null;
 const transports=all("[data-transport]");
 let transport=location.protocol==="https:" && /^\d+\.\d+\.\d+\.\d+$/.test(location.hostname)?"lan":"ble";
 let toast,stale;
-const modes=["PASSIVE","CALIBRATION","STAND_UP","MPC_STANCE","MPC_TROT","FAULT","LIE_DOWN"];
-const modeNames=["被动","标定","起身","站立","行走","故障","趴下"];
+const modes=["PASSIVE","CALIBRATION","STAND_UP","MPC_STANCE","MPC_TROT","FAULT","LIE_DOWN","STAND_RECOVERY"];
+const modeNames=["被动","标定","起身","站立","行走","故障","趴下","起身恢复"];
 function message(text,warn=false){
   const el=$("#tip");
   el.textContent=text;

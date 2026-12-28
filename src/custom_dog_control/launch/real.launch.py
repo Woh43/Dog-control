@@ -262,6 +262,7 @@ def _configure_cycle_trace(context):
             path.mkdir(mode=0o700)
             directory = str(path)
             retention = runpy.run_path(str(Path(__file__).resolve().with_name('trace_retention.py')))
+            retention['prepare'](path)
             atexit.register(retention['finish'], path)
         except OSError as error:
             return [SetLaunchConfiguration('cycle_trace_directory', ''),

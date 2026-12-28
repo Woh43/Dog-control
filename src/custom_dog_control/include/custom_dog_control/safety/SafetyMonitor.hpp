@@ -34,6 +34,9 @@ struct SafetyLimits {
 // policy_age_s 则是后端已经算好的时长。dynamic_mode 控制策略时效检查，
 // check_joint_limits 允许在尚未完成编码器零点标定时跳过位置范围检查。
 struct SafetyInput {
+  // Only while the operator holds STANCE after a completed lie-down.
+  static constexpr double kProneCalfMarginRad = .012;
+  std::optional<std::size_t> recovering_calf;
   JointSample joints;
   ImuSample imu;
   double now_seconds = 0.0;

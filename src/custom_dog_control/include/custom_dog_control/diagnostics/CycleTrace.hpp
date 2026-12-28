@@ -46,6 +46,7 @@ enum class CycleTraceStopReason : std::uint32_t {
   kRequested = 1,
   kCapacity = 2,  // This segment is full; recording continues in the next one.
   kIoError = 3,
+  kFaultWindow = 4,
 };
 
 // Record/drop counts are cumulative across this recorder's segments; deleted
@@ -130,9 +131,9 @@ class SpscRing {
                 "Cycle trace ring capacity must be a power of two");
   static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
  public:
-  bool tryPush(const Record& record) noexcept {
+  bool tryPush(const Record& record, std::size_t reserve = 0) noexcept {
     const auto head = head_.load(std::memory_order_relaxed);
-    if (head - tail_.load(std::memory_order_acquire) >= Capacity) return false;
+    if (head - tail_.load(std::memory_order_acquire) >= Capacity - reserve) return false;
     std::memcpy(storage_.data() + (head & (Capacity - 1)) * sizeof(Record),
                 &record, sizeof(Record));
     head_.store(head + 1, std::memory_order_release);
@@ -222,7 +223,26 @@ class CycleTrace {
 
   bool enabled() const noexcept { return accepting_.load(std::memory_order_relaxed); }
 
-  bool tryPush(const Record& record) noexcept {
+  // A latched fault must not keep restarting the window. Reserve the trigger
+  // and tail even if the background writer stalls. Only the single producer
+  // touches the countdown. File closing and draining stay on the writer.
+  bool pushUntilFaultWindowEnds(const Record& record, bool fault) noexcept {
+    constexpr std::size_t post = 500;  // 2 seconds at 250 Hz
+    static_assert(Capacity > post + 1);
+    if (fault && !fault_remaining_) fault_remaining_ = post + 1;
+    const bool accepted = push(record, fault_remaining_ ? 0 : post + 1);
+    if (accepted && fault_remaining_ && --fault_remaining_ == 0) {
+      fault_frozen_.store(true, std::memory_order_release);
+      accepting_.store(false, std::memory_order_seq_cst);
+      stop_requested_.store(true, std::memory_order_release);
+    }
+    return accepted;
+  }
+
+  bool tryPush(const Record& record) noexcept { return push(record, 0); }
+
+ private:
+  bool push(const Record& record, std::size_t reserve) noexcept {
     if (!accepting_.load(std::memory_order_seq_cst)) return false;
     // These ordered stores and the second check let a non-RT stop/capacity/error
     // close wait for an in-progress copy, without a mutex or producer wait.
@@ -231,13 +251,14 @@ class CycleTrace {
       producer_active_.store(false, std::memory_order_seq_cst);
       return false;
     }
-    const bool accepted = ring_.tryPush(record);
+    const bool accepted = ring_.tryPush(record, reserve);
     if (accepted) accepted_.fetch_add(1, std::memory_order_relaxed);
     else dropped_full_.fetch_add(1, std::memory_order_relaxed);
     producer_active_.store(false, std::memory_order_seq_cst);
     return accepted;
   }
 
+ public:
   // Single lifecycle owner; repeated calls are safe, simultaneous stop() calls
   // from multiple owners are not supported. Pending accepted records drain.
   void stop() noexcept {
@@ -426,7 +447,9 @@ class CycleTrace {
           ++segment_records_written_;
           continue;
         }
-        reason_.store(CycleTraceStopReason::kRequested, std::memory_order_relaxed);
+        reason_.store(fault_frozen_.load(std::memory_order_acquire)
+                          ? CycleTraceStopReason::kFaultWindow : CycleTraceStopReason::kRequested,
+                      std::memory_order_relaxed);
         break;
       } else {
         // Polling avoids a producer syscall/notification and batches 250 Hz
@@ -469,6 +492,8 @@ class CycleTrace {
   alignas(64) std::atomic<bool> accepting_{false}, producer_active_{false}, stop_requested_{false};
   std::atomic<std::uint64_t> accepted_{0}, written_{0}, dropped_full_{0}, discarded_{0};
   std::atomic<std::uint64_t> bytes_written_{0}, io_errors_{0};
+  std::size_t fault_remaining_ = 0;
+  std::atomic<bool> fault_frozen_{false};
   std::atomic<CycleTraceStopReason> reason_{CycleTraceStopReason::kRunning};
 };
 

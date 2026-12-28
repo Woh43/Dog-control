@@ -134,6 +134,11 @@ class NmpcWbcController final : public controller_interface::ControllerInterface
   double max_reference_lead_xy_m_s_ = 0.25;
   double max_reference_lead_yaw_rad_s_ = 0.40;
   ProneReturn prone_return_;
+  bool completed_lie_down_ = false;
+  std::optional<std::size_t> recovering_calf_;
+  double calf_in_range_since_ = -1.;
+  bool CheckStandEntry(double now_seconds);
+  bool RecoverProneCalf(double now_seconds, bool held, HybridJointCommand& command);
   bool passive_button_held_ = false;
   bool require_stand_release_ = false;
   double lie_down_duration_s_ = 2.5;

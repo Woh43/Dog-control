@@ -13,7 +13,7 @@ import sys
 import time
 
 
-def capture(seconds):
+def capture(seconds, tty_workers=False):
     trace = Path('/sys/kernel/tracing/instances') / f'qr_uart_{os.getpid()}'
     irqs = [int(Path(f'/sys/class/tty/ttyS{i}/irq').read_text()) for i in (3, 4, 7, 8)]
     if len(set(irqs)) != 4 or min(irqs) <= 0:
@@ -39,6 +39,10 @@ def capture(seconds):
         put('per_cpu/cpu0/buffer_size_kb', 65536)
         irq_filter = ' || '.join(f'irq == {i}' for i in irqs)
         names = ('qr-io-*', 'dog-timing-ctrl', 'controller_mana*', 'ros2_control_no*')
+        if tty_workers:
+            # The TTY flip-buffer work can run in an unbound pool on another
+            # CPU. Capture scheduler events only, not unrelated work payloads.
+            names += ('kworker/u*',)
         for event, fields in [('irq/irq_handler_entry', ()), ('irq/irq_handler_exit', ()),
                               ('sched/sched_wakeup', ('comm',)),
                               ('sched/sched_switch', ('next_comm', 'prev_comm'))]:
@@ -78,4 +82,7 @@ def capture(seconds):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seconds', type=int, choices=range(1, 61), required=True)
-    capture(parser.parse_args().seconds)
+    parser.add_argument('--tty-workers', action='store_true',
+                        help='also trace wakeups and scheduling of unbound kernel workers')
+    args = parser.parse_args()
+    capture(args.seconds, args.tty_workers)

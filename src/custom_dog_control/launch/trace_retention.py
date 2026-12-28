@@ -110,6 +110,17 @@ def prune(root, *, apply=False):
         os.close(fd)
 
 
+def prepare(directory):
+    """Catch up after an unclean exit, before opening any new trace files."""
+    try:
+        # The new empty directory has no trace headers and cannot displace
+        # the last good run if launch subsequently fails.
+        if directory.name == 'cycle-trace' and RUN.fullmatch(directory.parent.name):
+            prune(directory.parent.parent, apply=True)
+    except (OSError, ValueError) as error:
+        print(f'启动前跳过旧逐周期记录清理，保留已有文件。{error}', flush=True)
+
+
 def finish(directory):
     # Run after the controller has stopped, outside the real-time path.
     try:

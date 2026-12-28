@@ -325,6 +325,12 @@ void IOSDK::StartWorkers() {
     try {
         for (int leg = 0; leg < 4; ++leg) {
             workers_[leg] = std::thread(&IOSDK::WorkerLoop, this, leg);
+#ifdef CUSTOM_DOG_TIMING_PROBE
+            // Keep tracepoint filters identical for SCHED_OTHER and FIFO runs.
+            char name[16];
+            std::snprintf(name, sizeof(name), "qr-io-%s", LEG_NAMES[leg]);
+            (void)pthread_setname_np(workers_[leg].native_handle(), name);
+#endif
             if (scheduling::IoFirst()) {
                 scheduling::ConfigureIoWorker(workers_[leg].native_handle(), LEG_NAMES[leg]);
             }
@@ -572,26 +578,33 @@ bool IOSDK::ExchangeMotor(int leg, int joint, bool internal_alignment_frame) {
     } else {
         // Keep the probe and production acceptance windows identical. A
         // disable sent after a failure still has its own normal timeout.
-        const auto limit = recovery_allowed_ && recovery_used_.load() && !current_cycle_failures_.load()
-            ? std::min(deadline, recovery_deadline_ns_) : deadline;
-        exchange.first = motor_io::Transfer(fd, tx, rx, start, limit);
+        const bool recovering = recovery_allowed_ && recovery_used_.load() &&
+            !current_cycle_failures_.load();
+        const bool prefix = recovering && ready_prefix_[leg];
+        const auto budget = prefix ? motor_io::PrefixDeadline(recovery_deadline_ns_, 2 - joint)
+                                   : recovery_deadline_ns_;
+        const auto limit = recovering ? std::min(deadline, budget) : deadline;
+        const auto latest_tx = prefix ? budget - motor_io::kReserveNs : limit;
+        exchange.first = motor_io::Transfer(fd, tx, rx, start, limit, latest_tx);
     }
     const auto& first = exchange.first;
     const bool missed = first.result == Result::Timeout || first.result == Result::Late;
     // Reserve time for the remaining motors on this bus. Never extend the
     // deadline again, repeat a partial write or replay a previous-cycle command.
     const auto finish_by = std::min(deadline + motor_io::kExtraNs,
-        recovery_deadline_ns_ - (2 - joint) * 300'000);
+        recovery_deadline_ns_ - (2 - joint) * motor_io::kReserveNs);
     const bool can_recover = missed && recovery_allowed_ && !internal_alignment_frame &&
-        !current_cycle_failures_.load();
-    if (can_recover && motor_io::IsQueuedTail(first, joint)) {
-        // A stalled host can wake all four calf workers at once. Only
-        // consume bytes already queued for this transaction. The normal
-        // SDK decoder and the post-join deadline still gate the whole round.
-        const auto deadline_ns = motor_io::QueuedDeadline(first, recovery_deadline_ns_);
+        !current_cycle_failures_.load() && !ready_prefix_[leg];
+    if (can_recover && start < recovery_deadline_ns_ && motor_io::IsQueuedReply(first)) {
+        // Never wait again for this reply. Early joints reserve time for all
+        // remaining transmissions. Only final replies can cross one tick.
+        const bool tail = motor_io::IsQueuedTail(first, joint);
+        const auto deadline_ns = tail ? motor_io::QueuedDeadline(first, recovery_deadline_ns_)
+                                      : motor_io::PrefixDeadline(recovery_deadline_ns_, 2 - joint);
         if (motor_io::NowNs() < deadline_ns) {
             recovery_used_.store(true);
-            ready_tail_[leg] = true;
+            ready_tail_[leg] = tail;
+            ready_prefix_[leg] = !tail;
             exchange.drained = true;
             exchange.second = motor_io::ReadReadyFrame(fd, rx, deadline_ns);
         }
@@ -803,11 +816,13 @@ void IOSDK::SendReceive(
     recovery_used_.store(false);
     resend_claimed_.store(false);
     io_events_.fill({});
+    ready_prefix_.fill(false);
     ready_tail_.fill(false);
     recovery_deadline_ns_ = static_cast<std::int64_t>(now * 1e9) + motor_io::kRoundNs;
     recovery_allowed_ = use_parallel_leg_io_ && !alignment_in_progress &&
         !calibration_requested && previous_feedback_fresh &&
-        now - last_valid_feedback_seconds_ <= .006 && clean_rounds_ >= motor_io::kCleanRounds;
+        now - last_valid_feedback_seconds_ <= motor_io::kQueuedRoundNs * 1e-9 &&
+        clean_rounds_ >= motor_io::kCleanRounds;
 #ifndef CUSTOM_DOG_TIMING_PROBE
     recovery_allowed_ = recovery_allowed_ && calibrated_ &&
         std::all_of(effective.motors.begin(), effective.motors.end(),
@@ -828,7 +843,7 @@ void IOSDK::SendReceive(
     }
     const auto checked_ns = motor_io::NowNs();
     if (recovery_used_.load() && current_cycle_failures_.load() == 0 &&
-        !motor_io::RecoveryInBudget(checked_ns, recovery_deadline_ns_, io_events_, ready_tail_)) {
+        !motor_io::RecoveryInBudget(checked_ns, recovery_deadline_ns_, io_events_, ready_tail_, ready_prefix_)) {
         last_io_event_ = {Event::Deadline, -1, 0};
         // Even valid individual replies cannot authorize an over-budget recovery.
         current_cycle_failures_.fetch_add(1);

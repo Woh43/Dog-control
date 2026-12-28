@@ -123,7 +123,7 @@ def _warning(values, message):
         return 24, 0, 0
     # FAULT deliberately invalidates estimation and policies. Do not report
     # the resulting state as an additional solver or IMU failure.
-    if values.get('mode') not in ('STAND_UP', 'MPC_STANCE', 'MPC_TROT', 'LIE_DOWN'):
+    if values.get('mode') not in ('STAND_UP', 'MPC_STANCE', 'MPC_TROT', 'LIE_DOWN', 'STAND_RECOVERY'):
         return _CLEAR
     for key, flag, code in (
         ('imu_valid', 'false', 9), ('estimate_valid', 'false', 10),

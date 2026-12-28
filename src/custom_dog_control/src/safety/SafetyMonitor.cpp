@@ -78,9 +78,13 @@ bool SafetyMonitor::Evaluate(const SafetyInput& input) {
     if (input.joints.temperature[i] > limits_.max_temperature_c) {
       return Trip("motor over-temperature");
     }
+    const bool prone_calf = !input.dynamic_mode && input.recovering_calf == i &&
+        i % kJointsPerLeg == 2;
+    const double lower_margin = prone_calf ? SafetyInput::kProneCalfMarginRad
+                                           : limits_.joint_position_tolerance_rad;
     if (input.check_joint_limits &&
         (input.joints.position[i] <
-             limits_.lower_position[i] - limits_.joint_position_tolerance_rad ||
+             limits_.lower_position[i] - lower_margin ||
          input.joints.position[i] >
              limits_.upper_position[i] + limits_.joint_position_tolerance_rad)) {
       std::ostringstream reason;

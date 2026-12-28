@@ -250,4 +250,12 @@ class SchemaTests(unittest.TestCase):
         s=M.analyze(self.root);self.assertTrue(s['sampling_quality']['retained_window_has_segment_gaps'])
         self.assertFalse(s['sampling_quality']['ring_dropped_or_discarded']);json.dumps(s,allow_nan=False)
 
+    def test_fault_freeze_is_a_clean_close(self):
+        path = self.root / 'controller.00000.bin'
+        write_trace(path, controller(2), flags=7, reason=4)
+        _, report = M.parse_file(path)
+        self.assertTrue(report['cleanly_closed'])
+        self.assertEqual(report['footer']['reason'], 4)
+        self.assertEqual(M.MODES[7], 'STAND_RECOVERY')
+
 if __name__=='__main__':unittest.main()

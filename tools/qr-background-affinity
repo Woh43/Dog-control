@@ -1,0 +1,58 @@
+#!/usr/bin/python3 -I
+"""Pin only this user's editor helpers and indexers, never shells or SSH."""
+import os
+from pathlib import Path
+
+CPUS = {0, 1}
+INDEXERS = {'clangd', 'ccls', 'tracker-miner-fs-3', 'tracker-extract-3',
+            'baloo_file', 'baloo_file_extractor', 'updatedb', 'htop'}
+
+
+def background(proc):
+    exe = Path(os.readlink(proc / 'exe'))
+    if exe.name in INDEXERS:
+        return True
+    if exe.name == 'gjs-console':
+        # Only the desktop icon extension, not the desktop session itself.
+        return any(arg.endswith(b'/ding@rastersoft.com/ding.js')
+                   for arg in (proc / 'cmdline').read_bytes().split(b'\0'))
+    if not {'.vscode-server', '.vscode-server-insiders'}.intersection(exe.parts):
+        return False
+    if exe.name in {'cpptools', 'cpptools-srv', 'cpptools-srv2', 'Microsoft.CodeAnalysis.LanguageServer',
+                    'rust-analyzer', 'pylance', 'codex-code-mode-host'}:
+        return True
+    if exe.name == 'codex':
+        return b'app-server' in (proc / 'cmdline').read_bytes().split(b'\0')
+    if exe.name == 'node':
+        argv = (proc / 'cmdline').read_bytes().split(b'\0')
+        return (b'--type=extensionHost' in argv or b'--type=fileWatcher' in argv or
+                b'--type=ptyHost' in argv or any(a.endswith(b'/out/server-main.js') for a in argv) or
+                b'--node-ipc' in argv or any(b'/ms-python.vscode-pylance-' in a for a in argv))
+    return False
+
+
+def main():
+    if os.getuid() == 0 or not CPUS.issubset(os.sched_getaffinity(0)):
+        raise SystemExit('Run as the desktop user with CPUs 0-1 available')
+    for proc in Path('/proc').glob('[0-9]*'):
+        try:
+            if proc.stat().st_uid != os.getuid() or not background(proc):
+                continue
+            changed = 0
+            for task in (proc / 'task').iterdir():
+                try:
+                    tid = int(task.name)
+                    mask = os.sched_getaffinity(tid)
+                    if mask - CPUS and mask & CPUS and os.sched_getscheduler(tid) in (os.SCHED_OTHER, os.SCHED_IDLE, os.SCHED_BATCH):
+                        os.sched_setaffinity(tid, mask & CPUS)
+                        changed += 1
+                except ProcessLookupError:
+                    continue
+            if changed:
+                print(proc.name, (proc / 'comm').read_text().strip(), changed)
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            continue
+
+
+if __name__ == '__main__':
+    main()

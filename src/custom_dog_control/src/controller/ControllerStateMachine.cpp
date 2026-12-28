@@ -35,6 +35,9 @@ void NmpcWbcController::TransitionTo(
       get_node()->get_logger(), "Control mode %s -> %s",
       ToString(mode_).data(), ToString(next).data());
   mode_ = next;
+  if (next != OperatingMode::STAND_RECOVERY) recovering_calf_.reset();
+  if (next != OperatingMode::PASSIVE && next != OperatingMode::STAND_RECOVERY)
+    completed_lie_down_ = false;
   if (next == OperatingMode::FAULT || next == OperatingMode::CALIBRATION) {
     prone_return_.Reset();
   } else if (next == OperatingMode::PASSIVE) {
@@ -346,6 +349,76 @@ void NmpcWbcController::UpdateLocomotionSupervisor(
   if (elapsed >= trot_exit_dwell_s_ && !collect) request_gait(false);
 }
 
+// Real hardware only. A relaxed calf can settle slightly below its joint
+// limit after the drives release. Never start full-gain PD from that sample.
+bool NmpcWbcController::CheckStandEntry(double now_seconds) {
+  const auto& limits = safety_monitor_->limits();
+  const auto reject = [&](std::size_t index) {
+    require_stand_release_ = true;
+    RCLCPP_WARN(get_node()->get_logger(),
+                "Stand blocked before enabling PD: check feedback/limits (joint=%zu), release STANCE",
+                index);
+    return false;
+  };
+  if (!communication_ok_ || physical_estop_ || reset_calibration_pending_ ||
+      !calibrated_ || requires_recalibration_) return reject(kJointCount);
+  std::optional<std::size_t> calf;
+  for (std::size_t j = 0; j < kJointCount; ++j) {
+    const double q = joints_state_.position[j];
+    if (!(joints_state_.valid[j] >= .5) || !std::isfinite(q) ||
+        !std::isfinite(joints_state_.velocity[j]) || !std::isfinite(joints_state_.effort[j]) ||
+        !(joints_state_.temperature[j] <= limits.max_temperature_c) ||
+        q > limits.upper_position[j] + limits.joint_position_tolerance_rad) return reject(j);
+    if (q >= limits.lower_position[j] - limits.joint_position_tolerance_rad) continue;
+    if (!completed_lie_down_ || calf || j % kJointsPerLeg != 2 ||
+        q < limits.lower_position[j] - SafetyInput::kProneCalfMarginRad ||
+        !prone_return_.NearTarget(joints_state_)) return reject(j);
+    calf = j;
+  }
+  if (!calf) return true;
+  recovering_calf_ = calf;
+  calf_in_range_since_ = -1.;
+  TransitionTo(OperatingMode::STAND_RECOVERY, now_seconds);
+  RCLCPP_INFO(get_node()->get_logger(), "Hold STANCE for limited calf recovery: joint=%zu q=%.5f",
+              *calf, joints_state_.position[*calf]);
+  return false;  // Stay disabled until the first full safety check in this mode.
+}
+
+bool NmpcWbcController::RecoverProneCalf(
+    double now_seconds, bool held, HybridJointCommand& command) {
+  command = {};
+  const double elapsed = now_seconds - state_entered_seconds_;
+  if (!held || !recovering_calf_ || !completed_lie_down_ || !communication_ok_ ||
+      !calibrated_ || requires_recalibration_ || reset_calibration_pending_ || physical_estop_ ||
+      !prone_return_.NearTarget(joints_state_) || !(elapsed >= 0. && elapsed < .35)) {
+    require_stand_release_ = true;
+    RCLCPP_WARN(get_node()->get_logger(), "Calf recovery cancelled or timed out, release STANCE");
+    TransitionTo(OperatingMode::PASSIVE, now_seconds);
+    return false;
+  }
+  const auto j = *recovering_calf_;
+  const double lower = safety_monitor_->limits().lower_position[j];
+  const double q = joints_state_.position[j];
+  if (q < lower + .001 || std::abs(joints_state_.velocity[j]) > .15) {
+    calf_in_range_since_ = -1.;
+  } else if (calf_in_range_since_ < 0.) {
+    calf_in_range_since_ = now_seconds;
+  } else if (now_seconds - calf_in_range_since_ >= .040) {
+    // TransitionTo re-samples all twelve positions for the normal stand ramp.
+    TransitionTo(OperatingMode::STAND_UP, now_seconds);
+    // Keep the limited spring for this final sample instead of sending a
+    // single disable packet between recovery and the normal stand ramp.
+  }
+  // No feedforward or motion on the other eleven joints. The bounded spring
+  // targets 8 mrad inside the limit, ramping up over 80 ms (max initial P 1.2 Nm).
+  const double scale = SmoothStep(elapsed / .080);
+  command.position = joints_state_.position;
+  command.position[j] = std::max(q, lower + .008);
+  command.kp[j] = 60. * scale;
+  command.kd[j] = .5 * scale;
+  return true;
+}
+
 // command/wbc 由本周期选中的控制路径填写。false 表示无法生成有效输出；
 // true 也可能处于被动、标定或故障模式，调用方仍须根据 mode_ 选择安全命令。
 bool NmpcWbcController::ApplyStateMachine(
@@ -385,6 +458,13 @@ bool NmpcWbcController::ApplyStateMachine(
     return true;
   }
 
+  if (mode_ == OperatingMode::STAND_RECOVERY) {
+    // A single stale STANCE message must not authorize an entire recovery.
+    const bool held = request == RequestedMode::STANCE && joy.calibration_button_valid &&
+        now_seconds - joy.stamp_seconds <= .10;
+    return RecoverProneCalf(now_seconds, held, command);
+  }
+
   if (IsRealHardware() && mode_ == OperatingMode::CALIBRATION && calibrated_ &&
       communication_ok_ && !reset_calibration_pending_) {
     // IOSDK recomputes this exact sample with the newly captured offsets.
@@ -403,6 +483,7 @@ bool NmpcWbcController::ApplyStateMachine(
       return false;
     }
     if (result == ProneReturn::Result::Complete) {
+      completed_lie_down_ = true;
       require_stand_release_ = true;
       TransitionTo(OperatingMode::PASSIVE, now_seconds);
     }
@@ -440,6 +521,7 @@ bool NmpcWbcController::ApplyStateMachine(
                   request == RequestedMode::STANCE || request == RequestedMode::TROT)) ||
                 (explicit_start_flow && calibrated_ && !requires_recalibration_ && !require_stand_release_ &&
                  request == RequestedMode::STANCE))) {
+      if (IsRealHardware() && !CheckStandEntry(now_seconds)) return false;
       TransitionTo(OperatingMode::STAND_UP, now_seconds);
     }
   }

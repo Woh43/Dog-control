@@ -178,6 +178,35 @@ TEST_F(CycleTraceTest, ConcurrentStopDrainsEveryAcceptedRecord) {
   EXPECT_EQ(state.discarded, 0U);
 }
 
+TEST_F(CycleTraceTest, FirstFaultRetainsPreTriggerAndExactly500FollowingCycles) {
+  constexpr auto limit = 128 + 512 * sizeof(Record);
+  auto trace = CycleTrace<Record, 1024>::CreateFromEnvironment("fault.bin", 2, {limit});
+  ASSERT_NE(trace, nullptr);
+  for (unsigned i = 0; i <= 2547; ++i) {
+    while (trace->stats().accepted - trace->stats().written > 400) {
+      ASSERT_TRUE(trace->enabled());
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(trace->pushUntilFaultWindowEnds(MakeRecord(i), i >= 2047));
+  }
+  EXPECT_FALSE(trace->enabled());
+  EXPECT_FALSE(trace->pushUntilFaultWindowEnds(MakeRecord(2548), false));
+  trace->stop();
+  EXPECT_EQ(trace->stats().reason, CycleTraceStopReason::kFaultWindow);
+  EXPECT_EQ(trace->stats().written, 2548U);
+  EXPECT_EQ(trace->stats().dropped_full, 0U);
+  for (unsigned segment : {3, 4}) {
+    const auto bytes = Read("fault.0000" + std::to_string(segment) + ".bin");
+    const unsigned count = segment == 3 ? 512 : 500;
+    ASSERT_EQ(bytes.size(), 128 + count * sizeof(Record));
+    for (unsigned i = 0; i < count; ++i) {
+      Record record;
+      std::memcpy(&record, bytes.data() + 64 + i * sizeof(Record), sizeof(record));
+      EXPECT_EQ(record.sequence, segment * 512 + i);
+    }
+  }
+}
+
 TEST_F(CycleTraceTest, RotationKeepsFirstAndNewestThreeWithinByteLimit) {
   constexpr std::uint64_t kLimit = 128 + 3 * sizeof(Record);
   auto trace = CycleTrace<Record, 64>::CreateFromEnvironment("rotate.bin", 2, {kLimit});

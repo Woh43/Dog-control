@@ -97,6 +97,19 @@ from pathlib import Path
 compatible = Path('/proc/device-tree/compatible')
 capacities = {}
 if compatible.exists() and b'rk3588' in compatible.read_bytes():
+    # An editor extension may spawn Run Dog with the indexers' 0-1 mask.
+    # Only expand this disposable detection process, respecting cpusets.
+    if os.sched_getaffinity(0) == {0, 1}:
+        pid = os.getppid()
+        while pid > 1:
+            proc = Path('/proc') / str(pid)
+            try:
+                if {'.vscode-server', '.vscode-server-insiders'}.intersection((proc / 'exe').readlink().parts):
+                    os.sched_setaffinity(0, range(8))
+                    break
+                pid = int((proc / 'stat').read_text().rsplit(')', 1)[1].split()[1])
+            except (OSError, IndexError, ValueError):
+                break
     for cpu in os.sched_getaffinity(0):
         path = Path(f'/sys/devices/system/cpu/cpu{cpu}/cpu_capacity')
         if path.exists():

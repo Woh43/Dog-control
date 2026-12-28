@@ -28,6 +28,14 @@ class ProneReturn {
     target_ = sample.position;
   }
   bool hasTarget() const { return target_.has_value(); }
+  bool NearTarget(const JointSample& sample) const {
+    if (!target_) return false;
+    for (std::size_t i = 0; i < kJointCount; ++i) {
+      if (!(std::abs(sample.position[i] - (*target_)[i]) <= .05) ||
+          !(std::abs(sample.velocity[i]) <= .5)) return false;
+    }
+    return true;
+  }
   bool pending() const { return requested_at_.has_value(); }
   void Request(double now) {
     if (target_ && !pending()) requested_at_ = now;

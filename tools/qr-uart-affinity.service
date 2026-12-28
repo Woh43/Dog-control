@@ -1,0 +1,20 @@
+[Unit]
+Description=Orange Pi 5 Plus motor UART interrupts and unbound workqueue affinity
+After=systemd-modules-load.service
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory=qr-uart-affinity
+RuntimeDirectoryMode=0700
+ExecStart=/usr/local/sbin/qr-uart-affinity start
+ExecStop=/usr/local/sbin/qr-uart-affinity stop
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+CPUAffinity=0 1
+
+[Install]
+WantedBy=multi-user.target

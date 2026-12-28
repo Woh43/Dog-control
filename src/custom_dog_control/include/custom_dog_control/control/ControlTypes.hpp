@@ -59,7 +59,8 @@ enum class OperatingMode : std::uint8_t {
   MPC_STANCE,
   MPC_TROT,
   FAULT,
-  LIE_DOWN,  // Append only: persisted trace mode IDs must stay stable.
+  LIE_DOWN,
+  STAND_RECOVERY,  // Append only: persisted trace mode IDs must stay stable.
 };
 
 inline constexpr std::string_view ToString(OperatingMode mode) {
@@ -78,6 +79,8 @@ inline constexpr std::string_view ToString(OperatingMode mode) {
       return "FAULT";
     case OperatingMode::LIE_DOWN:
       return "LIE_DOWN";
+    case OperatingMode::STAND_RECOVERY:
+      return "STAND_RECOVERY";
   }
   return "UNKNOWN";
 }

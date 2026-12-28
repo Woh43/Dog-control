@@ -395,7 +395,7 @@ hardware_interface::return_type UnitreeSystemInterface::read(
     if (tracing) {
       trace.flags |= kHardwareTraceReadError;
       trace.read_end_ns = diagnostics::TraceSteadyNs();
-      hardware_trace_->tryPush(trace);
+      hardware_trace_->pushUntilFaultWindowEnds(trace, true);
     }
     return hardware_interface::return_type::ERROR;
   }
@@ -475,7 +475,12 @@ hardware_interface::return_type UnitreeSystemInterface::read(
     if (communication_ok_ > 0.5) trace.flags |= kHardwareTraceCommunicationOkAfter;
     if (read_error) trace.flags |= kHardwareTraceReadError;
     trace.read_end_ns = diagnostics::TraceSteadyNs();
-    hardware_trace_->tryPush(trace);
+    // Ignore isolated passive probes. A failed active read, aborted alignment
+    // or the controller's latched stop request freezes the first incident.
+    const bool fault = read_error || startup_alignment_ == 6.0 ||
+        emergency_stop_request_ != 0.0 || physical_estop_ > 0.5 ||
+        (trace.motion_request == 1.0 && !sdk_->CommunicationOk());
+    hardware_trace_->pushUntilFaultWindowEnds(trace, fault);
   }
   return read_error ? hardware_interface::return_type::ERROR
                     : hardware_interface::return_type::OK;

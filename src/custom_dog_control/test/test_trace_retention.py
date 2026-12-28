@@ -42,6 +42,15 @@ class TraceRetentionTest(unittest.TestCase):
             self.assertTrue((d.parent / 'launch.log').exists())
         self.assertFalse(prune(self.root, apply=True))
 
+    def test_startup_catches_up_without_counting_new_empty_run(self):
+        old = [self.run_dir(i) for i in range(5)]
+        current = self.root / '2026-12-28-14-30-55-123456-board-92' / 'cycle-trace'
+        current.mkdir(parents=True)
+        retention['prepare'](current)
+        self.assertTrue(current.is_dir())
+        self.assertEqual([d.exists() for d in old], [False, False, True, True, True])
+        self.assertTrue(all((d.parent / 'launch.log').exists() for d in old))
+
     def test_open_unknown_corrupt_simulation_and_symlinks_are_skipped(self):
         cases = [self.run_dir(i) for i in range(5)]
         sim = self.run_dir(5, mode='gazebo')

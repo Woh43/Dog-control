@@ -26,6 +26,8 @@ def parse_trace(path):
     irq_map, active, pending, wake, counters = {}, {}, {}, {}, {}
     irq, latency, dispatch, work = (defaultdict(list) for _ in range(4))
     errors = []
+    running = {}
+    tty_dispatch = defaultdict(list)
     event = re.compile(r'\[(\d+)\]\s+\S+\s+(\d+)\.(\d+): (\w+): (.*)')
     with (gzip.open(path, 'rt') if path.suffix == '.gz' else path.open()) as stream:
         for line in stream:
@@ -63,20 +65,31 @@ def parse_trace(path):
                 if item:
                     port, queued = item
                     work[port].append((queued, us-queued))
+                    # Attribute only the intersection with this work item's
+                    # queue time. A pool thread may already have been running.
+                    pid = line.split('[', 1)[0].rsplit('-', 1)[-1].strip()
+                    if pid in running:
+                        woke, ran = running[pid]
+                        overlap = ran - max(woke, queued)
+                        if overlap > 0 and ran <= us:
+                            tty_dispatch[port].append((queued, overlap))
             elif kind == 'sched_wakeup':
                 name, pid = data.split()[:2]
                 wake[pid[4:]] = (name[5:], us)
             elif kind == 'sched_switch':
+                running.pop(data.split('prev_pid=')[-1].split()[0], None)
                 pid = data.split('next_pid=')[-1].split()[0]
                 item = wake.pop(pid, None)
                 if item:
                     name, at = item
                     dispatch[name].append((at, us-at))
-    return irq, latency, work, dispatch, counters, errors
+                    if name.startswith('kworker/u'):
+                        running[pid] = (at, us)
+    return irq, latency, work, dispatch, counters, errors, tty_dispatch
 
 
 def analyze(folder, trace):
-    irq, latency, work, dispatch, counters, errors = parse_trace(trace)
+    irq, latency, work, dispatch, counters, errors, tty_dispatch = parse_trace(trace)
     meta = json.loads((folder/'metadata.json').read_text())
     with (folder/'cycles.csv').open() as stream:
         cycles = list(csv.DictReader(stream))
@@ -86,6 +99,10 @@ def analyze(folder, trace):
     io_us = [(int(row['io_end_ns'])-int(row['io_start_ns']))/1000 for row in cycles]
     if not all(bisect_right(irq[p], end) > bisect_left(irq[p], start) for p in PORTS):
         raise ValueError('No overlapping IRQ capture for all four ports')
+    # A few overlapping IRQs are insufficient evidence for a full trial.
+    for p in PORTS:
+        if irq[p][0] > start + 4000 or irq[p][-1] < end - 4000:
+            errors.append(f'ttyS{p}: incomplete IRQ coverage at probe boundaries')
     result = dict(phase=meta['phase'], trace_loss=errors, rounds=len(cycles),
                   failed_rounds=sum(int(r['failures']) != 0 for r in cycles),
                   skipped_slots=sum(int(r['skipped_slots']) for r in cycles),
@@ -98,6 +115,8 @@ def analyze(folder, trace):
         result['ports'][leg] = dict(tty=f'ttyS{p}', tx_bytes=tx, rx_bytes=rx,
                                     rx_minus_expected_bytes=rx-(tx//17)*16,
                                     irq_duration_us=summary(latency[p]),
+                                    tty_worker_dispatch_overlap_us=summary(
+                                        d for t, d in tty_dispatch[p] if start <= t <= end),
                                     tty_work_wait_us=summary(d for t,d in work[p] if start <= t <= end))
     counts, events, slow_rounds = Counter(), [], set()
     for filename in ('motors.csv', 'shutdown.csv'):
@@ -126,12 +145,20 @@ def analyze(folder, trace):
                 wakes = d[bisect_left(d, (a,)):bisect_left(d, (b+1,))]
                 events.append(dict(cycle=int(row['cycle']), joint=j, leg=leg, elapsed_us=b-a,
                                    irq_offsets_us=[t-a for t in irqs],
+                                   tty_worker_dispatch_overlap_us=[
+                                       v for t, v in tty_dispatch[p] if a <= t <= b],
                                    tty_queue_offsets_and_wait_us=[[t-a,v] for t,v in tasks],
                                    wake_offsets_and_wait_us=[[t-a,v] for t,v in wakes],
                                    **{k:int(row[k]) for k in ('first_result','first_poll','first_queued',
                                        'first_bytes','first_errno','retried','drained','last_result',
                                        'last_queued','last_bytes','success','motor_error')}))
-    result.update(packets=dict(counts), abnormal_rounds=len(slow_rounds), events=events)
+    # Count observations, not inferred causes. A queued reply is not CRC proof.
+    result.update(packets=dict(counts), abnormal_rounds=len(slow_rounds),
+                  late_full_queue=sum(e['first_result'] == 4 and e['first_queued'] == 16
+                                      and e['first_bytes'] == 0 for e in events),
+                  tty_wait_over_2ms=sum(any(wait > 2000 for _, wait in e['tty_queue_offsets_and_wait_us'])
+                                        for e in events),
+                  events=events)
     return result
 
 

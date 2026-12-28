@@ -23,10 +23,16 @@ inline std::int64_t NowNs() noexcept {
 constexpr std::int64_t kResponseNs = 2'000'000;
 constexpr std::int64_t kExtraNs = 600'000;
 constexpr std::int64_t kRoundNs = 3'250'000;
-// Acceptance limits for an already readable last reply. These limits
-// must never be used to extend ppoll or to schedule another transmission.
-constexpr std::int64_t kQueuedPacketNs = 3'100'000;
-constexpr std::int64_t kQueuedRoundNs = 3'500'000;
+// A queued hip/thigh reply can only be consumed if the remaining
+// transactions still fit in one 250 Hz period. No extra polling or resend.
+constexpr std::int64_t kQueuedPrefixRoundNs = 4'000'000;
+constexpr std::int64_t kReserveNs = 300'000;
+// One isolated host scheduling overrun can cross a 4 ms tick. Keep the
+// oldest sample within the same 6 ms freshness limit used at round entry.
+// Only the last pending reply can use this time, never a new transmission.
+constexpr std::int64_t kQueuedPacketNs = 5'500'000;
+constexpr std::int64_t kQueuedRoundNs = 6'000'000;
+static_assert(kQueuedRoundNs - kQueuedPacketNs >= 500'000);
 constexpr unsigned kCleanRounds = 25;
 
 enum class Result : std::uint8_t {
@@ -98,9 +104,17 @@ inline std::uint8_t Count(int n) {
   return n < 0 ? 255 : static_cast<std::uint8_t>(std::min(n, 254));
 }
 
-inline bool IsQueuedTail(const Attempt& first, int joint) {
-  return joint == 2 && first.result == Result::Late && first.poll_result > 0 &&
+inline bool IsQueuedReply(const Attempt& first) {
+  return first.result == Result::Late && first.poll_result > 0 &&
       first.bytes == 0 && first.queued == 16;
+}
+
+inline bool IsQueuedTail(const Attempt& first, int joint) {
+  return joint == 2 && IsQueuedReply(first);
+}
+
+inline std::int64_t PrefixDeadline(std::int64_t round_deadline, int remaining) {
+  return round_deadline + (kQueuedPrefixRoundNs - kRoundNs) - remaining * kReserveNs;
 }
 
 inline std::int64_t QueuedDeadline(const Attempt& first, std::int64_t round_deadline) {
@@ -133,18 +147,23 @@ inline Attempt ReadReadyFrame(int fd, std::uint8_t* rx, std::int64_t deadline) {
   return a;
 }
 
-// After joining all workers, only rounds recovered exclusively by
-// immediate final-frame reads qualify for the separate completion bound.
+// Above the regular recovery budget every exception must be a verified
+// immediate read. Only all-final-frame recoveries may cross the 4 ms tick.
 inline bool RecoveryInBudget(std::int64_t checked, std::int64_t round_deadline,
                              const std::array<Status, 12>& events,
-                             const std::array<bool, 4>& ready_tail) {
+                             const std::array<bool, 4>& ready_tail,
+                             const std::array<bool, 4>& ready_prefix = {}) {
   if (checked <= round_deadline) return true;
   if (checked - round_deadline > kQueuedRoundNs - kRoundNs) return false;
   bool drained = false;
   for (std::size_t i = 0; i < events.size(); ++i) {
     if (events[i].event == Event::None) continue;
-    if (events[i].event != Event::LateRecovered || i % 3 != 2 || !ready_tail[i / 3])
+    if (events[i].event != Event::LateRecovered) return false;
+    if (i % 3 == 2) {
+      if (!ready_tail[i / 3]) return false;
+    } else if (!ready_prefix[i / 3] || checked > PrefixDeadline(round_deadline, 0)) {
       return false;
+    }
     drained = true;
   }
   return drained;
@@ -153,7 +172,8 @@ inline bool RecoveryInBudget(std::int64_t checked, std::int64_t round_deadline,
 // Read only this transaction. Do not splice partial replies across retries.
 // Callers must still check the header, CRC, ID, mode, values and motor error.
 inline Attempt Transfer(int fd, const std::uint8_t* tx, std::uint8_t* rx,
-                        std::int64_t start, std::int64_t deadline) {
+                        std::int64_t start, std::int64_t deadline,
+                        std::int64_t latest_tx = INT64_MAX) {
   Attempt a;
   a.start_ns = a.wake_ns = start;
   const auto finish = [&](Result r) {
@@ -161,7 +181,7 @@ inline Attempt Transfer(int fd, const std::uint8_t* tx, std::uint8_t* rx,
     return a;
   };
   if (tx) {
-    if (NowNs() >= deadline) return finish(Result::Budget);
+    if (NowNs() >= std::min(deadline, latest_tx)) return finish(Result::Budget);
     const auto written = ::write(fd, tx, 17);
     if (written != 17) {
       a.error = written < 0 ? errno : EIO;

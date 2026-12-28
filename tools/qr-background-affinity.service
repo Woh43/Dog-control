@@ -1,0 +1,9 @@
+[Unit]
+Description=Keep editor helpers and indexers off the robot control and UART CPUs
+
+[Service]
+Type=oneshot
+CPUAffinity=0 1
+Nice=10
+NoNewPrivileges=yes
+ExecStart=%h/.local/bin/qr-background-affinity

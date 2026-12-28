@@ -870,6 +870,51 @@ TEST(RecoveryWindow, FourQueuedCalvesAtObservedHostWakeup) {
   EXPECT_FALSE(RecoveryInBudget(3'394'000, kRoundNs, events, ready));
 }
 
+TEST(RecoveryWindow, QueuedHipsReserveTimeForBothRemainingMotors) {
+  using namespace motor_io;
+  EXPECT_EQ(PrefixDeadline(kRoundNs, 2), 3'400'000);
+  EXPECT_EQ(PrefixDeadline(kRoundNs, 1), 3'700'000);
+  std::array<Status, 12> events{};
+  std::array<bool, 4> prefix{}, tail{};
+  for (int leg = 0; leg < 4; ++leg) {
+    events[3 * leg] = {Event::LateRecovered, 3 * leg, 0};
+    prefix[leg] = true;
+  }
+  EXPECT_TRUE(RecoveryInBudget(4'000'000, kRoundNs, events, tail, prefix));
+  EXPECT_FALSE(RecoveryInBudget(4'000'001, kRoundNs, events, tail, prefix));
+  events[0].event = Event::RetryRecovered;
+  EXPECT_FALSE(RecoveryInBudget(3'500'000, kRoundNs, events, tail, prefix));
+  int fds[2];
+  ASSERT_EQ(::pipe2(fds, O_NONBLOCK | O_CLOEXEC), 0);
+  std::uint8_t tx[17]{}, rx[16]{};
+  const auto start = NowNs();
+  EXPECT_EQ(Transfer(fds[1], tx, rx, start, start + kResponseNs, start).result, Result::Budget);
+  EXPECT_EQ(Queued(fds[0]), 0);
+  ::close(fds[0]);
+  ::close(fds[1]);
+}
+
+TEST(RecoveryWindow, OneLateWakeCanCrossOneTickButCannotExtendARetry) {
+  using namespace motor_io;
+  std::array<Status, 12> events{};
+  std::array<bool, 4> ready{};
+  Attempt a;
+  a.start_ns = 460'000;
+  a.wake_ns = 5'600'000;
+  a.result = Result::Late;
+  a.poll_result = 1;
+  a.queued = 16;
+  ASSERT_TRUE(IsQueuedTail(a, 2));
+  EXPECT_LT(a.wake_ns, QueuedDeadline(a, kRoundNs));
+  EXPECT_EQ(QueuedDeadline(a, kRoundNs), 5'960'000);
+  events[2] = {Event::LateRecovered, 2, 0};
+  ready[0] = true;
+  EXPECT_TRUE(RecoveryInBudget(5'800'000, kRoundNs, events, ready));
+  EXPECT_FALSE(RecoveryInBudget(6'000'001, kRoundNs, events, ready));
+  events[5] = {Event::RetryRecovered, 5, 0};
+  EXPECT_FALSE(RecoveryInBudget(5'800'000, kRoundNs, events, ready));
+}
+
 TEST(RecoveryWindow, OnlyUntouchedReadableFinalRepliesQualify) {
   using namespace motor_io;
   Attempt a;

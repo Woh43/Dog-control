@@ -354,6 +354,8 @@ controller_interface::return_type NmpcWbcController::update(
       TransitionTo(OperatingMode::FAULT, now_seconds);
     }
     SafetyInput safety_input;
+    if (IsRealHardware() && mode_ == OperatingMode::STAND_RECOVERY)
+      safety_input.recovering_calf = recovering_calf_;
     safety_input.joints = joints_state_;
     safety_input.imu = imu_sample_;
     safety_input.now_seconds = now_seconds;
@@ -644,7 +646,8 @@ void NmpcWbcController::RecordCycleTrace(
     record.base_euler_zyx[i] = estimate_.euler_zyx(i);
   }
   record.end_ns = diagnostics::TraceSteadyNs();
-  cycle_trace_->tryPush(record);
+  cycle_trace_->pushUntilFaultWindowEnds(
+      record, mode_ == OperatingMode::FAULT || (IsRealHardware() && startup_alignment_status_ == 6.0));
 }
 
 }  // namespace custom_dog_control

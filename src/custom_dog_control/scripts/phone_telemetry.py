@@ -12,7 +12,7 @@ import time
 from phone_diagnostics import STATUS, decode_diagnostics
 
 
-MODES = ('PASSIVE', 'CALIBRATION', 'STAND_UP', 'MPC_STANCE', 'MPC_TROT', 'FAULT', 'LIE_DOWN')
+MODES = ('PASSIVE', 'CALIBRATION', 'STAND_UP', 'MPC_STANCE', 'MPC_TROT', 'FAULT', 'LIE_DOWN', 'STAND_RECOVERY')
 MAX_AGE_S = .50
 BATTERY_MAX_AGE_S = 5.
 

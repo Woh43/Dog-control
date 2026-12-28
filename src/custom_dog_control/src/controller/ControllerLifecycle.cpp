@@ -728,6 +728,8 @@ controller_interface::CallbackReturn NmpcWbcController::on_activate(
   calibration_gate_.Reset();
   startup_calibration_input_gate_.Reset();
   prone_return_.Reset();
+  completed_lie_down_ = false;
+  recovering_calf_.reset();
   passive_button_held_ = false;
   require_stand_release_ = false;
   estimator_->Reset(nominal_height_m_);

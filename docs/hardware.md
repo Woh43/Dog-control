@@ -1,5 +1,46 @@
 # 香橙派与真机
 
+## Orange Pi 5 Plus 后台任务与串口分核
+
+本板使用两项独立服务。它们不修改通信期限、保护条件、控制增益或实时带宽。
+
+| 任务 | CPU | 作用范围 |
+| --- | --- | --- |
+| VS Code 服务、扩展、终端宿主、文件监视、语言服务、编辑器内的 Codex 后台进程、桌面图标扩展、桌面索引和 htop | 0–1 | 用户定时器每约 15 秒处理新进程，跳过实时线程、SSH 和已打开的 shell |
+| ttyS3、ttyS7 中断 | 2 | 按实际设备查 IRQ，避免固定中断编号 |
+| ttyS4、ttyS8 中断 | 3 | 与另一组错开 |
+| TTY 接收和其他非绑定内核工作队列 | 2–7 | 本内核没有单独的 TTY 掩码，系统级掩码为 `fc`，也影响存储等后台工作 |
+| 运控、串口用户线程、求解线程 | 4–7 | 保留现有启动前缀和线程策略，大核仍与内核工作共享 |
+
+[后台任务脚本](../tools/qr-background-affinity)由用户服务运行。[串口脚本](../tools/qr-uart-affinity)由系统服务运行，验证板型、在线 CPU、设备地址和生效中断掩码。启动时在 `/run/qr-uart-affinity` 保存原设置，停止时只恢复未被其他程序改写的项目。没有将共享 kworker 切换到实时策略。
+
+在仓库根目录安装或更新前，先停止真机运控和串口探针。以下命令仅适用于已核对设备映射的本板。
+
+```bash
+install -Dm755 tools/qr-background-affinity ~/.local/bin/qr-background-affinity
+mkdir -p ~/.config/systemd/user
+install -m644 tools/qr-background-affinity.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now qr-background-affinity.timer
+sudo install -m755 tools/qr-uart-affinity /usr/local/sbin/
+sudo install -m644 tools/qr-uart-affinity.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now qr-uart-affinity.service
+```
+
+核对效果时，依次查看四路中断、非绑定工作队列和用户定时器。
+
+```bash
+for port in 3 4 7 8; do
+    irq=$(cat /sys/class/tty/ttyS$port/irq)
+    cat /proc/irq/$irq/effective_affinity_list
+done
+cat /sys/devices/virtual/workqueue/cpumask
+systemctl --user is-active qr-background-affinity.timer
+```
+
+停用时运行 `sudo systemctl disable --now qr-uart-affinity.service` 和 `systemctl --user disable --now qr-background-affinity.timer`。已限核的用户进程需重启对应应用或重新登录后恢复。新建 VS Code 终端及扩展拉起的子进程可能继承 0–1 掩码。需要全核编译时可在该终端使用 `taskset -c 0-7 colcon build` 并保留原构建选项。`run_real.sh` 自动模式会重新检测大核，显式 `DOG_CPU_AFFINITY` 仍优先。
+
 ## 2026-11-16：站立交接策略超时与处理入口
 
 操作者两次真实站立记录（ROS 日志目录分别始于 `23-39-43`、`23-40-24`）都在
@@ -482,13 +523,21 @@ src/custom_dog_control/scripts/run_dog.sh
 
 运行入口默认设置 `OPENBLAS_NUM_THREADS=1`、`OMP_NUM_THREADS=2`，可用 `DOG_OPENBLAS_NUM_THREADS`、`DOG_OMP_NUM_THREADS` 明确覆盖。历史大核离线测试曾收到 120 份新策略，NMPC 平均 30.89 ms、最大 47.40 ms；1,486 次 WBC 全部有效，P99 2.31 ms、最大 4.84 ms，3 个计算周期超过 4 ms，且未计入电机串口。该记录为 `log/basic-motion-20261102/runtime-final.json`，不代表本轮完整控制周期已达标。
 
+#### 趴下后的再次起身
+
+完成 `LIE_DOWN` 并退到 `PASSIVE` 后，松开再按住 LT+A。起身前检查全部 12 个关节。仅在本轮标定有效、关节与 START 样本相差不超过 0.05 rad、关节速度不超过 0.5 rad/s，且只有一条小腿超过常规下限容差、低于下限不超过 0.012 rad 时，才进入 `STAND_RECOVERY`。其他越界拒绝起身。标定值和常规 0.005 rad 容差不变。
+
+恢复时只给该小腿增益，80 ms 内平滑增加到关节侧 Kp 60、Kd 0.5，目标在下限内侧 0.008 rad，已伸过目标时不再向外推动。无前馈。进入限位内侧至少 0.001 rad 且速度不超过 0.15 rad/s，持续 40 ms 才从最新反馈开始普通起身。松键、手柄数据超过 100 ms 未刷新或未在 350 ms 内满足条件时退回被动。急停、通信、姿态和越界保护仍有效。恢复效果须有支撑地验证，测试程序不自动起身。
+
 #### 250 Hz 并行通信和短时恢复
 
 串口由 SDK 设置波特率并编解码。IOSDK 在独占的非阻塞描述符上使用单调时钟、`ppoll` 和 `FIONREAD`，首包等待预算为 2 ms。只有已标定、全机混合控制、上一轮起始距今不超过 6 ms、连续 25 轮干净反馈，且不在预对位或标定中，才可在本轮尝试恢复。零输出探针单独编译，允许用固定 mode 0 零载荷模拟该恢复窗口。
 
 - 超时点已有完整 16 字节可读时，各端口可独立补读。首读跨过期限且已读满时，检查是否有多余字节。两种情况都不重发。
 - 首次确实零字节、两次查询均无排队数据，且还有至少 300 µs 预算时，全机最多重发一次本拍同一条 17 字节指令。常规补读和重发的单电机时限为 2.6 ms，整轮时限为 3.25 ms，为同串口后续每台电机预留 300 µs。
-- 若一条或多条串口的最后一台电机（小腿）在 `ppoll` 返回可读时已经超期，首读尚未取走任何字节，且两次查询均恰好排队 16 字节，允许一次非阻塞读取。单电机从请求开始到读完不得超过 3.10 ms，读后队列必须为空。仅当整轮所有恢复都属于这一情形时，整轮校验时限为 3.50 ms。此路径不延长等待，不重发。
+- 主机迟醒时，只有 `ppoll` 返回可读、尚未取走任何字节、两次查询都恰好排队 16 字节，才可使用扩展窗口。一次非阻塞读完后队列必须为空，仍须通过帧头、CRC、ID、模式、数值与电机错误检查。
+- 髋或大腿使用扩展窗口时，整轮必须在 4 ms 内完成，给每台剩余电机预留 300 µs。该路后续电机不再尝试恢复。涉及普通补读或重发的混合恢复仍受 3.25 ms 限制。
+- 只有全部异常都是每路最后一台电机（小腿）的完整排队回包，才允许单包 5.5 ms、整轮 6 ms。此窗口不用于等待或补发。任何一路仍然缺少有效反馈时，禁止用旧数据延续运动。
 - 恢复后需重新积累 25 轮正常反馈。时限只决定是否采纳，无法保证线程按时返回。即使恢复成功，IO 加上控制计算也可能超过 250 Hz 的 4 ms 周期。
 - 必须得到本轮完整的有效反馈。短包、残留或超长数据、写入失败、帧头或 CRC 错误、错 ID、错模式、非有限值、电机故障码均不能通过重发放行。协议没有序号，重发后无法区分同一个请求的迟到应答和重发应答。遇到额外回包仍走失步保护。
 - 未恢复的失败立即撤销运动使能，控制器仍会进入故障保护。连续三轮失败时硬件接口返回 ERROR 并停用。不会拿上轮反馈继续控制。物理急停和电机侧看门狗仍必需。
@@ -497,6 +546,8 @@ src/custom_dog_control/scripts/run_dog.sh
 **离线分析和零输出复现**
 
 `tools/build_timing_probe.py` 构建独立探针。先运行其 `--self-test`，确保四个串口空闲。用独立终端执行 `sudo python3 -I tools/capture_uart_events.py --seconds 25 > /tmp/qr-uart.trace`，等文件出现 `# READY` 后启动 20 秒 250 Hz 的 `--phase io` 或 `--phase control` 探针。后者用合成站姿计算，须提前完成模型缓存编译。两个阶段分开记录，禁止与真机控制器或串口监视进程并行。采集器只操作独立 tracefs 实例，记录 UART 中断、线程唤醒与执行、可用时的 `flush_to_ldisc` 排队和执行。需要可读的内核符号及对应 tracepoint。
+
+排查内核线程时，采集命令加 `--tty-workers`，分析结果中的 `tty_worker_dispatch_overlap_us` 只统计可匹配的无绑定工作线程从唤醒到运行与该次排队重叠的时间，空值表示没有匹配证据。
 
 采集结束后用 `python3 tools/analyze_uart_events.py <探针输出目录> /tmp/qr-uart.trace` 核对每条命令和停机包、串口收发计数、内核队列和调度等待。先检查 `trace_loss` 与时间覆盖。IRQ 入口代表主机开始处理中断，无从直接确定物理线上的到达时刻。电机未响应和串口收发硬件丢失仍需总线波形区分。
 

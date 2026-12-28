@@ -20,7 +20,7 @@ import numpy as np
 HEADER = struct.Struct('<8sHHIIIQQQIIII')
 FOOTER = struct.Struct('<8sIIQQQQQQ')
 NAMES = [f'{leg}_{joint}_joint' for leg in ('FR', 'FL', 'RR', 'RL') for joint in ('hip', 'thigh', 'calf')]
-MODES = {0: 'PASSIVE', 1: 'CALIBRATION', 2: 'STAND_UP', 3: 'MPC_STANCE', 4: 'MPC_TROT', 5: 'FAULT', 6: 'LIE_DOWN'}
+MODES = {0: 'PASSIVE', 1: 'CALIBRATION', 2: 'STAND_UP', 3: 'MPC_STANCE', 4: 'MPC_TROT', 5: 'FAULT', 6: 'LIE_DOWN', 7: 'STAND_RECOVERY'}
 COMMAND = np.dtype([(n, '<f8', (12,)) for n in ('position', 'velocity', 'effort', 'kp', 'kd')], align=True)
 FEEDBACK = np.dtype([(n, '<f8', (12,)) for n in ('position', 'velocity', 'effort', 'valid')], align=True)
 MOTOR = np.dtype([(n, '<u8') for n in ('sdk_start_ns', 'sdk_return_ns', 'parsed_ns', 'flags')] +
@@ -139,7 +139,7 @@ def parse_file(path):
             raw = stream.read(64)
             if raw[:8] == b'DGCEND01':
                 f = FOOTER.unpack(raw)
-                if f[1] != 1 or f[2] not in (1, 2, 3): raise ValueError(f'{path}: invalid footer schema/reason')
+                if f[1] != 1 or f[2] not in (1, 2, 3, 4): raise ValueError(f'{path}: invalid footer schema/reason')
                 footer = dict(zip(('magic', 'version', 'reason', 'accepted', 'written', 'dropped_full', 'discarded', 'bytes_written', 'io_errors'), f))
         payload_bytes = before.st_size - 64 - (64 if footer else 0)
         count, partial = divmod(payload_bytes, dtype.itemsize)
@@ -483,7 +483,7 @@ def analyze(trace_dir, csv_dir=None, deadline_ms=4.):
         qs = [q for q in qualities if q['header']['type_id'] == tid]
         footers = [q['footer'] for q in qs if q['footer']]
         cumulative = any(q['header']['flags'] & 4 for q in qs)
-        final_known = not qs or (qs[-1]['footer'] is not None and qs[-1]['footer']['reason'] == 1 and qs[-1]['cleanly_closed'])
+        final_known = not qs or (qs[-1]['footer'] is not None and qs[-1]['footer']['reason'] in (1, 4) and qs[-1]['cleanly_closed'])
         drop[name] = {'final_counters_known': final_known, 'stream_present': bool(qs), 'counter_scope': 'cumulative_recorder' if cumulative else 'per_file',
                       **{k: (max((f[k] for f in footers), default=0) if cumulative else sum(f[k] for f in footers)) for k in ('accepted', 'written', 'dropped_full', 'discarded', 'io_errors')}}
     result = {'schema_version': 1, 'joint_order': NAMES, 'sources': qualities, 'retention': retention, 'writer_counters': drop,

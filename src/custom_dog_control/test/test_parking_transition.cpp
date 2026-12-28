@@ -129,6 +129,67 @@ class ParkingTransitionTest : public ::testing::Test {
     EXPECT_FALSE(controller.require_stand_release_);
   }
 
+  void CheckProneRecovery(JoystickModeRequest interruption, bool stuck, bool stale = false) {
+    CheckReturn(false, false);
+    auto limits = controller.safety_monitor_->limits();
+    const double lower = -162. * kDegreesToRadians;
+    for (unsigned i = 2; i < 12; i += 3) limits.lower_position[i] = lower;
+    controller.safety_monitor_ = std::make_unique<SafetyMonitor>(limits);
+    auto& state = controller.joints_state_;
+    ASSERT_TRUE(controller.CheckStandEntry(now));
+    state.position[8] = lower - .013;
+    EXPECT_FALSE(controller.CheckStandEntry(now));
+    EXPECT_EQ(controller.mode_, OperatingMode::PASSIVE);
+    Apply(JoystickModeRequest::NONE);
+    state.position[8] = -162.519 * kDegreesToRadians;
+    state.position[2] = lower - .009;
+    EXPECT_FALSE(controller.CheckStandEntry(now));  // Multiple joints are never exempt.
+    EXPECT_EQ(controller.mode_, OperatingMode::PASSIVE);
+    Apply(JoystickModeRequest::NONE);
+    state.position[2] = -161.665 * kDegreesToRadians;
+    ASSERT_FALSE(controller.CheckStandEntry(now));
+    ASSERT_EQ(controller.mode_, OperatingMode::STAND_RECOVERY);
+    ASSERT_EQ(controller.recovering_calf_, 8U);
+    for (int i = 0; i < 22; ++i) {
+      Apply(JoystickModeRequest::STANCE);
+      EXPECT_GT(hybrid.kp[8], 0.);
+      EXPECT_LE(hybrid.kp[8], 60.);
+      EXPECT_LE(hybrid.kd[8], .5);
+      EXPECT_GT(hybrid.position[8], lower);
+      EXPECT_LE(hybrid.kp[8] * (hybrid.position[8] - state.position[8]), 1.2);
+      for (unsigned j = 0; j < 12; ++j) {
+        EXPECT_EQ(hybrid.effort[j], 0.);
+        if (j != 8) EXPECT_EQ(hybrid.kp[j] + hybrid.kd[j], 0.);
+      }
+    }
+    if (stale || interruption != JoystickModeRequest::STANCE) {
+      if (stale) {
+        // A held button without another Joy message is not an operator hold.
+        now += .12;
+        WbcOutput wbc;
+        EXPECT_FALSE(controller.ApplyStateMachine(now, dt, joy, policy, true, hybrid, wbc));
+      } else {
+        Apply(interruption);
+      }
+      EXPECT_EQ(controller.mode_, interruption == JoystickModeRequest::ESTOP
+                                    ? OperatingMode::FAULT : OperatingMode::PASSIVE);
+      EXPECT_FALSE(controller.recovering_calf_);
+      return;
+    }
+    if (!stuck) state.position[8] = lower + .003;
+    for (int i = 0; i < 90 && controller.mode_ == OperatingMode::STAND_RECOVERY; ++i) {
+      Apply(JoystickModeRequest::STANCE);
+      if (i < 9) EXPECT_EQ(controller.mode_, OperatingMode::STAND_RECOVERY);
+    }
+    EXPECT_EQ(controller.mode_, stuck ? OperatingMode::PASSIVE : OperatingMode::STAND_UP);
+    EXPECT_FALSE(controller.recovering_calf_);
+    if (stuck) EXPECT_TRUE(controller.require_stand_release_);
+    else {
+      EXPECT_DOUBLE_EQ(controller.stand_start_positions_[8], state.position[8]);
+      EXPECT_GT(hybrid.kp[8], 0.);  // No disable pulse on the handoff sample.
+    }
+  }
+
   void CheckTrotMotorBudget() {
     // Bind controller commands to local memory only, without hardware or physics.
     std::array<double, kJointCount * 5 + 1> data{};
@@ -620,6 +681,21 @@ TEST_F(ParkingTransitionTest, NewDemandCancelsCollection) { CheckParkingSteps(tr
 TEST_F(ParkingTransitionTest, HardBrakeDoesNotWaitForSwings) { CheckParkingFallback(true); }
 TEST_F(ParkingTransitionTest, MissingPhaseOnlyRequestsVerifiedStop) { CheckParkingFallback(false); }
 TEST_F(ParkingTransitionTest, LowStanceDelaysStartAndRevokesPendingRequest) { CheckStanceStart(); }
+TEST_F(ParkingTransitionTest, RecoversOneRelaxedCalfBeforeFullStand) {
+  CheckProneRecovery(JoystickModeRequest::STANCE, false);
+}
+TEST_F(ParkingTransitionTest, StuckCalfDoesNotStartStand) {
+  CheckProneRecovery(JoystickModeRequest::STANCE, true);
+}
+TEST_F(ParkingTransitionTest, RecoveryRequiresHeldStand) {
+  CheckProneRecovery(JoystickModeRequest::NONE, false);
+}
+TEST_F(ParkingTransitionTest, StaleStandCannotCompleteCalfRecovery) {
+  CheckProneRecovery(JoystickModeRequest::STANCE, false, true);
+}
+TEST_F(ParkingTransitionTest, EstopOverridesCalfRecovery) {
+  CheckProneRecovery(JoystickModeRequest::ESTOP, false);
+}
 TEST_F(ParkingTransitionTest, ManualReturnUsesStartSampleThenReleases) { CheckReturn(false, false); }
 TEST_F(ParkingTransitionTest, EmergencyStopOverridesManualReturn) { CheckReturn(true, false); }
 TEST_F(ParkingTransitionTest, StalledReturnFaultsAndRequiresNewCalibration) { CheckReturn(false, true); }

@@ -97,7 +97,8 @@ VelocityCommand NmpcWbcController::SelectVelocityCommand(
   const auto& limits = velocity_command_selector_.last_source_was_joystick()
       ? joystick_limits_ : velocity_limits_;
   selected_velocity_intent_ = ClampVelocity(selected, limits);
-  if (prone_return_.pending() || mode_ == OperatingMode::LIE_DOWN) {
+  if (prone_return_.pending() || mode_ == OperatingMode::LIE_DOWN ||
+      mode_ == OperatingMode::STAND_RECOVERY) {
     // Neither the stick nor /cmd_vel may restart a gait during manual parking.
     selected_velocity_intent_ = {};
   }

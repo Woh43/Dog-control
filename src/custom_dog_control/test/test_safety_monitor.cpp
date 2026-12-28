@@ -84,6 +84,28 @@ TEST(SafetyMonitor, RejectsImuMotorAndLimitFailures) {
   }
 }
 
+TEST(SafetyMonitor, ProneRecoveryIsLimitedToOneCalfLowerBound) {
+  auto input = ValidInput();
+  input.joints.position[8] = -2.009;
+  EXPECT_FALSE(SafetyMonitor(Limits()).Evaluate(input));
+  input.recovering_calf = 8;
+  EXPECT_TRUE(SafetyMonitor(Limits()).Evaluate(input));
+  input.dynamic_mode = true;
+  EXPECT_FALSE(SafetyMonitor(Limits()).Evaluate(input));
+  input.dynamic_mode = false;
+  input.joints.position[8] = -2.013;
+  EXPECT_FALSE(SafetyMonitor(Limits()).Evaluate(input));
+  input.joints.position[8] = 2.009;
+  EXPECT_FALSE(SafetyMonitor(Limits()).Evaluate(input));
+  input.joints.position[8] = -2.009;
+  input.joints.position[2] = -2.009;
+  EXPECT_FALSE(SafetyMonitor(Limits()).Evaluate(input));
+  input.joints.position[8] = input.joints.position[2] = 0.;
+  input.recovering_calf = 7;
+  input.joints.position[7] = -2.009;
+  EXPECT_FALSE(SafetyMonitor(Limits()).Evaluate(input));
+}
+
 TEST(SafetyMonitor, JointLimitToleranceRejectsOnlyMaterialViolations) {
   const auto limits = Limits();
   {
