@@ -7,4 +7,5 @@
 - 本轮硬件检查限于零力矩、零增益通信和 IMU 数据检查，不自动起身或行走；不以构建、离线求解或通信成功代替真机运动验收。
 - README 默认中文并保留英文切换。能力、测试结果和未验证范围须与实际证据一致。
 - 本项目新提交使用 `shichanghuang` 及仓库配置的 GitHub 邮箱署名；不要自动添加 AI 工具的 `Co-Authored-By`。保留第三方代码原作者与许可证信息。
+- Write Git commit messages in English, including merge commit subjects and bodies. Follow the recent `RC2027` style. Start the subject with a capitalized imperative verb, describe the change in one line, and omit the final period. For example, `Improve motor communication recovery and preserve fault traces`. When a body is useful, separate it from the subject with a blank line and briefly explain the rationale or verification.
 - 机器人 URDF/网格可以复用独立来源；这不引入 RL 运行依赖。第三方源码固定来源，生成的 external 工作区、构建产物和大规模日志不提交。
