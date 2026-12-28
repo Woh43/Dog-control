@@ -18,6 +18,7 @@
 #include <pluginlib/class_list_macros.hpp>
 
 #include "custom_dog_control/control/JointCommandUtils.hpp"
+#include "custom_dog_control/diagnostics/SimulationPeak.hpp"
 #include "custom_dog_control/control/SignedMotorPdBudget.hpp"
 
 namespace custom_dog_control {
@@ -285,6 +286,7 @@ class FortressMotorSystem final : public gz_ros2_control::GazeboSimSystemInterfa
       if (command_mode_ == 2.0 && active_timestamp_valid_ && physical.valid[i] > 0.5) {
         ++physics_joint_samples_;
         const double ratio = std::abs(state_.effort[i]) / limits_[i];
+        motion_peak_.Observe(time.nanoseconds() / 1000000, i, ratio);
         over_nominal_samples_ += ratio > 1.0 + 1e-9;
         over_guard_samples_ += ratio > 1.10;
         if (signed_budget_enabled_ && active_budget_.all_feedforward_intervals_feasible) {
@@ -350,6 +352,7 @@ class FortressMotorSystem final : public gz_ros2_control::GazeboSimSystemInterfa
       if (force) force->Data() = {force_command};
       else ecm_->CreateComponent(entities_[i], sim::components::JointForceCmd({force_command}));
     }
+    motion_peak_.Report(time.nanoseconds() / 1000000);
     last_physics_sample_seconds_ = time.seconds();
     if (command_mode_ == 2.0 && time.seconds() - last_stats_seconds_ >= 1.0) {
       ReportStats(time.seconds());
@@ -458,6 +461,7 @@ class FortressMotorSystem final : public gz_ros2_control::GazeboSimSystemInterfa
   std::uint64_t signed_budget_samples_ = 0;
   double pd_prediction_error_abs_sum_ = 0.0, pd_prediction_error_abs_max_ = 0.0;
   std::uint64_t physics_joint_samples_ = 0, over_nominal_samples_ = 0, over_guard_samples_ = 0;
+  SimulationPeak motion_peak_;
   std::size_t peak_joint_ = 0;
   double peak_ratio_ = 0.0, peak_time_ = 0.0, peak_ff_ = 0.0, peak_p_ = 0.0, peak_d_ = 0.0;
   double peak_age_ms_ = 0.0, max_sampled_acceleration_ = 0.0;

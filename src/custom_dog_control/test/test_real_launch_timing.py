@@ -165,6 +165,18 @@ class RealLaunchTimingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.configure()
 
+    def test_run_dog_excludes_simulation_handoff_experiments(self):
+        self.context.launch_configurations['trot_stop_recovery'] = 'true'
+        baseline = self.configure()
+        config = yaml.safe_load((PACKAGE / 'config/controllers.yaml').read_text())
+        params = config['nmpc_wbc_controller']['ros__parameters']
+        params.update(wbc_handoff_preview_s=.020, wbc_handoff_force_rate_weight=.12,
+                      wbc_handoff_torque_weight=2., wbc_handoff_curve_blend=.65)
+        candidate = self.log_dir / 'simulation.yaml'
+        candidate.write_text(yaml.safe_dump(config))
+        self.assertEqual(self.configure(common_file=candidate), baseline)
+        self.assertFalse(any(k.startswith('wbc_handoff_') for k in baseline[1]))
+
     def test_default_inherits_frequency_and_failure_count(self):
         manager, controller = self.configure()
         self.assertEqual(manager['update_rate'], 250)

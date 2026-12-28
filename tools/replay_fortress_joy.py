@@ -161,14 +161,27 @@ def run(node, samples, report, out):
     if node.latest.get("requires_recalibration") != "false":
         raise RuntimeError("simulated calibration gate did not finish")
     node.wait_mode("MPC_STANCE", 20.0, button=0)
-    node.hold("settle_before_replaying_real_joy", 2.8, "MPC_STANCE")
+    # Extend the normal standstill checks instead of creating a short extra
+    # phase which may be too brief to collect three diagnostic messages.
+    def settle(name, minimum, align):
+        duration = minimum
+        if align and node.args.start_sim_s is not None:
+            duration = max(minimum, node.args.start_sim_s - node.seconds())
+        node.hold(name, duration, "MPC_STANCE")
 
-    if report["capture"].get("standing_trot_enable"):
+    enable = report["capture"].get("standing_trot_enable")
+    settle("settle_before_replaying_real_joy", 2.8, not enable)
+    if enable:
         start = node.seconds()
         while node.seconds() - start < .15:
             node.publish(button=2)
             node.spin_checked()
-        node.hold("settle_after_gait_enable", .4, "MPC_STANCE")
+        settle("settle_after_gait_enable", .4, True)
+    if node.args.start_sim_s is not None:
+        # Keep the stance clock running. Do not align on the observed first step,
+        # which would remove real gait-entry latency from the objective.
+        if abs(node.seconds() - node.args.start_sim_s) > 0.016:
+            raise RuntimeError("missed simulation input phase")
     base = node.seconds()
     times = [(frame[0] - samples[0][0]) * 1e-9 for frame in samples]
     report["replay_start_sim_s"] = base
@@ -257,8 +270,11 @@ def main():
     parser.add_argument("--quiet", action="store_true",
                         help="Replay only the initial centered-stick window and hold it")
     parser.add_argument("--final-hold", type=float, default=3.0)
+    parser.add_argument("--start-sim-s", type=float)
     add_motion_safety_arguments(parser)
     args = parser.parse_args()
+    if args.start_sim_s is not None and not 0. < args.start_sim_s < 120.:
+        parser.error("invalid simulation input time")
     domain = int(os.environ["ROS_DOMAIN_ID"])
     if not 80 <= domain <= 120 or os.environ.get("ROS_LOCALHOST_ONLY") != "1":
         parser.error("the runner requires an explicit isolated ROS domain 80–120 and localhost-only DDS")

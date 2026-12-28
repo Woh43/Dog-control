@@ -30,6 +30,26 @@ class PhoneTelemetryTest(unittest.TestCase):
         self.now = 0.
         self.t = Telemetry(clock=lambda: self.now)
 
+    def test_control_target_and_trot_ack_share_one_ble_packet(self):
+        from phone_diagnostics import STATUS
+        for n, (hardware, target, enabled, flags) in enumerate((
+                ('gazebo', 'sim', 'false', 0x1000),
+                ('custom_dog_rs485', 'real', 'true', 0x6000),
+                ('other', None, 'true', 0)), start=1):
+            values = [NS(key='mode', value='MPC_STANCE'), NS(key='trot_enabled', value=enabled)]
+            msg = NS(header=header(n), status=[NS(name=STATUS, hardware_id=hardware, values=values)])
+            self.t.on_diagnostics(msg)
+            diag = self.t.snapshot()['diag']
+            self.assertEqual(diag.get('target'), target)
+            if target:
+                self.assertEqual(diag['trot_enabled'], enabled == 'true')
+            packet = self.t.ble()
+            self.assertEqual(len(packet), 20)
+            self.assertEqual(packet[0], 0xb4 if target else 0xb3)
+            self.assertEqual(int.from_bytes(packet[18:], 'little'), flags)
+        self.now = MAX_AGE_S
+        self.assertNotIn('diag', self.t.snapshot())
+
     def test_receiver_uses_only_latest_feedback(self):
         try:
             from rclpy.qos import ReliabilityPolicy, DurabilityPolicy

@@ -54,6 +54,8 @@ class WeightedWbc : public WbcBase {
   // preserves the original objective, including its matrix layout.
   void setSupportTorqueContinuity(const std::array<bool, 12>& support_joints,
                                   const std::array<double, 12>& previous_ff, double weight);
+  // World XYZ per contact. Zero disables the objective, including on history reset.
+  void setContactForceRate(const std::array<double, 12>& previous, double weight);
   void resetSolverState();
   // WbcBase's method is non-virtual. Also observe its protected history flag
   // at update entry so calls made through WbcBase invalidate reuse as well.
@@ -84,6 +86,8 @@ class WeightedWbc : public WbcBase {
   std::array<bool, 12> continuity_joints_{};
   std::array<double, 12> previous_ff_{};
   double continuity_weight_ = 0.;
+  std::array<double, 12> previous_force_{};
+  double force_rate_weight_ = 0.;
   // qpOASES retains shallow references to H/A and may regularise H in-place.
   // Never overwrite the current solver's matrices while building its successor.
   std::array<QpBuffers, 2> qpBuffers_;

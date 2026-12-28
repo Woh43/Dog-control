@@ -91,6 +91,33 @@ TEST_F(ModelCacheTest, TaskAndReferenceChangesIsolateGeneratedLibraries) {
   EXPECT_NE(Directory(), changed_task);
 }
 
+TEST_F(ModelCacheTest, OnlyTuningReusesRuntimeCostChanges) {
+  const auto key = [&] {
+    return ModelCacheDirectory(cache_.string(), urdf_.string(), task_.string(),
+                               reference_.string(), true);
+  };
+  const std::string fixed = "\nmodel_settings\n{\n  mass 15\n}\n";
+  Write(task_, fixed + "Q\n{\n  (0,0) 100\n  (2,2) 42\n}\nR\n{\n  scaling 1e-3\n}\n"
+                       "weight\n{\n  baseAccel 1 ; keep\n}\nswingLegTask\n{\n  kd 45\n}\n");
+  const auto exact = Directory();
+  const auto tuning = key();
+  EXPECT_NE(exact, tuning);
+  const std::string modified =
+      "Q\n{\n  (0,0) 42.8\n  (2,2) 42\n}\nR\n{\n  scaling 0.0011\n}\n"
+      "weight\n{\n  baseAccel 1.2 ; keep\n}\nswingLegTask\n{\n  kd 35\n}\n";
+  Write(task_, fixed + modified);
+  EXPECT_EQ(key(), tuning);
+  EXPECT_NE(Directory(), exact);
+  Write(task_, fixed + modified + "other\n{\n  kd 35\n}\n");
+  EXPECT_NE(key(), tuning);
+  Write(task_, fixed + modified.substr(0, modified.find("(2,2)")) + "(2,2) 43" +
+                   modified.substr(modified.find("(2,2)") + 8));
+  EXPECT_NE(key(), tuning);
+  Write(task_, fixed + modified);
+  Write(urdf_, "changed mass");
+  EXPECT_NE(key(), tuning);
+}
+
 TEST_F(ModelCacheTest, FileBoundariesArePartOfTheFingerprint) {
   Write(task_, "ab");
   Write(reference_, "c");

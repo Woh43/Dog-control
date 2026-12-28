@@ -46,6 +46,7 @@ f09dfb312ebfb244f3573d712e55867c5c50b05a3a0dff0c171736232215a9a4  third_party/le
 # Local flat-plane / absolute swing-reference extensions (not claimed upstream-identical).
 6d513bd89889458b41ec7d1c9ffcb33780d0655df4da73eb250f17ac9d509c50  third_party/legged_control/legged_interface/include/legged_interface/SwingReferenceSettings.h
 43b651d6ab941533fd28396f5f90c8e79b34d5cc5a1f52ed827cb032bce1fb35  third_party/legged_control/legged_interface/src/SwingReferenceSettings.cpp
+# Local handoff option adds an XYZ support-force difference cost to H/g on each solve and retry.
 # WeightedWbc adds optional support normal force and same-diagonal support FF tracking, and soft parking-probe tracking.
-7d31e634595417e1503b8cde8f7540b8b7900dd2e3784e810ba9cbc815b333c6  third_party/legged_wbc/include/legged_wbc/WeightedWbc.h
-d5aa823d9482728cbe153525013e28a03dabf0c502f437792ebccf083a9feac6  third_party/legged_wbc/src/WeightedWbc.cpp
+930380ca6aaad0af587bfee5465170a78938397870b2a95f5a79453e5fb52ccf  third_party/legged_wbc/include/legged_wbc/WeightedWbc.h
+fe86a24ee3560367487fe47dd0ae08e5ca9b77f845a7349714f060b8a3c1510d  third_party/legged_wbc/src/WeightedWbc.cpp

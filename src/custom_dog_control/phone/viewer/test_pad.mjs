@@ -42,6 +42,10 @@ try {
                     state.setUint8(8, window.battery ?? 255);
                     new Uint8Array(state.buffer,9).set(window.diag);
                 }
+                if(window.targetFlags){
+                    state.setUint8(0,0xb4);
+                    state.setUint16(18,window.targetFlags,true);
+                }
                 return state;
             },
         };
@@ -176,8 +180,35 @@ try {
     await page.evaluate(() => { window.stall=true; });
     await page.waitForFunction(() => document.querySelector('#state').textContent==='未连接');
     assert(await page.isDisabled('[data-action="3"]'));
+    // Controller metadata travels with the diagnostics. Transport ACKs alone
+    // must never enable the sticks on an identified controller.
+    await page.evaluate(()=>{window.stall=false; window.targetFlags=0x1000; window.packets=[]});
+    await connect();
+    await page.waitForFunction(()=>document.querySelector('#target').textContent.includes('仿真'));
+    assert.match(await page.textContent('#bleDelay'),/^\d+ ms$/);
+    assert.equal(await page.textContent('#lanDelay'),'—');
+    await page.click('[data-action="3"]');
+    await page.waitForFunction(()=>packets.filter(p=>p[2]===3).length===2);
+    assert.equal(await page.locator('.deck.enabled').count(),0);
+    await page.waitForFunction(()=>packets.at(-1)[2]===6);
+    assert(await page.evaluate(()=>packets.filter(p=>p[2]===6).every(p=>p.slice(3).every(v=>!v))));
+    await page.evaluate(()=>{window.targetFlags=0x5000});
+    await page.waitForSelector('.deck.enabled');
+    await page.evaluate(()=>{window.targetFlags=0x1000});
+    await page.waitForFunction(()=>!document.querySelector('.deck.enabled'));
+    await page.evaluate(()=>{window.targetFlags=0x2000});
+    await page.waitForFunction(()=>document.querySelector('#state').textContent==='未连接');
+    await connect();
+    await page.waitForFunction(()=>document.querySelector('#target').textContent.includes('真机'));
+    await page.evaluate(()=>{window.packets=[]});
+    await hold(3,100);
+    assert(await page.evaluate(()=>packets.every(p=>p[2]===0)));
+    await hold(3,800);
+    await page.waitForFunction(()=>packets.filter(p=>p[2]===3).length===2);
+    await page.waitForFunction(()=>document.querySelector('#lock').disabled);
+    assert.equal(await page.locator('.deck.enabled').count(),0);
     assert.deepEqual(errors, []);
-    console.log('PASS full and partial travel, reconnect, static model, logs, live and latched masks, B1/B2/B3 BLE, calibration, hold/cancel, simultaneous sticks, release, stop, switch and timeout');
+    console.log('PASS full and partial travel, reconnect, static model, logs, live and latched masks, B1/B2/B3/B4 BLE, sim tap, controller confirmation, calibration, hold/cancel, simultaneous sticks, release, stop, switch and timeout');
 } finally {
     await browser.close();
 }

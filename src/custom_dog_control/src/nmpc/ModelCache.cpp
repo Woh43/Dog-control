@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iterator>
+#include <regex>
 #include <sstream>
 #include <stdexcept>
 
@@ -68,17 +69,46 @@ std::string ReadInput(const std::string& path, const std::string& role) {
   return contents;
 }
 
+// Only accept the literal task.info layout emitted by tools/tuning. Q/R are
+// loaded into the quadratic tracking cost and WBC runs after model setup.
+// Keep the field names, comments, whitespace and all other settings verbatim.
+std::string TuningFingerprint(std::string task) {
+  const auto mask = [&task](const std::string& block, const std::string& keys) {
+    const auto header = "\n" + block + "\n{\n";
+    const auto pos = task.find(header);
+    if (pos == std::string::npos) return;
+    const auto start = pos + header.size() - 1;
+    const auto end = task.find_first_of("{}", start);
+    if (end == std::string::npos || task[end] != '}') return;
+    const std::regex value("(\\n[ \\t]+(?:" + keys +
+                           ")[ \\t]+)[0-9.eE+-]+(?=[ \\t;\\n])");
+    const auto contents = task.substr(start, end - start);
+    task.replace(start, contents.size(), std::regex_replace(contents, value, "$1@"));
+  };
+  mask("Q", R"(\(0,0\)|\(1,1\)|\(8,8\)|\(10,10\)|\(11,11\))");
+  mask("R", "scaling");
+  mask("swingLegTask", "kp|kd");
+  mask("weight", "baseAccel");
+  return task;
+}
+
 }  // namespace
 
 std::string ModelCacheDirectory(const std::string& cache_base,
                                 const std::string& urdf_file,
                                 const std::string& task_file,
-                                const std::string& reference_file) {
+                                const std::string& reference_file,
+                                bool tuning) {
   boost::uuids::detail::sha1 hash;
   HashPart(hash, "schema", kCacheSchema);
   HashPart(hash, "native-code", NativeCodeTag());
   HashPart(hash, "urdf", ReadInput(urdf_file, "URDF"));
-  HashPart(hash, "task", ReadInput(task_file, "task"));
+  const auto task = ReadInput(task_file, "task");
+  if (tuning) {
+    HashPart(hash, "simulation-tuning-v1", TuningFingerprint(task));
+  } else {
+    HashPart(hash, "task", task);
+  }
   HashPart(hash, "reference", ReadInput(reference_file, "reference"));
   boost::uuids::detail::sha1::digest_type digest;
   hash.get_digest(digest);

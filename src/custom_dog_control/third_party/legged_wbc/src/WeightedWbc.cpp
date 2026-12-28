@@ -148,6 +148,17 @@ vector_t WeightedWbc::update(const vector_t& stateDesired, const vector_t& input
   const auto buildCost = [&]() {
     buffers.h.noalias() = weightedTask.a_.transpose() * weightedTask.a_;
     buffers.g.noalias() = -weightedTask.a_.transpose() * weightedTask.b_;
+    // Quadratic soft rate penalty, assembled again on cold retry. Swing forces
+    // stay hard-zero. No extra decision variables, bounds or filtering of tau.
+    if (force_rate_weight_ > 0.) {
+      for (std::size_t i = 0; i < previous_force_.size(); ++i) {
+        if (!contactFlag_[i / 3]) continue;
+        const auto column = info_.generalizedCoordinatesNum + i;
+        const double cost = force_rate_weight_ * force_rate_weight_;
+        buffers.h(column, column) += cost;
+        buffers.g(column) -= cost * previous_force_[i];
+      }
+    }
   };
   buildCost();
   next = Clock::now();
@@ -273,6 +284,16 @@ void WeightedWbc::setContactNormalForceWeight(scalar_t weight) {
     throw std::invalid_argument("wbc_contact_normal_force_weight must be -1 or finite and nonnegative");
   }
   normalForceWeight_ = weight;
+}
+
+void WeightedWbc::setContactForceRate(const std::array<double, 12>& previous, double weight) {
+  if (!std::isfinite(weight) || weight < 0. || weight > 1. ||
+      (weight > 0. && (info_.numThreeDofContacts != 4 ||
+       !std::all_of(previous.begin(), previous.end(), [](double v) { return std::isfinite(v); })))) {
+    throw std::invalid_argument("Invalid contact force rate objective");
+  }
+  previous_force_ = previous;
+  force_rate_weight_ = weight;
 }
 
 void WeightedWbc::setSupportTorqueContinuity(const std::array<bool, 12>& support_joints,

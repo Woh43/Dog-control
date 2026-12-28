@@ -1,0 +1,4 @@
+# Ubuntu 22.04 + ROS 2 Humble with system site packages (PyYAML, scipy, ROS).
+numpy==1.24.4
+mujoco==3.3.7
+cma==4.4.0

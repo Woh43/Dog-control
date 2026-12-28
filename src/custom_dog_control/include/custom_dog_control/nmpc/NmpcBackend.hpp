@@ -55,6 +55,10 @@ struct NmpcBackendConfig {
   double max_hip_angle_rad = 0.20;
   double joint_limit_margin_rad = 0.03;
   bool use_joint_acceleration_decision = false;
+  double handoff_preview_s = 0.0;
+  double handoff_force_rate_weight = 0.0;
+  double handoff_torque_weight = 0.0;
+  double handoff_curve_blend = 0.0;
   double support_torque_continuity_weight = 0.0;
   double contact_normal_force_weight = -1.0;  // Inherit the task file's force weight.
   bool swing_calf_brake = false;

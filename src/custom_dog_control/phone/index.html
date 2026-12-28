@@ -30,13 +30,13 @@
    <div class="title"><b id="logTitle">控制日志</b><span id="logStatus"></span>
     <button id="logClose" aria-label="关闭日志"><svg><use href="#close"/></svg></button>
    </div>
-   <div id="logTiming" hidden>指令往返 P95 <b></b></div>
+   <div id="logTiming" hidden>链路往返 P95 <b></b></div>
    <ol id="logList"></ol>
    <p id="logEmpty">暂无故障或警告</p>
   </section>
   <div class="transport" role="group" aria-label="控制链路">
-   <button data-transport="ble" aria-pressed="true"><svg><use href="#ble"/></svg>蓝牙</button>
-   <button data-transport="lan" aria-pressed="false"><svg><use href="#wifi"/></svg>局域网</button>
+   <button data-transport="ble" aria-pressed="true"><svg><use href="#ble"/></svg>BLE<span class="latency" id="bleDelay" title="蓝牙写入确认">—</span></button>
+   <button data-transport="lan" aria-pressed="false"><svg><use href="#wifi"/></svg>LAN<span class="latency" id="lanDelay" title="局域网往返">—</span></button>
   </div>
   <div class="tools">
    <button id="calibrate" class="action" data-action="1" aria-label="长按 1 秒标定" disabled>标定</button>
@@ -66,6 +66,7 @@
     </div>
     <span id="jointAlert" role="status" hidden></span>
    </div>
+   <span id="target"></span>
    <div class="meters" aria-label="机身估计速度">
     <div><strong id="vx">—</strong><label>vx <small>m/s</small></label></div>
     <div><strong id="vy">—</strong><label>vy <small>m/s</small></label></div>

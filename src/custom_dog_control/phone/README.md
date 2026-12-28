@@ -2,7 +2,7 @@
 
 [中文](#准备) | [English](#english)
 
-左杆控制平移，右杆控制转向。中央展示原始 URDF 的静态站姿和实时机身估计速度，左上角显示控制模式。底部的 Stance、Trot、Passive 对应实体手柄 LT+A、LT+X、LT+B。右上角可长按标定，急停键独立保留。
+左杆控制平移，右杆控制转向。中央展示原始 URDF 的静态站姿和实时机身估计速度，左上角显示控制模式。底部的 Stance、Trot、Passive 对应实体手柄 LT+A、LT+X、LT+B。右上角可请求标定，急停键独立保留。
 
 ## 准备
 
@@ -98,6 +98,10 @@ export ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=45
 ros2 run custom_dog_control phone_gamepad.py --publish --transport lan --lan-host 192.168.1.23
 ```
 
+页面显示 **仿真 · 点按** 时，标定、Stance、Trot、Passive 单击生效。**真机 · 长按** 使用下表的确认时间。软件急停始终立即发送。控制对象来自控制器诊断，识别后若发生变化或反馈失效则断开重连。请更新手机页面及手机桥，勿混用两个项目的蓝牙服务、密钥或页面。
+
+识别到控制器后，Trot 仅在 MPC_STANCE 或 MPC_TROT 可请求。收到 `trot_enabled=true` 后才解锁摇杆，等待时发送零速度，超过 1.2 s 未确认则重新锁定。撤销使能或报错也会锁定。已使能但未推杆时，控制器仍可显示站立。旧版无控制对象信息和监视模式继续使用长按与本地使能，无法确认控制器状态。
+
 | 操作 | 效果 |
 | --- | --- |
 | 连接后保持回中约 0.5 s | 解锁模式按钮，摇杆仍锁住 |
@@ -125,7 +129,7 @@ ros2 run custom_dog_control phone_gamepad.py --publish --transport lan --lan-hos
 - 中间显示[按原始 URDF 和网格离线渲染的站姿图](viewer/README.md)。页面不读取关节角、不下载 STL，手机无需 WebGL。图像始终固定，不能用来判断机器人的姿态或触地状况。
 - 若整机电池管理系统在 `/battery_state` 发布 [sensor_msgs/msg/BatteryState](https://github.com/ros2/common_interfaces/blob/humble/sensor_msgs/msg/BatteryState.msg)，且 `present=true`、`percentage` 在 0 到 1 之间，左下角显示电池图标与电量百分比。0% 有效。电量缺失、无效或 5 s 内未更新时，左下角留空。
 - Orange Pi 的板载供电和时钟电池不能提供整机剩余电量。请确认该话题的发布者对应机器人动力电池。录包已包含可选的 `/battery_state` 话题。桥不会根据供电电压估算百分比，也不读取手机电量。可在板端用 `ros2 topic info /battery_state -v` 和 `ros2 topic echo /battery_state --once` 核对。
-- 局域网约 12 Hz 回传 JSON。蓝牙在指令写入应答后读取 20 字节反馈，最快约 5 Hz。速度量化步长为 0.001。B3 帧包含故障和警告，第 9 字节为 0–100 的电量或 255（未知）。仍可读旧版 B2 电量和 B1 速度帧。读取失败或过慢时本次会话停止轮询，指令看门狗继续生效。
+- 局域网约 12 Hz 回传 JSON。蓝牙在指令写入应答后读取 20 字节反馈，最快约 5 Hz。速度量化步长为 0.001。B4 沿用 B3 的 20 字节布局，最近警告掩码低 12 位标识关节，第 12～13 位表示控制对象（1 仿真、2 真机），第 14 位表示 Trot 使能。B3 帧包含故障和警告，第 9 字节为 0–100 的电量或 255（未知）。仍可读旧版 B2 电量和 B1 速度帧。读取失败或过慢时本次会话停止轮询，指令看门狗继续生效。
 
 ## 真机入口和失联行为
 
@@ -134,7 +138,8 @@ ros2 run custom_dog_control phone_gamepad.py --publish --transport lan --lan-hos
 - 两种链路共用一个控制权。切换链路会断开旧会话，需重新连接、回中、长按 Trot。先停稳再切换。连接成功本身不会标定、起身或恢复上次运动。
 - 摇杆数值发生变化时尽快发出，连续变化的普通指令在局域网至少相隔 20 ms，蓝牙至少相隔 25 ms。无变化时心跳和模式按键重复的目标间隔仍为 50 ms。一次只等一个应答，在等待期间只保留最新摇杆值。松杆和软件急停优先发送，已经开始的蓝牙操作仍须等其结束。
 - 局域网发送缓冲已有积压时丢弃当次遥测，下次读取最新值。蓝牙按写入和上次读取耗时估算剩余时间，摇杆连续变化或通信变慢时会推迟回读。此时速度和日志可能暂时停止更新。
-- Logs 中的「指令往返 P95」取当前会话最近最多 40 次已完成的指令应答，忽略首次配对，打开窗口时每约 0.5 s 刷新。局域网计到桥端应答返回，蓝牙计到 GATT 写入确认。此数值不包含发送前等待、主控首次消费或机械响应，也不计未完成和超时的请求。打开 Logs 会锁定已启用的摇杆，停稳后再查看。
+- LAN / BLE 按钮显示最近 250 ms 内的最慢确认，包含当前仍在等待的写入。达到 100 ms 显示红色，低于 100 ms 显示绿色，缺数据为横线。不会额外发探测包，也不改超时阈值。
+- Logs 中的「链路往返 P95」取当前会话最近最多 40 次已完成的指令应答，忽略首次配对，打开窗口时每约 0.5 s 刷新。局域网计到桥端应答返回，蓝牙计到 GATT 写入确认。此数值不包含发送前等待、主控首次消费或机械响应，也不计未完成和超时的请求。打开 Logs 会锁定已启用的摇杆，停稳后再查看。
 - 失焦、切后台、写失败或长时间无应答时锁定。接收端按单调时钟检查 180 ms 无新帧超时，约 10 ms 检查一次，发现断连或超时后只发一次中位，随后停止发布。控制器另有 200 ms Joy 新鲜度检查。这些时间是输入失效判定时间，机身实际停稳还需要制动及步态交接。
 - 机器人端使用 [BlueZ GATT](https://bluez.readthedocs.io/en/latest/gatt-api/) 加密读写，校验 [BlueZ 连接和配对身份](https://bluez.readthedocs.io/en/latest/device-api/)、帧长度、轴范围、序号和动作顺序。新会话只允许从序号 0 的中位开始，正常运动必须再收到 X。已授权手机的软件急停优先。专用 ROS 话题用于隔离控制路径，不能阻挡同域恶意发布者，须隔离 ROS 网络。
 - 机器人在运动时若通信中断，必须观察实际制动结果，不能依赖手机重新连接来紧急制动。低电量或后台限频会使控制中断。避免同时运行两份桥。
@@ -155,6 +160,8 @@ ros2 run custom_dog_control phone_gamepad.py --publish --transport lan --lan-hos
 已用桌面浏览器在本机 HTTPS/WSS 回环连接到独立 Fortress 仿真，验证起身、前进、松杆停车、倒车、断开和重连锁定。蓝牙检查使用模拟 GATT 和私有 D-Bus。尚未验证实体 iPhone、实际无线网络、板载并发负载或真机运动。
 
 ## English
+
+Identified simulations use single taps. Hardware keeps hold-to-confirm. The current bridge reports the controller target and Trot enable bit via LAN or BLE B4. The sticks stay centered until confirmation. The link badge shows the slowest acknowledgment over 250 ms including outstanding writes. Unknown legacy peers retain the long-press local controls.
 
 The top-left Logs button shows up to 12 recent Chinese alerts, timestamped on receipt. Opening it locks enabled sticks after release. Hold Trot again to resume. The first fault remains pinned while latched. Red overlays mark current communication failures. With Logs open, the label 故障时 identifies the original fault location after recovery. Stale telemetry clears overlays. This display can miss short events.
 

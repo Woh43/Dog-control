@@ -78,7 +78,7 @@ header { position:relative; font-size:clamp(13px,1.6vw,16px) }
 .transport {
   border-radius:100px; background:#e8e8e8; padding:3px; gap:1px;
   position:absolute; left:50%; transform:translateX(-50%);
-  height:var(--control); width:clamp(176px,23.4vw,238px);
+  height:var(--control); width:clamp(225px,28vw,282px);
 }
 .transport button { height:100%; flex:1; color:var(--medium); font-weight:500 }
 .transport button[aria-pressed="true"] {
@@ -86,6 +86,13 @@ header { position:relative; font-size:clamp(13px,1.6vw,16px) }
   box-shadow:0 1px 4px #00000014,0 2px 7px #00000005;
 }
 .transport svg { width:1.28em; height:1.28em }
+.latency {
+  display:inline-block; min-width:4.8em; padding:.28em .32em; border-radius:20px;
+  font-size:11px; font-weight:600; line-height:1.1;
+  font-variant-numeric:tabular-nums; letter-spacing:-.02em; color:var(--medium);
+}
+.latency[data-quality="ok"] { color:#07603d; background:#d6f4e2 }
+.latency[data-quality="slow"] { color:#a51d22; background:#ffe3e1 }
 .tools { gap:.62em }
 .tools button { height:var(--control) }
 #link,#estop { padding-inline:1.16em; background:var(--ink); color:white; font-weight:580 }
@@ -102,7 +109,7 @@ header { position:relative; font-size:clamp(13px,1.6vw,16px) }
   min-height:0; padding:clamp(2px,1.5vh,24px) 0 clamp(4px,2.1vh,28px);
 }
 .center,.stick { display:grid; grid-template-rows:minmax(0,1fr) auto; min-height:0; min-width:0; text-align:center }
-.center { grid-area:center }
+.center { grid-area:center; grid-template-rows:minmax(0,1fr) auto auto }
 .stick { grid-template-rows:minmax(0,1fr) }
 .left { grid-area:left }
 .right { grid-area:right }
@@ -205,7 +212,9 @@ form button { height:44px; background:var(--ink); color:white; width:100% }
   :root { --side:3.9vw }
   .tools { gap:4px }
   #estop,#link { padding-inline:.9em }
-  .transport { width:156px }
+  .transport { width:205px }
+  .transport svg { display:none }
+  .transport button { gap:3px }
   .actions { width:59% }
 }
 @media(max-width:680px),(orientation:portrait) and (max-width:760px) {
@@ -215,7 +224,7 @@ form button { height:44px; background:var(--ink); color:white; width:100% }
 @media(orientation:landscape) and (min-width:541px) and (max-width:650px) {
   #logPanel { font-size:12px; padding-inline:10px }
   #logPanel .title { font-size:13px; gap:5px }
-  .transport { width:138px; left:46% }
+  .transport { width:178px; left:46% }
   .tools { gap:3px }
   #estop,#link,#calibrate { padding-inline:.7em }
   .transport button { gap:2px }
@@ -268,3 +277,6 @@ form button { height:44px; background:var(--ink); color:white; width:100% }
   .tools { gap:2px }
   #estop,#link,#calibrate { padding-inline:.7em }
 }
+
+#target { font-size:11px; color:var(--medium); font-weight:500; line-height:1.1 }
+#target:empty { display:none }

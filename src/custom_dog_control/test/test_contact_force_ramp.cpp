@@ -1319,3 +1319,74 @@ TEST(ParkingReplay, LateralRecoveryUsesDwellAndHysteresis) {
   recovery.ObserveCenter(false, 0., .32, 0., .004, -.02);
   EXPECT_FALSE(sample(-.02, 1));
 }
+
+#include "custom_dog_control/control/Handoff.hpp"
+
+namespace custom_dog_control {
+TEST(Handoff, OnlyOppositeDiagonalsAcrossPlannedOverlap) {
+  for (unsigned next : {6u, 9u}) {
+    Handoff phase;
+    const auto old = 15u-next;
+    EXPECT_FALSE(phase.update(15, next, true));
+    EXPECT_FALSE(phase.update(old, 15, false));
+    EXPECT_FALSE(phase.update(15, old, true));
+    EXPECT_FALSE(phase.update(old, 15, false));
+    EXPECT_TRUE(phase.update(15, next, true));
+    EXPECT_TRUE(phase.update(15, next, true));
+    EXPECT_TRUE(phase.update(next, 15, false));
+    EXPECT_FALSE(phase.update(next, 15, false));
+    EXPECT_FALSE(phase.update(15, 15, false));
+    EXPECT_FALSE(phase.update(15, old, true));
+  }
+}
+
+TEST(Handoff, PreviewOnlyDuringEstablishedDiagonalAndBeforeStance) {
+  Handoff phase;
+  EXPECT_EQ(phase.preview(6, 15, .008, .020), 0.);
+  phase.update(6, 15, false);
+  EXPECT_EQ(phase.preview(6, 15, .008, 0.), 0.);
+  EXPECT_EQ(phase.preview(6, 15, .021, .020), 0.);
+  EXPECT_NEAR(phase.preview(6, 15, .015, .020), .5, 1e-9);
+  EXPECT_EQ(phase.preview(6, 15, .008, .020), 1.);
+  EXPECT_EQ(phase.preview(6, 9, .008, .020), 0.);
+  EXPECT_EQ(phase.preview(9, 15, .008, .020), 0.);
+  EXPECT_EQ(phase.preview(6, 15, NAN, .020), 0.);
+}
+
+TEST(Handoff, SmoothLoadTransferRespectsFrictionAndIndividualCaps) {
+  for (unsigned next : {6u, 9u}) {
+    const auto incoming = ContactFlags(next);
+    double previous = 0.;
+    for (int tick = 0; tick <= 50; ++tick) {
+      ContactForces f{};
+      std::array<double,4> caps{};
+      for (int i = 0; i < 4; ++i) {
+        caps[i] = std::min(150., (incoming[i] ? tick : 50-tick)*3.75);
+        f[3*i+2] = std::min(caps[i], 75.);
+        f[3*i] = 0.5*f[3*i+2];
+        f[3*i+1] = -f[3*i];
+      }
+      const auto original = f;
+      ShapeHandoff(f, caps, next, tick/50., 0., .5);
+      EXPECT_EQ(f, original);
+      ShapeHandoff(f, caps, next, tick/50., 1., .5);
+      double before = 0., after = 0., share = 0.;
+      for (int i = 0; i < 4; ++i) {
+        const double z = f[3*i+2];
+        before += original[3*i+2];
+        after += z;
+        if (incoming[i]) share += z;
+        EXPECT_GE(z, 0.);
+        EXPECT_LE(z, caps[i]);
+        EXPECT_LE(std::abs(f[3*i]), .5*z);
+        EXPECT_LE(std::abs(f[3*i+1]), .5*z);
+      }
+      EXPECT_NEAR(after, before, 1e-8);
+      EXPECT_GE(share/after, previous-1e-10);
+      previous = share/after;
+      if (tick == 25) EXPECT_NEAR(previous, .5, 1e-10);
+    }
+    EXPECT_NEAR(previous, 1., 1e-10);
+  }
+}
+}  // namespace custom_dog_control

@@ -213,6 +213,31 @@ TEST_F(WbcSolverReuse, NormalWeightChangesOnlySupportZAndPreservesProbeAndCap) {
   EXPECT_LT((cold.update(state, input, measured, 6, .004) - baseline).norm(), 1e-5);
 }
 
+TEST_F(WbcSolverReuse, ForceRateIsSoftRespectsSupportCapsAndCanBeCleared) {
+  SetForces(6);
+  auto bounds = ocs2::vector_t::Constant(4, std::numeric_limits<double>::infinity()).eval();
+  bounds(1) = input(5)*.75;
+  cold.setContactNormalForceUpperBounds(bounds);
+  const auto baseline = cold.update(state, input, measured, 6, .004);
+  ASSERT_TRUE(cold.lastSolverSucceeded());
+  const auto constraints = cold.last_a;
+  std::array<double,12> previous{};
+  previous[5] = 150.;
+  previous[2] = 150.;  // FR is in swing and must remain unloaded.
+  cold.setContactForceRate(previous, .4);
+  const auto result = cold.update(state, input, measured, 6, .004);
+  ASSERT_TRUE(cold.lastSolverSucceeded());
+  const auto offset = robot.info.generalizedCoordinatesNum;
+  EXPECT_LE(result(offset+5), bounds(1)+1e-6);
+  EXPECT_NEAR(result(offset+2), 0., 1e-6);
+  EXPECT_LT(result.segment(offset,12).squaredNorm()-300.*result(offset+5),
+            baseline.segment(offset,12).squaredNorm()-300.*baseline(offset+5));
+  EXPECT_EQ((cold.last_a - constraints).norm(), 0.);
+  EXPECT_THROW(cold.setContactForceRate(previous, -1.), std::invalid_argument);
+  cold.setContactForceRate(previous, 0.);
+  EXPECT_LT((cold.update(state, input, measured, 6, .004)-baseline).norm(), 1e-5);
+}
+
 TEST_F(WbcSolverReuse, SupportTorqueContinuityChangesOnlySelectedSoftRows) {
   SetForces(6);
   std::array<bool, 12> support{};

@@ -10,7 +10,7 @@ const names=["","标定","起身 / 停车","行走使能","趴下 / 复位","软
 const durations=[0,1000,700,700,1200];
 const pads=[$("#move"),$("#turn")];
 const touches=new Map(), axes=[0,0,0];
-let link=null, armed=false, pending=null, hold=null;
+let link=null, armed=false, waiting=null, pending=null, hold=null;
 
 // No credentials or arming state survive a disconnect.
 const transports=all("[data-transport]");
@@ -33,10 +33,15 @@ function render(){
   $("#link").classList.toggle("online",!!link);
   $("#link span").textContent=live?"断开":link?"取消":"连接";
   $("#estop").disabled=!live;
-  $("#lock").disabled=!armed && pending?.action!==3 && hold?.action!==3;
+  $("#lock").disabled=!armed && !waiting && pending?.action!==3 && hold?.action!==3;
   $("#lock span").textContent=$("#lock").disabled?"已锁定":"锁定";
   $(".deck").classList.toggle("enabled",armed);
-  for(const button of actions) button.disabled=!ready || !!pending || (!!hold && hold.button!==button);
+  for(const button of actions) {
+    const action=Number(button.dataset.action);
+    button.disabled=!ready || !!pending || !!waiting || (!!hold && hold.button!==button) ||
+      (action===3 && !!link?.target && !link.canTrot);
+    button.setAttribute("aria-label",(link?.target==="sim"?"点按":"长按")+names[action]);
+  }
   for(const button of transports){
     button.setAttribute("aria-pressed",String(button.dataset.transport===transport));
     button.disabled=pending?.action===5;
@@ -177,7 +182,7 @@ function toggleLogs(open){
 $("#logs").onclick=()=>{
   if(!$("#logPanel").hidden){toggleLogs(false);return}
   if(hold || pending || touches.size){message("请先松开摇杆和按钮。");return}
-  if(armed) lock();
+  if(armed || waiting) lock();
   toggleLogs(true);
 };
 $("#logClose").onclick=()=>toggleLogs(false);
@@ -192,6 +197,32 @@ function feedback(data={}){
     label("#"+key,Number.isFinite(n)?(Math.abs(n)<.005?0:n).toFixed(2):"—");
   }
   const mode=modes.includes(data.mode)?data.mode:null;
+  const target=data.diag?.target;
+  const s=link;
+  if(s && (target==="real" || target==="sim")){
+    if(s.target && s.target!==target){closeLink("控制对象已改变，请重新连接。");return}
+    s.target=target;
+  }
+  if(s?.target){
+    if(target!==s.target && pending?.action!==5){
+      closeLink("无法确认控制对象，已断开，请重新连接。");
+      return;
+    }
+    const confirmed=target===s.target && !data.diag?.fault && ["MPC_STANCE","MPC_TROT"].includes(mode);
+    s.canTrot=confirmed;
+    if(pending?.action!==5){
+      if((armed || waiting || pending?.action===3 || hold?.action===3) &&
+         (!confirmed || (armed && !data.diag?.trot_enabled))){
+        lock();
+        message("行走反馈不可用或已撤销使能，摇杆已锁。",true);
+      }else if(waiting && confirmed && data.diag.trot_enabled===true){
+        clearTimeout(waiting);waiting=null;armed=true;
+        message("控制器已确认行走使能，松手回中。");
+      }
+    }
+    render();
+  }
+  label("#target",target==="sim"?"仿真 · 点按":target==="real"?"真机 · 长按":"");
   label("#mode",mode ? modeNames[modes.indexOf(mode)] : (link?.live?"暂无遥测":""));
   if($("#mode").dataset.mode!==(mode||"")) $("#mode").dataset.mode=mode || "";
   $("#mode").classList.toggle("live",!!mode);
@@ -205,14 +236,17 @@ function feedback(data={}){
   if(arguments.length) stale=setTimeout(()=>feedback(),650);
 }
 function decodeBLE(buf){
-  if(buf.byteLength!==20 || ![0xb1,0xb2,0xb3].includes(buf.getUint8(0))) throw Error("Invalid feedback");
+  if(buf.byteLength!==20 || ![0xb1,0xb2,0xb3,0xb4].includes(buf.getUint8(0))) throw Error("Invalid feedback");
   const speed=i=>buf.getInt16(i,true)===-32768?null:buf.getInt16(i,true)/1000;
   // Legacy 0xB1 carried joint angles. Only 0xB2 defines a battery field.
   const version=buf.getUint8(0);
-  const diag=version===0xb3?{
+  const flags=buf.getUint16(18,true);
+  const diag=version>=0xb3?{
     fault:buf.getUint8(9),fault_mask:buf.getUint16(10,true),fault_error:buf.getUint8(12),
     warning:buf.getUint8(13),motor_mask:buf.getUint16(14,true),motor_error:buf.getUint8(16),
-    recent_warning:buf.getUint8(17),recent_mask:buf.getUint16(18,true)
+    recent_warning:buf.getUint8(17),recent_mask:flags&0xfff,
+    target:version===0xb4?[null,"sim","real"][(flags>>12)&3]:null,
+    trot_enabled:version===0xb4 && !!(flags&0x4000)
   }:null;
   return {mode:modes[buf.getUint8(1)],vx:speed(2),vy:speed(4),wz:speed(6),diag,
           battery_pct:version===0xb1?null:buf.getUint8(8)};
@@ -231,6 +265,7 @@ function cancelHold(){
 function reset(){
   cancelHold();
   pending=null;
+  clearTimeout(waiting);waiting=null;
   armed=false;
   for(const pad of pads) center(pad);
   // A finger already touching a stick must lift before it can control it again.
@@ -244,6 +279,8 @@ function closeLink(reason,warn=true){
   reset();
   touches.clear();
   if(old){
+    clearInterval(old.delayTimer);
+    for(const badge of all(".latency")){badge.textContent="—";delete badge.dataset.quality}
     clearTimeout(old.timer);
     clearTimeout(old.watchdog);
     clearTimeout(old.setupTimeout);
@@ -279,6 +316,17 @@ function showTiming(s){
   label("#logTiming b",sorted[Math.ceil(sorted.length*.95)-1].toFixed(1)+" ms");
   s.timingDue=performance.now()+500;
 }
+// Use the existing acknowledgements only. A pending write also counts.
+function refreshDelay(s){
+  if(link!==s) return;
+  const now=performance.now();
+  s.samples=s.samples.filter(([at])=>now-at<=250);
+  const ms=Math.ceil(Math.max(s.writing?now-s.sentAt:0,...s.samples.map(x=>x[1])));
+  const node=$(s.socket?"#lanDelay":"#bleDelay");
+  node.textContent=ms?ms+" ms":"—";
+  if(ms) node.dataset.quality=ms>=100?"slow":"ok";
+  else delete node.dataset.quality;
+}
 function schedule(s){
   if(link!==s || s.busy) return;
   const now=performance.now();
@@ -305,13 +353,16 @@ async function send(s){
   s.wallAt=Date.now();
   // Stop locally even if a write promise never settles.
   if(s.live) watch(s);
-  const op=pending;
-  const action=op?.action ?? (armed?6:0);
+  const centerFirst=pending?.centerFirst?pending:null;
+  const op=centerFirst?null:pending;
+  // DRIVE with zero axes keeps the bridge armed while the controller confirms.
+  const action=op?.action ?? (armed || waiting?6:0);
   if(action!==6) s.nextMotion=s.sentAt+PERIOD;
   else if(s.changed || s.urgent) s.nextMotion=s.sentAt+(s.socket?LAN_DRIVE_MS:BLE_DRIVE_MS);
   s.urgent=s.changed=false;
   const packet=new Uint8Array([0xa1,s.seq,action,0,0,0,0]);
-  if(action===6) packet.set(axes,3);
+  if(action===6 && armed) packet.set(axes,3);
+  s.writing=true;
   s.seq=(s.seq+1)&255;
   try{
     if(s.socket){
@@ -326,14 +377,18 @@ async function send(s){
     return;
   }
   if(expired(s)) return;
+  s.writing=false;
+  if(centerFirst && centerFirst===pending){centerFirst.centerFirst=false;s.urgent=true}
   const writeMs=performance.now()-s.sentAt;
   if(s.live){
+    s.samples.push([performance.now(),writeMs]);
     s.rtts[s.rttIndex++%40]=writeMs;
     if(!$("#logPanel").hidden && performance.now()>=s.timingDue) showTiming(s);
   }
   if(!s.live){
     clearTimeout(s.setupTimeout);
     s.live=true;
+    s.delayTimer=setInterval(()=>refreshDelay(s),50);
     s.neutralAt=s.sentAt=performance.now();
     s.wallAt=Date.now();
     watch(s);
@@ -346,8 +401,15 @@ async function send(s){
   }
   if(op && pending===op && ++op.count >= (action===3?2:3)){
     pending=null;
-    armed=action===3;
-    message(armed?"摇杆已启用，松手回中。":names[action]+"指令已发送，请目视确认。",action===5);
+    armed=action===3 && !s.target;
+    if(action===3 && s.target){
+      waiting=setTimeout(()=>{
+        if(link!==s || !waiting) return;
+        lock();message("未收到行走使能确认，摇杆已锁。",true);
+      },1200);
+      s.nextRead=0;
+      message("等待控制器确认行走使能。");
+    }else message(armed?"摇杆已启用，松手回中。":names[action]+"指令已发送，请目视确认。",action===5);
     render();
   }
   // GATT cannot cancel a read. Only start it with estimated spare time;
@@ -388,7 +450,7 @@ function showPairing(){
 function begin(){
   reset();
   link={live:false,ready:false,busy:false,seq:0,nextRead:performance.now()+800,
-        readMs:PERIOD,nextMotion:0,rtts:[],rttIndex:0,timingDue:0};
+        readMs:PERIOD,nextMotion:0,samples:[],rtts:[],rttIndex:0,timingDue:0};
   render();
   return link;
 }
@@ -484,11 +546,16 @@ function estop(){
   urge();
 }
 function startHold(button,id){
-  if(!link?.ready || pending || hold || button.disabled) return;
+  if(!link?.ready || pending || waiting || hold || button.disabled) return;
   const action=Number(button.dataset.action);
   if(touches.size || axes.some(x=>x!==0)){message("请先松开两个摇杆。",true);return}
   const s=link;
   reset();
+  if(s.target==="sim"){
+    // A centered packet separates mode requests even on consecutive taps.
+    pending={action,count:0,centerFirst:true};
+    render();urge();return;
+  }
   const h={button,id,action};
   hold=h;
   button.style.setProperty("--hold",durations[action]+"ms");
@@ -554,10 +621,13 @@ for(const pad of pads){
 }
 for(const button of actions){
   button.addEventListener("pointerdown",e=>{
-    if(e.button!==0) return;
+    if(e.button!==0 || link?.target==="sim") return;
     e.preventDefault();
     button.setPointerCapture(e.pointerId);
     startHold(button,e.pointerId);
+  });
+  button.addEventListener("click",()=>{
+    if(link?.target==="sim" && !document.hidden && !expired(link)) startHold(button,null);
   });
   button.addEventListener("pointermove",e=>{
     if(hold?.id!==e.pointerId) return;
@@ -592,7 +662,7 @@ if(window.ResizeObserver){
   for(const pad of pads) observer.observe(pad.parentElement);
 }
 window.addEventListener("resize",fit);
-window.addEventListener("orientationchange",()=>{if(link?.ready && (armed || hold || pending?.action===3)) lock()});
+window.addEventListener("orientationchange",()=>{if(link?.ready && (armed || waiting || hold || pending?.action===3)) lock()});
 fit();
 render();
 feedback();

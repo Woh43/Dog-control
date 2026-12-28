@@ -125,6 +125,10 @@ controller_interface::CallbackReturn NmpcWbcController::on_init() {
     auto_declare<double>("wbc_calf_stiffness", -1.0);
     auto_declare<double>("wbc_joint_damping", 3.0);
     auto_declare<bool>("wbc_use_joint_acceleration_decision", false);
+    auto_declare<double>("wbc_handoff_preview_s", 0.0);
+    auto_declare<double>("wbc_handoff_force_rate_weight", 0.0);
+    auto_declare<double>("wbc_handoff_torque_weight", 0.0);
+    auto_declare<double>("wbc_handoff_curve_blend", 0.0);
     auto_declare<double>("wbc_support_torque_continuity_weight", 0.0);
     auto_declare<double>("wbc_contact_normal_force_weight", -1.0);
     auto_declare<bool>("wbc_swing_calf_brake", false);
@@ -491,6 +495,13 @@ controller_interface::CallbackReturn NmpcWbcController::on_configure(
     stance_fore_aft_hold_enabled_ = node->get_parameter("wbc_stance_fore_aft_hold").as_bool();
     backend_config.use_joint_acceleration_decision =
         node->get_parameter("wbc_use_joint_acceleration_decision").as_bool();
+    backend_config.handoff_preview_s = node->get_parameter("wbc_handoff_preview_s").as_double();
+    backend_config.handoff_force_rate_weight =
+        node->get_parameter("wbc_handoff_force_rate_weight").as_double();
+    backend_config.handoff_torque_weight =
+        node->get_parameter("wbc_handoff_torque_weight").as_double();
+    backend_config.handoff_curve_blend =
+        node->get_parameter("wbc_handoff_curve_blend").as_double();
     backend_config.support_torque_continuity_weight =
         node->get_parameter("wbc_support_torque_continuity_weight").as_double();
     backend_config.contact_normal_force_weight =

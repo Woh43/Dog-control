@@ -6,6 +6,8 @@ ROS 2 Humble 四足机器人模型式运控工作区，维护状态估计、OCS2
 
 当前开发及合并目标是 **`RC2027` / `origin/RC2027`**。精准落足和对应 `qr_*` 包已移除；RL 训练、策略和部署属于独立的 `himloco_custom_dog`。下文的 11 月 15 日仿真展示与 11 月 16 日延迟对照均使用当时的步态配置。
 
+[离线闭环调参和录包分析](docs/closed-loop-tuning.md)使用同一套 C++ 控制器，在 Gazebo 和 MuJoCo 中比较参数。实验结果不会自动写入真机配置。
+
 ## 当前配置
 
 配置以 [controllers.yaml](src/custom_dog_control/config/controllers.yaml)、[task.info](src/custom_dog_control/config/nmpc/task.info) 和对应 launch 为准。

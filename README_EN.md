@@ -6,6 +6,8 @@ A ROS 2 Humble workspace for model-based quadruped locomotion: state estimation,
 
 Development and integration target **`RC2027` / `origin/RC2027`**. Precision foothold control and its `qr_*` packages have been removed. RL training, policies, and deployment belong to the separate `himloco_custom_dog` repository. The November 15 simulation showcase and November 16 delay comparison used earlier gait settings.
 
+[Offline tuning and bag analysis](docs/closed-loop-tuning.md#english) compare the same C++ controller in Gazebo and MuJoCo. Experiments never write back to hardware defaults.
+
 ## Current configuration
 
 The sources of truth are [controllers.yaml](src/custom_dog_control/config/controllers.yaml), [task.info](src/custom_dog_control/config/nmpc/task.info), and their launch files.

@@ -6,6 +6,7 @@
 #include "custom_dog_control/diagnostics/CycleTrace.hpp"
 #include "custom_dog_control/diagnostics/WbcReplayRecord.hpp"
 #include "custom_dog_control/control/TrotLoadTransfer.hpp"
+#include "custom_dog_control/control/Handoff.hpp"
 #include "custom_dog_control/control/TrotFeedforwardTransition.hpp"
 #include "custom_dog_control/control/RealtimeScheduling.hpp"
 #include <pinocchio/algorithm/kinematics.hpp>
@@ -27,6 +28,9 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <future>
+#include <cstdio>
+#include <filesystem>
+#include <sys/file.h>
 #include <iostream>
 #include <limits>
 #include <mutex>
@@ -106,23 +110,35 @@ class ModelCachedLeggedInterface final : public legged::LeggedInterface {
         std::make_unique<TouchdownCost>(getPinocchioInterface(), getReferenceManagerPtr(), targets, weight));
   }
 
+  void SetupModel(const NmpcBackendConfig& config, bool tuning) {
+    // Serialize only AD setup per fingerprint, not simulator launch or solving.
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> lock(nullptr, &std::fclose);
+    if (tuning) {
+      const auto& directory = modelSettings_.modelFolderCppAd;
+      std::filesystem::create_directories(directory);
+      lock.reset(std::fopen((directory + ".lock").c_str(), "ae"));
+      if (!lock || ::flock(::fileno(lock.get()), LOCK_EX) != 0) {
+        throw std::runtime_error("cannot lock simulation tuning model cache");
+      }
+    }
+    setupOptimalControlProblem(config.task_file, config.urdf_file, config.reference_file, false);
+  }
+
   ModelCachedLeggedInterface(const std::string& task_file,
                             const std::string& urdf_file,
                             const std::string& reference_file,
-                            bool use_friction_cone_cost)
+                            bool use_friction_cone_cost, bool tuning)
 #ifdef CUSTOM_DOG_TIMING_PROBE
       : legged::LeggedInterface(task_file, urdf_file, reference_file, !use_friction_cone_cost,
                                timing_probe::backend_options.shared_foot_kinematics) {
 #else
       : legged::LeggedInterface(task_file, urdf_file, reference_file, !use_friction_cone_cost) {
 #endif
-    // Override only the cache root. The fingerprint still hashes the unchanged
-    // URDF/task/reference bytes and native ABI/compiler tag.
     const char* cache_override = std::getenv("CUSTOM_DOG_CPPAD_CACHE_DIR");
     const std::string cache_base =
         cache_override && *cache_override ? cache_override : modelSettings_.modelFolderCppAd;
     modelSettings_.modelFolderCppAd = ModelCacheDirectory(
-        cache_base, urdf_file, task_file, reference_file);
+        cache_base, urdf_file, task_file, reference_file, tuning);
     std::cerr << "[custom_dog_control] CppAD cache: "
               << modelSettings_.modelFolderCppAd << std::endl;
     std::cerr << "[custom_dog_control] Preparing NMPC/WBC model libraries. "
@@ -250,6 +266,14 @@ class NmpcBackend::Impl {
           config.max_nominal_height_correction_mps2 > 5.0) {
         throw std::invalid_argument("invalid WBC reference or PD-reservation configuration");
       }
+      if (!(config.handoff_preview_s >= 0. && config.handoff_preview_s <= 0.04 &&
+            config.handoff_force_rate_weight >= 0. && config.handoff_force_rate_weight <= 1. &&
+            config.handoff_torque_weight >= 0. && config.handoff_torque_weight <= 10. &&
+            config.handoff_curve_blend >= 0. && config.handoff_curve_blend <= 1.)) {
+        throw std::invalid_argument("Invalid WBC handoff weight or curve blend");
+      }
+      handoff_enabled = config.handoff_force_rate_weight > 0. || config.handoff_torque_weight > 0. ||
+          config.handoff_curve_blend > 0.;
       if (!std::isfinite(config.support_torque_continuity_weight) || config.support_torque_continuity_weight < 0.0 ||
           config.support_torque_continuity_weight > legged::WeightedWbc::maxSupportTorqueContinuityWeight) {
         throw std::invalid_argument("wbc_support_torque_continuity_weight must be in [0, 10]");
@@ -283,10 +307,11 @@ class NmpcBackend::Impl {
         }
       }
       const auto model_prepare_start = std::chrono::steady_clock::now();
+      const auto* reuse = std::getenv("CUSTOM_DOG_TUNING_CACHE");
+      const bool tuning = config.use_sim_time && reuse && std::string(reuse) == "1";
       interface = std::make_unique<ModelCachedLeggedInterface>(
-          config.task_file, config.urdf_file, config.reference_file, config.use_friction_cone_cost);
-      interface->setupOptimalControlProblem(
-          config.task_file, config.urdf_file, config.reference_file, false);
+          config.task_file, config.urdf_file, config.reference_file, config.use_friction_cone_cost, tuning);
+      interface->SetupModel(config, tuning);
       std::cerr << "[custom_dog_control] CppAD models ready (loaded or compiled) in "
                 << std::chrono::duration<double>(
                        std::chrono::steady_clock::now() - model_prepare_start).count()
@@ -341,6 +366,9 @@ class NmpcBackend::Impl {
       replay_sequence = 0;
       const char* replay_setting = std::getenv("CUSTOM_DOG_WBC_REPLAY");
       if (replay_setting && std::string(replay_setting) == "1") {
+        if (handoff_enabled) {
+          throw std::invalid_argument("WBC replay v3 cannot represent handoff objectives; use cycle traces");
+        }
         replay_writer = diagnostics::CycleTrace<diagnostics::WbcReplayRecord>::CreateFromEnvironment(
             "wbc_replay.bin", 3);
       }
@@ -1369,6 +1397,13 @@ class NmpcBackend::Impl {
           && !stop_contact.active && !stop_balancing_forces && !planted && previous_wbc_reference_valid
           && config.limit_trot_contact_reference && config.trot_double_support_s > 0.
           && config.contact_force_ramp_s > 0. && config.max_contact_force_feedback_az_mps2 > 0.;
+      Handoff phase = previous_wbc_reference_valid ? previous_phase : Handoff{};
+      const bool phase_allowed = handoff_enabled && !stop_contact.active && !stop_balancing_forces &&
+          !planted && !config.host_total_torque_command && wbc_mode == policy.mode &&
+          config.trot_double_support_s > 0. && config.limit_trot_contact_reference;
+      const double preview = phase_allowed ? phase.preview(wbc_mode, policy.next_contact_mode,
+          policy.time_to_contact_change_s, config.handoff_preview_s) : 0.;
+      const bool handoff = phase_allowed && phase.update(wbc_mode, policy.next_contact_mode, overlap);
       StanceFeet transfer_feet{};
       ContactForces pre_transfer{};
       std::optional<std::size_t> probe_leg;
@@ -1434,6 +1469,11 @@ class NmpcBackend::Impl {
           }
           output.transfer_compute_us = std::chrono::duration<double, std::micro>(
               std::chrono::steady_clock::now()-begin).count();
+        }
+        if (handoff && overlap) {
+          ShapeHandoff(target, force_bounds, policy.next_contact_mode,
+                       1. - policy.time_to_contact_change_s / config.trot_double_support_s,
+                       config.handoff_curve_blend, wbc->frictionCoefficient());
         }
         bool hold_feasible_force = false;
         if (parked && measured_rbd_state.segment<2>(1).cwiseAbs().maxCoeff() <= .30 &&
@@ -1547,7 +1587,10 @@ class NmpcBackend::Impl {
       wbc->setContactNormalForceUpperBounds(Eigen::Map<const ocs2::vector_t>(
           force_bounds.data(), force_bounds.size()));
       wbc->setStopProbeLeg(probe_leg);
-      const bool continuity_enabled = config.support_torque_continuity_weight > 0.0 || replay_writer != nullptr;
+      const double rate_scale = std::min(1.0, 0.004 / period_seconds);
+      const double force_rate = (handoff ? 1. : preview) * config.handoff_force_rate_weight * rate_scale;
+      if (handoff_enabled) wbc->setContactForceRate(previous_qp_force, force_rate);
+      const bool continuity_enabled = handoff_enabled || config.support_torque_continuity_weight > 0.0 || replay_writer != nullptr;
       std::array<bool, kJointCount> support_joints{};
       bool established_diagonal = false;
       bool has_previous_support = false;
@@ -1561,12 +1604,19 @@ class NmpcBackend::Impl {
         }
         has_previous_support = established_diagonal && previous_wbc_reference_valid && previous_established_mode == wbc_mode;
         if (has_previous_support) {
-          continuity_weight = config.support_torque_continuity_weight * std::min(1.0, 0.004 / period_seconds);
+          // Never reduce the existing same-diagonal penalty in preview.
+          continuity_weight = std::max(config.support_torque_continuity_weight,
+                                       preview * config.handoff_torque_weight) * rate_scale;
+        } else if (handoff) {
+          // Current support only, including the first loaded tick. Never
+          // penalize a released leg for departing from its stance torque.
+          continuity_weight = config.handoff_torque_weight * rate_scale;
         }
         wbc->setSupportTorqueContinuity(support_joints, previous_model_ff, continuity_weight);
       }
 #ifdef CUSTOM_DOG_TIMING_PROBE
       if (wbc_reference) {
+        if (handoff_enabled) wbc_reference->setContactForceRate(previous_qp_force, force_rate);
         wbc_reference->setContactMotionWeights(motion_weights);
         wbc_reference->setStopLandingReferences(landing_kinematics);
         wbc_reference->setStanceHeightReference(vertical_reference, extra_height_acceleration, trial);
@@ -1757,6 +1807,10 @@ class NmpcBackend::Impl {
       diagonal_transition.Apply(direct_trot ? wbc_mode : kStanceMode, period_seconds,
                                 config.trot_feedforward_transition_s, measured_joints,
                                 effort_limits, output.command);
+      if (handoff_enabled) {
+        previous_phase = phase_allowed && !stop_balancing_forces ? phase : Handoff{};
+        std::copy_n(solution.data() + force_offset, previous_qp_force.size(), previous_qp_force.begin());
+      }
       previous_wbc_reference_valid = true;
       if (continuity_enabled) {
         previous_established_mode = established_diagonal ? wbc_mode : 0;
@@ -1821,6 +1875,9 @@ class NmpcBackend::Impl {
   std::array<StanceJointReference, kJointCount> previous_wbc_reference{};
   std::array<SwingCalfBrake, kLegCount> swing_calf_brakes{};
   bool previous_wbc_reference_valid = false;
+  bool handoff_enabled{};
+  Handoff previous_phase{};
+  ContactForces previous_qp_force{};
   std::size_t previous_established_mode{};
   std::array<double, kJointCount> previous_model_ff{};
   bool blend_planted_reference = false;

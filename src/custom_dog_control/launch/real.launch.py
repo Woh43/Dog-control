@@ -131,7 +131,8 @@ def _gamepad_nodes(context):
     )]
 
 
-def _configure_controllers(context, common_file, real_file, canonical_urdf):
+def merged_controller_config(context, common_file, real_file, canonical_urdf):
+    """Resolve the Run Dog parameters without creating nodes or touching hardware."""
     config = yaml.safe_load(Path(common_file).read_text())
     overrides = yaml.safe_load(Path(real_file).read_text())
     for node_name, node in overrides.items():
@@ -206,6 +207,21 @@ def _configure_controllers(context, common_file, real_file, canonical_urdf):
         if not task.is_file():
             raise ValueError(f'NMPC task is not a regular file: {task}')
         parameters['task_file'] = str(task)
+    return config, (previous_hz, previous_failures)
+
+
+def _configure_controllers(context, common_file, real_file, canonical_urdf):
+    config, (previous_hz, previous_failures) = merged_controller_config(
+        context, common_file, real_file, canonical_urdf)
+    parameters = config['nmpc_wbc_controller']['ros__parameters']
+    # Keep the 93c59ae hardware profile even when the common simulation
+    # configuration contains an experimental overlap objective.
+    for key in ('wbc_handoff_preview_s', 'wbc_handoff_force_rate_weight',
+                'wbc_handoff_torque_weight', 'wbc_handoff_curve_blend'):
+        parameters.pop(key, None)
+    manager = config['controller_manager']['ros__parameters']
+    mpc_hz = float(parameters['mpc_frequency_hz'])
+    phone = parameters['phone_gamepad']
     runtime = Path(tempfile.mkdtemp(prefix='custom_dog_real_'))
     atexit.register(shutil.rmtree, runtime, ignore_errors=True)
     path = runtime / 'controllers.yaml'

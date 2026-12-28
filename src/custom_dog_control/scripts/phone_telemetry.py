@@ -9,7 +9,7 @@ import struct
 import threading
 import time
 
-from phone_diagnostics import decode_diagnostics
+from phone_diagnostics import STATUS, decode_diagnostics
 
 
 MODES = ('PASSIVE', 'CALIBRATION', 'STAND_UP', 'MPC_STANCE', 'MPC_TROT', 'FAULT', 'LIE_DOWN')
@@ -80,6 +80,11 @@ class Telemetry:
     def on_diagnostics(self, msg):
         diag = decode_diagnostics(msg)
         if diag is not None:
+            status = next(s for s in msg.status if s.name == STATUS)
+            target = {'gazebo': 'sim', 'custom_dog_rs485': 'real'}.get(getattr(status, 'hardware_id', ''))
+            enabled = [v.value for v in status.values if v.key == 'trot_enabled']
+            if target and len(enabled) == 1 and enabled[0] in ('true', 'false'):
+                diag.update(target=target, trot_enabled=enabled[0] == 'true')
             self._store('diag', diag, _stamp_ns(msg.header))
 
     def on_odom(self, msg):
@@ -128,11 +133,15 @@ class Telemetry:
         if 'diag' in data:
             # B3 uses the 11 spare bytes. 255 means no battery telemetry.
             d = data['diag']
-            return struct.pack('<BB3hBBHBBHBBH', 0xB3, mode, *speed,
+            # B4 keeps all 12 joint bits. Upper bits of recent_mask encode
+            # the target and the controller's Trot enable acknowledgement.
+            target = {'sim': 1, 'real': 2}.get(d.get('target'), 0)
+            flags = (target << 12) | (int(d.get('trot_enabled', False)) << 14)
+            return struct.pack('<BB3hBBHBBHBBH', 0xB4 if target else 0xB3, mode, *speed,
                                charge if charge is not None else 255,
                                d['fault'], d['fault_mask'], d['fault_error'],
                                d['warning'], d['motor_mask'], d['motor_error'],
-                               d.get('recent_warning', 0), d.get('recent_mask', 0))
+                               d.get('recent_warning', 0), d.get('recent_mask', 0) | flags)
         # B1 retains the old unavailable suffix. B2 uses byte 8 for 0..100%.
         version, percent = (0xB1, 0x80) if charge is None else (0xB2, charge)
         return struct.pack('<BB3hB', version, mode, *speed, percent) + b'\x80' * 11
