@@ -11,6 +11,7 @@ import numpy as np
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -61,6 +62,58 @@ class RealLaunchTimingTest(unittest.TestCase):
         return (config['controller_manager']['ros__parameters'],
                 config['nmpc_wbc_controller']['ros__parameters'])
 
+    def test_desktop_prefers_xbox_then_hotspot_without_starting_ros(self):
+        scripts = self.log_dir / 'src/custom_dog_control/scripts'
+        scripts.mkdir(parents=True)
+        for name in ('gamepad_devices.py', 'run_dog.sh'):
+            shutil.copy(PACKAGE / 'scripts' / name, scripts)
+        # Keep both launch and preflight offline. The temporary tree contains
+        # no motor watcher, and the stand-in launcher only prints its arguments.
+        launcher = scripts / 'run_real.sh'
+        launcher.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')
+        launcher.chmod(0o700)
+        (scripts / 'phone_lan.py').write_text('import sys\nprint("checked", *sys.argv[1:])\n')
+        (scripts / 'evdev.py').write_text("""
+import os
+class ecodes:
+    EV_ABS, EV_KEY, ABS_X, ABS_Y, ABS_RX, ABS_RY = 3, 1, 0, 1, 3, 4
+    BTN_A, BTN_B, BTN_X, BTN_Y, BTN_START = 304, 305, 307, 308, 315
+def list_devices():
+    return ['mouse', 'other'] + (['event6'] if os.getenv('TEST_XBOX') else [])
+class InputDevice:
+    def __init__(self, path):
+        self.path = path
+        self.name = 'Generic X-Box pad' if path != 'other' else 'Generic Controller'
+    def capabilities(self, absinfo):
+        return {} if self.path == 'mouse' else {3:[0,1,3,4],1:[304,305,307,308,315]}
+    def close(self): pass
+""")
+        def desktop(xbox, *args):
+            import os
+            return subprocess.check_output(
+                ['bash', str(scripts / 'run_dog.sh'), *args],
+                env=dict(os.environ, TEST_XBOX='1' if xbox else ''), text=True).splitlines()
+        physical = desktop(True)
+        self.assertIn('joy_source:=event', physical)
+        self.assertIn('joy_event_path:=event6', physical)
+        self.assertNotIn('joy_source:=phone', physical)
+        phone = desktop(False)
+        self.assertIn('checked 192.168.78.1 8443', phone)
+        self.assertIn('joy_source:=phone', phone)
+        self.assertIn('phone_transport:=lan', phone)
+        self.assertNotIn('joy_source:=event', phone)
+        for args in (physical, phone):
+            self.assertIn('startup_alignment_enabled:=true', args)
+        self.assertNotIn('joy_source:=event', desktop(True, 'joy_source:=phone'))
+        self.assertNotIn('joy_source:=phone', desktop(False, 'joy_source:=event'))
+        self.assertNotIn('joy_source:=phone', desktop(False, 'joy_event_path:=manual'))
+        self.assertNotIn('joy_source:=phone', desktop(False, '--show-args'))
+
+    def test_phone_alignment_is_opt_in_outside_desktop(self):
+        self.context.launch_configurations['joy_source'] = 'phone'
+        self.configure()
+        self.assertEqual(self.context.launch_configurations['real_startup_alignment_enabled'], 'false')
+
     def test_real_gamepad_sources_are_exclusive(self):
         cfg = self.context.launch_configurations
         cfg.update(start_joy='true', startup_alignment_enabled='true')
@@ -80,7 +133,7 @@ class RealLaunchTimingTest(unittest.TestCase):
         cfg['joy_source'] = 'phone'
         self.assertEqual(self.configure(), (manager, dict(event, phone_gamepad=True,
                                                          legacy_joy_layout=True, joy_timeout_s=.20)))
-        self.assertEqual(cfg['real_startup_alignment_enabled'], 'false')
+        self.assertEqual(cfg['real_startup_alignment_enabled'], 'true')
         self.assertIn('/phone_joy', self.message)
         with patch.object(REAL, 'Node') as node:
             self.assertEqual(REAL._gamepad_nodes(self.context), [node.return_value])
@@ -101,7 +154,7 @@ class RealLaunchTimingTest(unittest.TestCase):
                 _, controller = self.configure()
                 self.assertTrue(controller['phone_gamepad'])
                 self.assertEqual(controller['joy_timeout_s'], .20)
-                self.assertEqual(cfg['real_startup_alignment_enabled'], 'false')
+                self.assertEqual(cfg['real_startup_alignment_enabled'], 'true')
                 self.assertEqual(REAL._gamepad_nodes(self.context), [node.return_value])
                 node.assert_called_once_with(
                     package='custom_dog_control', executable='phone_gamepad.py', output='both',

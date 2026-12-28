@@ -10,7 +10,7 @@
 
 namespace custom_dog_control {
 
-// One explicit return to the first calibrated sample of this START epoch.
+// One explicit return based on the first calibrated sample of this START epoch.
 // No motor permission is implied by a stored target or by a pending request.
 class ProneReturn {
  public:
@@ -25,7 +25,14 @@ class ProneReturn {
           sample.position[i] < limits.lower_position[i] ||
           sample.position[i] > limits.upper_position[i]) return;
     }
+    // Keep the original START sample for the out-of-range restart check.
+    // Only the commanded endpoint reserves room above the lower stop.
     target_ = sample.position;
+    for (std::size_t i = 0; i < kJointCount; ++i) {
+      const double reserve = i % kJointsPerLeg == 2 ? kCalfLowerReserveRad : kLowerReserveRad;
+      endpoint_[i] = std::clamp(limits.lower_position[i] + reserve,
+                                sample.position[i], limits.upper_position[i]);
+    }
   }
   bool hasTarget() const { return target_.has_value(); }
   bool NearTarget(const JointSample& sample) const {
@@ -82,9 +89,12 @@ class ProneReturn {
     for (std::size_t i = 0; i < kJointCount; ++i) {
       if (!(measured.valid[i] >= .5) || !std::isfinite(measured.position[i]) ||
           !std::isfinite(measured.velocity[i])) return Result::Blocked;
-      reference[i] = start_[i] + phase * ((*target_)[i] - start_[i]);
+      reference[i] = start_[i] + phase * (endpoint_[i] - start_[i]);
       blocked |= std::abs(reference[i] - measured.position[i]) > .25;
-      settled &= std::abs((*target_)[i] - measured.position[i]) <= .075 &&
+      // A loaded calf can settle slightly farther from its reserved endpoint.
+      // This tolerance applies only to the dwell before unloading.
+      const double tolerance = i % kJointsPerLeg == 2 ? .09 : .075;
+      settled &= std::abs(endpoint_[i] - measured.position[i]) <= tolerance &&
                  std::abs(measured.velocity[i]) <= .35;
     }
     blocked_s_ = blocked ? blocked_s_ + step : 0.;
@@ -110,9 +120,11 @@ class ProneReturn {
     return x * x * x * (10. + x * (-15. + 6. * x));
   }
 
+  static constexpr double kLowerReserveRad = .12;
+  static constexpr double kCalfLowerReserveRad = .15;
   std::optional<Positions> target_;
   std::optional<double> requested_at_;
-  Positions start_{};
+  Positions start_{}, endpoint_{};
   HybridJointCommand previous_{};
   double quiet_s_ = 0., elapsed_s_ = 0., settled_s_ = 0., blocked_s_ = 0., release_s_ = 0.;
 };

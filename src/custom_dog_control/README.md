@@ -61,7 +61,7 @@ WBC 先用权重乘任务残差，再计算平方代价。参数 `wbc_contact_no
 
 ### 横移和制动
 
-手机备用输入见 [iPhone 双摇杆手柄](phone/README.md)。真机 `joy_source:=phone` 与实体手柄互斥，Fortress 可用 `phone_gamepad:=true`。可选择蓝牙、局域网或双通道，页面显示原始 URDF 静态站姿、实时估计速度和控制模式。双摇杆固定为 100% 量程，按推杆幅度连续输入。若整机 BMS 提供有效的 `/battery_state`，左下角显示电量，否则留空。趴姿下长按右上角「标定」1 s 可请求标定。左上角 Logs 可查阅中文故障原因，通信异常的关节在模型上标红。此时控制器仅订阅 `/phone_joy`，不再回退到 `/cmd_vel`。手机链路中断需要重新回中和使能。手机模式的 Joy 超时为 0.20 s，物理手柄默认 0.30 s。
+桌面 Run Dog 启动时优先选择 Xbox 兼容手柄，否则使用 `https://192.168.78.1:8443/`。两种模式都默认开启预对位，运行中不自动切换。手机输入见 [iPhone 双摇杆手柄](phone/README.md)。真机 `joy_source:=phone` 与实体手柄互斥，Fortress 可用 `phone_gamepad:=true`。可选择蓝牙、局域网或双通道，页面显示原始 URDF 静态站姿、实时估计速度和控制模式。双摇杆固定为 100% 量程，按推杆幅度连续输入。若整机 BMS 提供有效的 `/battery_state`，左下角显示电量，否则留空。趴姿下长按右上角「标定」1 s 可请求标定。左上角 Logs 可查阅中文故障原因，通信异常的关节在模型上标红。此时控制器仅订阅 `/phone_joy`，不再回退到 `/cmd_vel`。手机链路中断需要重新回中和使能。手机模式的 Joy 超时为 0.20 s，物理手柄默认 0.30 s。
 
 平地扫速脚本在每段 `rear_geometry` 和每次停车的 `release_to_end_of_hold.rear_geometry` 中分别记录后髋最低高度及两后膝最小估计净空。里程计姿态与关节反馈按仿真时间配对，膝壳用膝轴下方 22 mm 估算。净空到达或低于零、配对数据间断超过 50 ms 都会使该段验证失败。模型没有大腿和小腿碰撞体，此指标不能证明实机无接触。
 
@@ -286,7 +286,7 @@ MPC_TROT → 停车与新站立策略 → MPC_STANCE
 故障／LT+Y → FAULT → LT+B 确认 → PASSIVE（重新标定）
 ```
 
-**真机 LT+B 是主动趴下，紧急情况使用物理急停或 LT+Y。** 运动中先停稳，起身中可直接回落。控制器读取本次 START 首次生效的关节角，以 0.25 秒交接、2.5 秒 PD 轨迹、到位确认和 0.25 秒卸力回到 PASSIVE。默认关节侧 Kp 为 100、Kd 为 2.2。未标定、故障和停用不会触发主动趴下。详见[手柄与保护](../../docs/hardware.md)。本流程仍需真机承重验收。
+**真机 LT+B 是主动趴下，紧急情况使用物理急停或 LT+Y。** 运动中先停稳，起身中可直接回落。控制器以本次 START 首次生效的关节角为基准。四条小腿的趴下目标距关节下限至少 0.15 rad，当前下限为 −162°，对应目标约 −153.41°。标定角仍为 −161.8°。控制器经过 0.25 秒交接、2.5 秒 PD 轨迹、到位确认和 0.25 秒卸力回到 PASSIVE。默认关节侧 Kp 为 100、Kd 为 2.2。未标定、故障和停用不会触发主动趴下。详见[手柄与保护](../../docs/hardware.md)。本流程仍需真机承重验收。
 
 真机使用 event2joy 布局，左摇杆控制前后和侧移，右摇杆左右控制转向。LT 对应旧 L2，单按 A／X 不切换模式。START 只声明当前机械参考姿态并采零，不起身；辅助结束后需重新按 START。LT+X 不能从被动状态直接起身，起身时提前按下也不排队。三轴带 0.08 死区，`vx=-LY、vy=-LX、yaw=-RX`；摇杆回中保持站立。真实 RViz 使用反馈与 FK，未标定编码器姿态和足端 TF 不代表机械零位或足底测力。
 
@@ -458,9 +458,9 @@ python3 tools/replay_wbc.py --redistribute "$out/baseline"/trace/wbc_replay.*.bi
 
 ## English
 
-The [iPhone BLE/LAN backup pad](phone/README.md#english) is opt-in. It uses a dedicated `/phone_joy` input with no fallback to `/cmd_vel`. The flat-ground speed sweep reports rear hip height and estimated knee clearance during both motion and braking. It combines independent odometry with joint feedback and subtracts a 22 mm housing allowance from the knee axis. The point-foot model has no thigh or calf collisions.
+Desktop Run Dog selects the [iPhone LAN pad](phone/README.md#english) when no Xbox-compatible gamepad is available. Both modes enable startup alignment by default. It uses a dedicated `/phone_joy` input with no fallback to `/cmd_vel`. The flat-ground speed sweep reports rear hip height and estimated knee clearance during both motion and braking. It combines independent odometry with joint feedback and subtracts a 22 mm housing allowance from the knee axis. The point-foot model has no thigh or calf collisions.
 
-**On hardware, LT+B requests an active return to the calibrated START pose.** During Trot the controller parks first. The default 2.5 s PD trajectory follows a 0.25 s handoff. Once settled, the controller fades the gains over 0.25 s and enters PASSIVE. LT+Y takes priority and immediately requests a software emergency stop. In FAULT, LT+B only acknowledges the fault. A new calibration is required. Loaded physical operation remains unverified.
+**On hardware, LT+B requests a controlled return toward the START pose.** Each calf target stays at least 0.15 rad above its lower limit. With the current −162° limit, the target is about −153.41°. The START calibration stays at −161.8°. During Trot the controller parks first. The default 2.5 s PD trajectory follows a 0.25 s handoff. Once settled, the controller fades the gains over 0.25 s and enters PASSIVE. LT+Y takes priority and immediately requests a software emergency stop. In FAULT, LT+B only acknowledges the fault. A new calibration is required. Loaded physical operation remains unverified.
 
 The optional board services pin editor extensions and indexers to CPUs 0–1 and route motor UART interrupts to CPUs 2–3. Unbound kernel workers share CPUs 2–7 system-wide. The control process still uses the large cores. Stop robot control before changing this profile.
 

@@ -41,6 +41,20 @@ systemctl --user is-active qr-background-affinity.timer
 
 停用时运行 `sudo systemctl disable --now qr-uart-affinity.service` 和 `systemctl --user disable --now qr-background-affinity.timer`。已限核的用户进程需重启对应应用或重新登录后恢复。新建 VS Code 终端及扩展拉起的子进程可能继承 0–1 掩码。需要全核编译时可在该终端使用 `taskset -c 0-7 colcon build` 并保留原构建选项。`run_real.sh` 自动模式会重新检测大核，显式 `DOG_CPU_AFFINITY` 仍优先。
 
+## NMPC 策略时序
+
+开启 `cycle_trace` 后，控制器在 `cycle-trace/controller.*.bin` 中记录七个单调时钟时间戳，单位为纳秒。触发安全检查故障时，故障日志也保留这七个字段。
+
+| 字段 | 采样点 |
+| --- | --- |
+| `solve_start_ns` | 调用 `advanceMpc()` 前 |
+| `solve_end_ns` | 求解器执行 `postSolverRun()` 时 |
+| `policy_publish_ns` | MRT 持锁将策略放入缓冲区时 |
+| `policy_receive_ns` | 控制线程持锁取出同一份策略时 |
+| `latest_solve_start_ns`、`latest_solve_end_ns`、`latest_publish_ns` | 记录当拍能看到的各阶段最新进度，可能来自不同次求解 |
+
+`tools/analyze_cycle_trace.py` 在 `controller.policy_timing` 下按接收时间去重并统计前三段耗时。分析 40 ms 超期时，结合最后三个字段和同次故障日志判断进度。只用前四个字段计算同一份策略的阶段耗时。当前记录长 3432 字节，分析器仍能读取 3240 和 3376 字节的旧记录，旧记录缺少分段时序。
+
 ## 2026-11-16：站立交接策略超时与处理入口
 
 操作者两次真实站立记录（ROS 日志目录分别始于 `23-39-43`、`23-40-24`）都在
@@ -501,7 +515,9 @@ src/custom_dog_control/scripts/run_dog.sh
 
 **LT+B 会主动驱动关节。紧急情况使用物理急停或 LT+Y。** 行走中先撤销行走使能并停车，确认四足站立策略、机身平稳和 WBC 支撑分配连续满足 120 ms 才进入 `LIE_DOWN`。支撑力来自模型。等待期间手柄失联或 4 秒仍未稳定会取消趴下，行走保持禁用，需重新按键。起身中按 LT+B 可直接从当前姿态回落。预对位期间 LT+B 仍用于取消辅助。
 
-目标取本次 START 标定首次生效的 12 路输出侧角度。交接 0.25 秒后按五次曲线回落，默认用时 2.5 秒，关节侧 Kp 为 100、Kd 为 2.2。目标速度和前馈为零。各关节误差不超过 0.075 rad、速度不超过 0.35 rad/s 持续 0.12 秒后，按 0.25 秒卸力，进入零输出 PASSIVE。持续跟踪误差超过 0.25 rad 达 0.25 秒或轨迹结束后 1 秒仍未到位会锁存 FAULT。原有通信、IMU、关节及急停保护继续生效。正常趴下保留标定，松开起身按键再按 LT+A 才能起身。未完成真机承重趴下验收。
+趴下以本次 START 标定首次生效的 12 路输出侧角度为基准。四条小腿的指令终点距关节下限至少 0.15 rad，髋和大腿保留 0.12 rad。对当前小腿下限 −162° 和标定角 −161.8°，趴下目标为 −153.41°。到位判断使用该目标。再次起身的越限检查仍使用原始 START 样本。余量只约束趴下指令，卸力后关节仍可能因重力继续折叠。
+
+交接 0.25 秒后按五次曲线回落，默认用时 2.5 秒，关节侧 Kp 为 100、Kd 为 2.2。目标速度和前馈为零。小腿位置误差不超过 0.09 rad、髋和大腿位置误差不超过 0.075 rad，且各关节速度不超过 0.35 rad/s 持续 0.12 秒后，按 0.25 秒卸力，进入零输出 PASSIVE。持续跟踪误差超过 0.25 rad 达 0.25 秒或轨迹结束后 1 秒仍未到位会锁存 FAULT。原有通信、IMU、关节及急停保护继续生效。正常趴下保留标定，松开起身按键再按 LT+A 才能起身。未完成真机承重趴下验收。
 
 真机 `legacy_joy_layout=true` 使用 event2joy 轴顺序及 LT 组合键，LT 即旧 L2。单按 A/X 不切换模式；START 不自动起身，LT+A/X 不会隐式完成标定。三轴保留 0.08 死区，转换到 REP-103 后为 `vx=-LY、vy=-LX、yaw=-RX`。
 

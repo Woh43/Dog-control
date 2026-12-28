@@ -701,6 +701,78 @@ TEST_F(ParkingTransitionTest, EmergencyStopOverridesManualReturn) { CheckReturn(
 TEST_F(ParkingTransitionTest, StalledReturnFaultsAndRequiresNewCalibration) { CheckReturn(false, true); }
 TEST_F(ParkingTransitionTest, ManualReturnParksBeforeFoldingAndCancelsOnStaleJoy) { CheckManualParking(); }
 
+TEST(ProneReturn, ReservesLowerTravelWithoutChangingCalibrationOrRelease) {
+  ProneReturn path;
+  JointSample sample{};
+  sample.valid.fill(1.);
+  SafetyLimits limits;
+  for (std::size_t i = 0; i < kJointCount; ++i) {
+    const bool calf = i % kJointsPerLeg == 2;
+    limits.lower_position[i] = calf ? -162. * kDegreesToRadians : -1.;
+    limits.upper_position[i] = calf ? -.84 : 2.;
+    sample.position[i] = kProneCalibrationPose[i % kJointsPerLeg];
+  }
+  sample.position[6] = .012;
+  const auto calibrated = sample;
+  path.Capture(sample, limits);
+  ASSERT_TRUE(path.hasTarget());
+  sample.position = kDefaultNominalJointPositions;
+  HybridJointCommand command{};
+  path.Begin(sample, command);
+  int unloading = 0;
+  auto state = ProneReturn::Result::Moving;
+  for (int tick = 0; tick < 850; ++tick) {
+    state = path.Advance(sample, .004, 2.5, 100., 2.2, command);
+    if (state == ProneReturn::Result::Complete) break;
+    ASSERT_EQ(state, ProneReturn::Result::Moving);
+    sample.position = command.position;
+    if (tick < 688) continue;
+    for (std::size_t j = 0; j < kJointCount; ++j) {
+      const double goal = j % kJointsPerLeg == 2 ? limits.lower_position[j] + .15
+                                                 : calibrated.position[j];
+      if (j % kJointsPerLeg == 2) {
+        EXPECT_NEAR(command.position[j] / kDegreesToRadians, -153.405633, 1e-6);
+      }
+      EXPECT_NEAR(command.position[j], goal, 1e-12);
+      EXPECT_NEAR(command.kp[j] / 100., command.kd[j] / 2.2, 1e-12);
+    }
+    if (command.kp[0] < 100.) ++unloading;
+  }
+  EXPECT_EQ(state, ProneReturn::Result::Complete);
+  EXPECT_NEAR(unloading * .004, .25, .005);
+  EXPECT_TRUE(path.NearTarget(calibrated));
+  EXPECT_FALSE(path.NearTarget(sample));  // Restart exception still checks the original START.
+}
+
+TEST(ProneReturn, RelaxedSettlingIsCalfOnlyAndStillRequiresLowSpeed) {
+  auto finish = [](std::size_t joint, double error, double speed) {
+    ProneReturn path;
+    SafetyLimits limits;
+    limits.lower_position.fill(-3.);
+    limits.upper_position.fill(3.);
+    JointSample sample{};
+    sample.valid.fill(1.);
+    sample.position = kDefaultNominalJointPositions;
+    path.Capture(sample, limits);
+    HybridJointCommand command{};
+    path.Begin(sample, command);
+    sample.position[joint] -= error;
+    sample.velocity[joint] = speed;
+    auto result = ProneReturn::Result::Moving;
+    for (int i = 0; i < 1000 && result == ProneReturn::Result::Moving; ++i) {
+      result = path.Advance(sample, .004, 2.5, 100., 2.2, command);
+    }
+    return result;
+  };
+  for (std::size_t j = 0; j < kJointCount; ++j) {
+    EXPECT_EQ(finish(j, .0795, .058), j % kJointsPerLeg == 2
+        ? ProneReturn::Result::Complete : ProneReturn::Result::Blocked);
+  }
+  EXPECT_EQ(finish(11, .0899, 0.), ProneReturn::Result::Complete);
+  EXPECT_EQ(finish(11, .0901, 0.), ProneReturn::Result::Blocked);
+  EXPECT_EQ(finish(11, .0795, .351), ProneReturn::Result::Blocked);
+}
+
 TEST(ProneReturn, RequiresContinuousQuietSupportAndRejectsExpiredRequests) {
   EXPECT_TRUE(ProneReturn::Supporting({29., 30., 46., 47.}, 149.));
   EXPECT_FALSE(ProneReturn::Supporting({55., 0., 18., 18.}, 149.));

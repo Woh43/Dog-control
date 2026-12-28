@@ -381,6 +381,8 @@ controller_interface::return_type NmpcWbcController::update(
     if (!safety_monitor_->Evaluate(safety_input)) {
       if (controller_fault_reason_.empty()) {
         // Latch the exact safety input before FAULT invalidates the policy.
+        diagnostics::ControllerCycleRecord timing;
+        backend_->FillCycleTraceReferences(timing);
         // lastSolveTimeMs is an asynchronous diagnostic sample, not an input
         // to this decision and not necessarily the solve for this policy.
         std::ostringstream reason;
@@ -395,6 +397,13 @@ controller_interface::return_type NmpcWbcController::update(
                << "; policy_valid=" << last_policy_.valid
                << "; policy_evaluated=" << evaluated
                << "; solver_healthy=" << safety_input.solver_valid
+               << "; solve_start_ns=" << timing.solve_start_ns
+               << "; solve_end_ns=" << timing.solve_end_ns
+               << "; policy_publish_ns=" << timing.policy_publish_ns
+               << "; policy_receive_ns=" << timing.policy_receive_ns
+               << "; latest_solve_start_ns=" << timing.latest_solve_start_ns
+               << "; latest_solve_end_ns=" << timing.latest_solve_end_ns
+               << "; latest_publish_ns=" << timing.latest_publish_ns
                << "; last_solve_ms_async=" << backend_->lastSolveTimeMs()
                << "; control_period_ms=" << control_period_ms_
                << "; io_period_ms=" << io_period_ms_

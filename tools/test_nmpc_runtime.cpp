@@ -60,18 +60,23 @@ int main(int argc, char** argv) {
   try {
     const std::filesystem::path workspace(argv[1]);
     const auto package = workspace / "src/custom_dog_control";
-    auto parameters = YAML::LoadFile((package / "config/controllers.yaml").string())
-                          ["nmpc_wbc_controller"]["ros__parameters"];
+    const auto common = YAML::LoadFile((package / "config/controllers.yaml").string());
+    auto parameters = YAML::Clone(common["nmpc_wbc_controller"]["ros__parameters"]);
     const auto real_config = YAML::LoadFile((package / "config/real_controller.yaml").string());
     const auto overlay = real_config["nmpc_wbc_controller"]["ros__parameters"];
     for (const auto& item : overlay) parameters[item.first.as<std::string>()] = item.second;
-    const double update_rate = real_config["controller_manager"]["ros__parameters"]["update_rate"].as<double>();
+    const auto override_rate = real_config["controller_manager"]["ros__parameters"]["update_rate"];
+    const double update_rate = override_rate ? override_rate.as<double>()
+        : common["controller_manager"]["ros__parameters"]["update_rate"].as<double>();
     const double dt = 1.0 / update_rate;
     dog::NmpcBackendConfig config;
     config.task_file = argv[2];
     config.reference_file = (package / "config/nmpc/reference.info").string();
     config.urdf_file = (workspace / "src/custom_dog_description/urdf/custom_dog.urdf").string();
     config.frequency_hz = parameters["mpc_frequency_hz"].as<double>();
+    config.trot_period_s = parameters["trot_period_s"].as<double>();
+    config.trot_double_support_s = parameters["trot_double_support_s"].as<double>();
+    config.use_friction_cone_cost = parameters["mpc_use_friction_cone_cost"].as<bool>();
     config.solver_threads = parameters["mpc_solver_threads"].as<int>();
     config.nominal_height_m = parameters["nominal_height_m"].as<double>();
     auto nominal = parameters["stand_up_joint_positions"].as<std::vector<double>>();
@@ -210,7 +215,8 @@ int main(int argc, char** argv) {
     std::cout << "FAULT_RECOVERY_PASS sequence_before=" << pre_fault_sequence
               << " sequence_after=" << fault_recovered_sequence << std::endl;
 
-    Stats solver_stats, wbc_stats;
+    Stats solver_stats, wbc_stats, solve_stage, publish_stage, receive_stage;
+    std::uint64_t previous_receive = 0;
     std::map<std::string, Stats> phase_solver, phase_wbc;
     std::map<std::size_t, std::size_t> valid_wbc_by_mode, invalid_wbc_by_mode;
     std::set<std::uint64_t> seen_sequences;
@@ -233,6 +239,27 @@ int main(int argc, char** argv) {
           all_modes.insert(policy.mode);
           modes.insert(policy.mode);
           if (seen_sequences.insert(policy.sequence).second) {
+            dog::diagnostics::ControllerCycleRecord trace;
+            backend.FillCycleTraceReferences(trace);
+            const auto checked_ns = dog::diagnostics::TraceSteadyNs();
+            Require(trace.solve_start_ns > 0 && trace.solve_start_ns <= trace.solve_end_ns &&
+                    trace.solve_end_ns <= trace.policy_publish_ns &&
+                    trace.policy_publish_ns <= trace.policy_receive_ns &&
+                    trace.policy_receive_ns > previous_receive &&
+                    trace.policy_receive_ns <= checked_ns,
+                    "incomplete or out-of-order MRT timing");
+            // The solver may already be working on a later observation.
+            Require(trace.latest_solve_start_ns >= trace.solve_start_ns &&
+                    trace.latest_solve_end_ns >= trace.solve_end_ns &&
+                    trace.latest_publish_ns >= trace.policy_publish_ns &&
+                    trace.latest_solve_start_ns <= checked_ns &&
+                    trace.latest_solve_end_ns <= checked_ns &&
+                    trace.latest_publish_ns <= checked_ns,
+                    "invalid solver progress timestamps");
+            previous_receive = trace.policy_receive_ns;
+            solve_stage.values.push_back((trace.solve_end_ns - trace.solve_start_ns) * 1e-6);
+            publish_stage.values.push_back((trace.policy_publish_ns - trace.solve_end_ns) * 1e-6);
+            receive_stage.values.push_back((trace.policy_receive_ns - trace.policy_publish_ns) * 1e-6);
             solver_stats.values.push_back(policy.solve_time_ms);
             phase_solver[name].values.push_back(policy.solve_time_ms);
             std::cout << "POLICY phase=" << name << " sequence=" << policy.sequence
@@ -282,7 +309,11 @@ int main(int argc, char** argv) {
         << ",\"injected_solver_exceptions\":" << injected_exceptions.load()
         << ",\"fault_recovered_sequence\":" << fault_recovered_sequence
         << ",\"distinct_policies\":" << seen_sequences.size() << ",\"solver\":";
-    solver_stats.Json(out); out << ",\"wbc\":"; wbc_stats.Json(out);
+    solver_stats.Json(out);
+    out << ",\"solve_stage\":"; solve_stage.Json(out);
+    out << ",\"end_to_publish\":"; publish_stage.Json(out);
+    out << ",\"publish_to_receive\":"; receive_stage.Json(out);
+    out << ",\"wbc\":"; wbc_stats.Json(out);
     out << ",\"max_tau_nm\":" << max_tau << ",\"max_equality_residual\":" << max_eq
         << ",\"max_inequality_violation\":" << max_ineq << ",\"ticks_exceeding_period\":" << missed_update_periods
         << ",\"modes\":["; bool first = true;

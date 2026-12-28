@@ -387,6 +387,7 @@ install(PROGRAMS
   DESTINATION lib/${PROJECT_NAME}
 )
 install(FILES
+  scripts/gamepad_devices.py
   scripts/phone_lan.py
   scripts/phone_diagnostics.py
   scripts/phone_telemetry.py

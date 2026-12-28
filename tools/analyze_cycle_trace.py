@@ -36,9 +36,13 @@ LEGACY_CONTROLLER_DTYPE = np.dtype(
     [(n, '<f8', (12,)) for n in ('policy_position', 'policy_velocity', 'nominal_position', 'nominal_velocity', 'previous_nominal_position', 'previous_nominal_velocity', 'node_left_position', 'node_right_position', 'node_left_velocity', 'node_right_velocity', 'qp_torque', 'qp_pd_nominal', 'qp_pd_lower', 'qp_pd_upper', 'output_p', 'output_d', 'output_total')] +
     [(n, '<f8', (3,)) for n in ('base_position', 'base_velocity', 'base_euler_zyx')], align=True)
 CONTACT_FORCE_FIELDS = ('nominal_fz_n', 'evaluated_fz_n', 'wbc_reference_fz_n', 'wbc_qp_fz_n')
-CONTROLLER_DTYPE = np.dtype(LEGACY_CONTROLLER_DTYPE.descr +
+FORCE_CONTROLLER_DTYPE = np.dtype(LEGACY_CONTROLLER_DTYPE.descr +
     [(n, '<f8', (4,)) for n in CONTACT_FORCE_FIELDS] +
     [('contact_feedback_scale', '<f8')], align=True)
+TIMING_FIELDS = ('solve_start_ns', 'solve_end_ns', 'policy_publish_ns', 'policy_receive_ns',
+                 'latest_solve_start_ns', 'latest_solve_end_ns', 'latest_publish_ns')
+CONTROLLER_DTYPE = np.dtype(FORCE_CONTROLLER_DTYPE.descr +
+                            [(n, '<u8') for n in TIMING_FIELDS], align=True)
 HARDWARE_DTYPE = np.dtype(
     [(n, '<u8') for n in ('read_sequence', 'manager_time_ns', 'source_write_sequence', 'source_write_time_ns', 'source_write_steady_ns', 'read_start_ns', 'read_end_ns', 'flags')] +
     [(n, '<f8') for n in ('calibration_request', 'emergency_stop_request', 'motion_request', 'motion_enabled', 'calibrated_before', 'calibrated_after', 'alignment_before', 'alignment_after')] +
@@ -68,9 +72,10 @@ assert WBC_REPLAY_DTYPE.itemsize == 2496
 assert (LEGACY_WBC_REPLAY_DTYPE.itemsize, DIAGONAL_WBC_REPLAY_DTYPE.itemsize,
         OVERLAP_WBC_REPLAY_DTYPE.itemsize, NORMAL_WBC_REPLAY_DTYPE.itemsize) == (1608, 1712, 1744, 1752)
 assert (HEADER.size, FOOTER.size, COMMAND.itemsize, FEEDBACK.itemsize, MOTOR.itemsize, ROUND.itemsize,
-        LEGACY_CONTROLLER_DTYPE.itemsize, CONTROLLER_DTYPE.itemsize, HARDWARE_DTYPE.itemsize
-        ) == (64, 64, 480, 384, 160, 1944, 3240, 3376, 6432)
+        LEGACY_CONTROLLER_DTYPE.itemsize, FORCE_CONTROLLER_DTYPE.itemsize, CONTROLLER_DTYPE.itemsize, HARDWARE_DTYPE.itemsize
+        ) == (64, 64, 480, 384, 160, 1944, 3240, 3376, 3432, 6432)
 DTYPES = {(1, LEGACY_CONTROLLER_DTYPE.itemsize): LEGACY_CONTROLLER_DTYPE,
+          (1, FORCE_CONTROLLER_DTYPE.itemsize): FORCE_CONTROLLER_DTYPE,
           (1, CONTROLLER_DTYPE.itemsize): CONTROLLER_DTYPE,
           (2, HARDWARE_DTYPE.itemsize): HARDWARE_DTYPE,
           (3, LEGACY_WBC_REPLAY_DTYPE.itemsize): LEGACY_WBC_REPLAY_DTYPE,
@@ -198,6 +203,49 @@ def decode_rx(raw):
             'position': position*6.2832/32768.}
 
 
+def policy_timing(c):
+    """One sample per accepted MRT buffer, not per control tick."""
+    stages = defaultdict(list)
+    late = []
+    last_receive = last_late = previous_cycle = previous_seq = None
+    invalid = 0
+    if 'policy_receive_ns' not in c.dtype.names:
+        return {'accepted': 0, 'available': False}
+    for r in c:
+        start, end, pub, recv, running, done, buffered = (int(r[k]) for k in TIMING_FIELDS)
+        if not recv:
+            continue
+        if not (0 < start <= end <= pub <= recv <= int(r['end_ns'])):
+            invalid += 1
+            continue
+        cycle, seq = int(r['cycle']), int(r['policy_sequence'])
+        if recv != last_receive:
+            stages['solve_ms'].append((end-start)/1e6)
+            stages['end_to_publish_ms'].append((pub-end)/1e6)
+            stages['publish_to_receive_ms'].append((recv-pub)/1e6)
+            if previous_cycle == cycle-1 and previous_seq == seq-1 and recv > last_receive:
+                stages['receive_interval_ms'].append((recv-last_receive)/1e6)
+            last_receive = recv
+        previous_cycle, previous_seq = cycle, seq
+        # Snapshot at the end of the control tick. A new publication can
+        # race the safety check. Report progress, not a causal diagnosis.
+        if r['policy_age_s'] > .040 and int(r['mode']) in (3, 4, 5) and recv != last_late:
+            last_late = recv
+            if buffered > pub:
+                stage, stamp = 'published_not_received', buffered
+            elif done > buffered:
+                stage, stamp = 'end_to_publish', done
+            elif running > done:
+                stage, stamp = 'solving', running
+            else:
+                stage, stamp = 'between_solves', buffered
+            late.append(dict(cycle=cycle, policy_sequence=seq, age_ms=1000*float(r['policy_age_s']),
+                             progress_at_trace=stage, progress_elapsed_ms=(int(r['end_ns'])-stamp)/1e6,
+                             period_ms=1000*float(r['period_s'])))
+    return dict(accepted=len(stages['solve_ms']), available=bool(stages['solve_ms']),
+                invalid_rows=invalid, over_40ms=late, stages={k:stats(v) for k,v in stages.items()})
+
+
 def controller_analysis(c, deadline_ms=4.):
     modes = {}
     for mode in np.unique(c['mode']):
@@ -256,7 +304,7 @@ def controller_analysis(c, deadline_ms=4.):
         valid = (cur['feedback']['valid'] >= .5) & (prev['feedback']['valid'] >= .5)
         residual = (cur['nominal_position']-prev['nominal_position'])/dt - .5*(cur['nominal_velocity']+prev['nominal_velocity'])
         velocities.append(np.where(valid, residual, np.nan))
-    return {'by_mode': modes, 'same_query_new_minus_old_nominal_jump_rad': per_joint(jumps),
+    return {'by_mode': modes, 'policy_timing': policy_timing(c), 'same_query_new_minus_old_nominal_jump_rad': per_joint(jumps),
             'same_policy_no_event_qdot_minus_mean_dq_rad_s': per_joint(velocities),
             'qdot_comparison_pairs': len(velocities), 'qdot_excluded_pairs': dict(excluded)}
 
@@ -461,12 +509,13 @@ def analyze(trace_dir, csv_dir=None, deadline_ms=4.):
     for path in files:
         records, quality = parse_file(path)
         qualities.append(quality)
-        if records.dtype == LEGACY_CONTROLLER_DTYPE:
-            promoted = np.empty(len(records), dtype=CONTROLLER_DTYPE)
+        if records.dtype in (LEGACY_CONTROLLER_DTYPE, FORCE_CONTROLLER_DTYPE):
+            promoted = np.zeros(len(records), dtype=CONTROLLER_DTYPE)
             for field in records.dtype.names:
                 promoted[field] = records[field]
             for field in (*CONTACT_FORCE_FIELDS, 'contact_feedback_scale'):
-                promoted[field] = np.nan
+                if field not in records.dtype.names:
+                    promoted[field] = np.nan
             records = promoted
         if quality['header']['type_id'] in (1, 2):
             groups[quality['header']['type_id']].append(records)

@@ -155,7 +155,7 @@ double SteadyNowSeconds() {
 
 // 控制线程只提交步态意图；求解器在 preSolverRun 的同步点修改接触计划。
 // 请求是最新值语义，不承诺逐个执行短时间内连续到来的切换。
-class GaitCommandModule final : public ocs2::SolverSynchronizedModule {
+class GaitCommandModule final : public ocs2::SolverSynchronizedModule, public ocs2::MrtObserver {
  public:
   explicit GaitCommandModule(
       std::shared_ptr<ocs2::legged_robot::SwitchedModelReferenceManager> reference_manager,
@@ -208,9 +208,40 @@ class GaitCommandModule final : public ocs2::SolverSynchronizedModule {
     reference_manager_->getGaitSchedule()->insertModeSequenceTemplate(gait, transition_start, final_time);
   }
 
-  void postSolverRun(const ocs2::PrimalSolution&) override {}
+  void BeginSolve() {
+    solving_ = {diagnostics::TraceSteadyNs(), 0, 0};
+    started_.store(solving_.start, std::memory_order_release);
+  }
+  void postSolverRun(const ocs2::PrimalSolution&) override {
+    solving_.end = diagnostics::TraceSteadyNs();
+    ended_.store(solving_.end, std::memory_order_release);
+  }
+  // Both MRT callbacks execute under the existing buffer mutex. Keep the
+  // metadata with the swapped solution even when the solver laps the reader.
+  void modifyBufferedSolution(const ocs2::CommandData&, ocs2::PrimalSolution&) override {
+    buffered_ = solving_;
+    buffered_.publish = diagnostics::TraceSteadyNs();
+    published_.store(buffered_.publish, std::memory_order_release);
+  }
+  void modifyActiveSolution(const ocs2::CommandData&, ocs2::PrimalSolution&) override {
+    active_ = buffered_;
+    received_ = diagnostics::TraceSteadyNs();
+  }
+  void Trace(diagnostics::ControllerCycleRecord& record) const {
+    record.solve_start_ns = active_.start;
+    record.solve_end_ns = active_.end;
+    record.policy_publish_ns = active_.publish;
+    record.policy_receive_ns = received_;
+    record.latest_publish_ns = published_.load(std::memory_order_acquire);
+    record.latest_solve_end_ns = ended_.load(std::memory_order_acquire);
+    record.latest_solve_start_ns = started_.load(std::memory_order_acquire);
+  }
 
  private:
+  struct Stamps { std::uint64_t start{}, end{}, publish{}; };
+  Stamps solving_, buffered_, active_;
+  std::uint64_t received_{};
+  std::atomic<std::uint64_t> started_{0}, ended_{0}, published_{0};
   std::shared_ptr<ocs2::legged_robot::SwitchedModelReferenceManager> reference_manager_;
   const double period_s_;
   const double double_support_s_;
@@ -413,6 +444,7 @@ class NmpcBackend::Impl {
       mpc->getSolverPtr()->addSynchronizedModule(gait_module);
 
       mrt = std::make_unique<ocs2::MPC_MRT_Interface>(*mpc);
+      mrt->addMrtObserver(gait_module);
       mrt->initRollout(&interface->getRollout());
       rbd_conversions = std::make_unique<ocs2::CentroidalModelRbdConversions>(
           interface->getPinocchioInterface(), info);
@@ -539,6 +571,7 @@ class NmpcBackend::Impl {
           }
           const double solve_observation_time =
               latest_observation_time.load(std::memory_order_acquire);
+          gait_module->BeginSolve();
           mrt->advanceMpc();
           if (config.use_sim_time) {
             // Keep the nominal phase for 250 Hz / 20 Hz fractional periods,
@@ -1933,6 +1966,7 @@ bool NmpcBackend::EvaluatePolicy(double now_seconds, PolicySample& output) {
 }
 
 void NmpcBackend::FillCycleTraceReferences(diagnostics::ControllerCycleRecord& output) const {
+  if (impl_->gait_module) impl_->gait_module->Trace(output);
   const auto& source = impl_->reference_trace;
   output.flags |= source.flags | (impl_->config.nominal_joint_reference ? 256 : 0);
   output.query_time_s = source.query_time_s;

@@ -56,8 +56,12 @@ struct ControllerCycleRecord {
   std::array<double, kLegCount> wbc_reference_fz_n = kUnrecordedContactNormalForce;
   std::array<double, kLegCount> wbc_qp_fz_n = kUnrecordedContactNormalForce;
   double contact_feedback_scale = std::numeric_limits<double>::quiet_NaN();
+  // Monotonic clock. Accepted four stamps belong to the same MRT swap.
+  // The three independent progress markers include unaccepted solves.
+  std::uint64_t solve_start_ns{}, solve_end_ns{}, policy_publish_ns{}, policy_receive_ns{};
+  std::uint64_t latest_solve_start_ns{}, latest_solve_end_ns{}, latest_publish_ns{};
 };
-static_assert(sizeof(ControllerCycleRecord) == 3376);
+static_assert(sizeof(ControllerCycleRecord) == 3432);
 
 // Motor flags: 1 attempted, 2 received, 4 decode attempted, 8 decoded,
 // 16 SDK correct, 32 ID match, 64 mode match, 128 finite,

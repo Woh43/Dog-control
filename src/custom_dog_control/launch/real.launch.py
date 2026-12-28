@@ -238,12 +238,12 @@ def _configure_controllers(context, common_file, real_file, canonical_urdf):
         f'NMPC {mpc_hz:g} Hz; policy age limit {2.0 / mpc_hz:g} s; '
         f'Raibert placement {parameters.get("raibert_foot_placement", False)}; '
         f'NMPC touchdown weight {parameters.get("nmpc_touchdown_weight", 0.):g}; '
-        + ('phone input only (/phone_joy), startup alignment disabled; ' if phone else '')
+        + ('phone input only (/phone_joy); ' if phone else '')
         + ('candidate, requires standing validation; ' if manager['update_rate'] != previous_hz else '')
         + f'parameters saved to {snapshot}')
     return [LogInfo(msg=timing_message),
             SetLaunchConfiguration('real_controllers_file', str(path)),
-            SetLaunchConfiguration('real_startup_alignment_enabled', 'false' if phone else
+            SetLaunchConfiguration('real_startup_alignment_enabled',
                                    LaunchConfiguration('startup_alignment_enabled', default='false')),
             SetLaunchConfiguration('real_motor_pd_signed_budget',
                 'true' if float(parameters.get('motor_pd_budget_horizon_s', 0.0)) > 0.0 else 'false')]
@@ -460,7 +460,7 @@ def generate_launch_description():
         DeclareLaunchArgument('joy_event_path', default_value='auto'),
         DeclareLaunchArgument('start_imu', default_value='true'),
         DeclareLaunchArgument('joy_source', default_value='event', choices=['event', 'phone'],
-                              description='phone uses only /phone_joy and disables startup alignment'),
+                              description='phone uses only /phone_joy. Both sources honor startup_alignment_enabled'),
         DeclareLaunchArgument('phone_transport', default_value='ble', choices=['ble', 'lan', 'both'],
                               description='Transport for joy_source=phone. Both share one control session'),
         DeclareLaunchArgument('phone_lan_host', default_value='',

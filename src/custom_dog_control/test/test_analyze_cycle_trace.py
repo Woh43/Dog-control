@@ -55,7 +55,8 @@ class SchemaTests(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup); self.root=Path(self.temp.name)
     def test_sizes_and_clean_empty_rotation_segment(self):
         self.assertEqual(M.LEGACY_CONTROLLER_DTYPE.itemsize,3240)
-        self.assertEqual(M.CONTROLLER_DTYPE.itemsize,3376); self.assertEqual(M.HARDWARE_DTYPE.itemsize,6432)
+        self.assertEqual(M.FORCE_CONTROLLER_DTYPE.itemsize,3376)
+        self.assertEqual(M.CONTROLLER_DTYPE.itemsize,3432); self.assertEqual(M.HARDWARE_DTYPE.itemsize,6432)
         path=self.root/'controller.00000.bin'; write_trace(path,controller(0),flags=7)
         records,q=M.parse_file(path); self.assertEqual(len(records),0); self.assertTrue(q['cleanly_closed'])
 
@@ -116,6 +117,27 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual([legs[leg]['samples'] for leg in ('FR','FL','RR','RL')], [0,1,1,0])
         self.assertEqual(legs['FL']['below_minus_1N']['evaluated_fz_n'], 1)
         self.assertEqual(legs['FL']['below_minus_1N']['wbc_qp_fz_n'], 0)
+
+    def test_policy_timing_uses_one_swap_and_independent_progress(self):
+        c = controller(3)
+        c['end_ns'] = [30_000_000, 70_000_000, 74_000_000]
+        for field, value in zip(M.TIMING_FIELDS, (1, 20, 21, 23, 40, 20, 21)):
+            c[field] = value * 1_000_000
+        c['policy_age_s'] = [.007, .047, .051]
+        timing = M.policy_timing(c)
+        self.assertEqual(timing['accepted'], 1)
+        self.assertEqual([timing['stages'][k]['max'] for k in
+                          ('solve_ms','end_to_publish_ms','publish_to_receive_ms')], [19.,1.,2.])
+        self.assertEqual(len(timing['over_40ms']), 1)
+        self.assertEqual(timing['over_40ms'][0]['progress_at_trace'], 'solving')
+        c['latest_publish_ns'] = 62_000_000
+        self.assertEqual(M.policy_timing(c)['over_40ms'][0]['progress_at_trace'], 'published_not_received')
+        old = np.zeros(1, dtype=M.FORCE_CONTROLLER_DTYPE)
+        old['wbc_qp_fz_n'] = 41.
+        write_trace(self.root/'controller.0.bin', old)
+        write_trace(self.root/'controller.1.bin', c)
+        self.assertEqual(M.analyze(self.root)['controller']['policy_timing']['accepted'], 1)
+
     def test_reject_version_size_type_endian_and_alignment(self):
         for changes in ({'version':2},{'record_size':8},{'type_id':8},{'endian':0x04030201},{'alignment':4}):
             with self.subTest(changes=changes):

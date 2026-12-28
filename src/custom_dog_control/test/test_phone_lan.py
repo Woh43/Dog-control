@@ -12,11 +12,29 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from phone_lan import ASSETS, LanServer, local_ip
+from phone_lan import ASSETS, LanServer, _pairing_token, local_ip
 from setup_phone_lan import prepare
 
 
 class Settings(unittest.TestCase):
+    def test_numeric_pin_requires_dedicated_hotspot_profile(self):
+        with tempfile.TemporaryDirectory() as temp, patch('phone_lan.CONFIG', Path(temp)):
+            host = '192.168.78.1'
+            profile = Path(temp) / host
+            profile.mkdir()
+            for cfg in (profile, Path(temp)):
+                token = cfg / 'pairing.txt'
+                token.write_text('01234567\n')
+                token.chmod(0o600)
+            self.assertEqual(_pairing_token(host, profile), '01234567')
+            for ip, cfg in ((host, Path(temp)), ('192.168.3.109', profile)):
+                with self.assertRaises(ValueError):
+                    _pairing_token(ip, cfg)
+            for invalid in ('1234567', '123456789', '1234567a', '１２３４５６７８'):
+                (profile / 'pairing.txt').write_text(invalid)
+                with self.assertRaises(ValueError):
+                    _pairing_token(host, profile)
+
     def test_address_profiles_do_not_mix_credentials(self):
         with tempfile.TemporaryDirectory() as temp, patch('phone_lan.CONFIG', Path(temp)):
             default = Path(temp)

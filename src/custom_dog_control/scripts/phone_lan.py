@@ -50,6 +50,16 @@ def _secret(path):
     return path
 
 
+def _pairing_token(host, config):
+    token = _secret(config / 'pairing.txt').read_text().strip()
+    # Only the dedicated Dog hotspot profile may opt in to an eight-digit PIN.
+    if host == '192.168.78.1' and config == CONFIG / host and re.fullmatch(r'[0-9]{8}', token):
+        return token
+    if not re.fullmatch(r'[A-Za-z0-9_-]{22,64}', token):
+        raise ValueError('Invalid pairing.txt, use setup_phone_lan.py')
+    return token
+
+
 class LanServer:
     """One authenticated binary-command stream. Callbacks run on the LAN thread.
 
@@ -80,12 +90,9 @@ class LanServer:
     def url(self):
         return 'https://' + self.authority
 
-    def start(self):
-        if self._thread:
-            raise RuntimeError('LAN service already started')
-        self._token = _secret(self.config / 'pairing.txt').read_text().strip()
-        if not re.fullmatch(r'[A-Za-z0-9_-]{22,64}', self._token):
-            raise ValueError('Invalid pairing.txt, use setup_phone_lan.py')
+    def _load_profile(self):
+        self._token = _pairing_token(self.host, self.config)
+        self._retry_after = 0.
         self._tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self._tls.minimum_version = ssl.TLSVersion.TLSv1_2
         self._tls.load_cert_chain(self.config / 'server.crt', _secret(self.config / 'server.key'))
@@ -96,6 +103,11 @@ class LanServer:
                 continue
             data = path.read_bytes()
             self._assets['/' + name] = (mime, data, gzip.compress(data, 3) if mime.startswith('text/') else None)
+
+    def start(self):
+        if self._thread:
+            raise RuntimeError('LAN service already started')
+        self._load_profile()
         self._thread = threading.Thread(target=self._worker, daemon=True, name='dogpad-https')
         self._thread.start()
         self._ready.wait()
@@ -178,9 +190,13 @@ class LanServer:
         tasks = []
         try:
             first = await asyncio.wait_for(ws.receive_json(), timeout=5.)
+            if self._active or time.monotonic() < self._retry_after:
+                return ws
             if (not isinstance(first, dict) or set(first) != {'token'} or
                     not isinstance(first['token'], str) or not first['token'].isascii() or
-                    not secrets.compare_digest(first['token'], self._token) or self._active):
+                    not secrets.compare_digest(first['token'], self._token)):
+                if len(self._token) == 8:
+                    self._retry_after = time.monotonic() + 1.
                 return ws
             # No await between checking and taking ownership.
             self._active = session
@@ -249,3 +265,16 @@ class LanServer:
             data = {name: current[name] for name in ('vx', 'vy', 'wz', 'mode', 'battery_pct', 'diag')
                     if name in current}
             await ws.send_str(json.dumps({'state': data}, allow_nan=False, separators=(',', ':')))
+
+
+if __name__ == '__main__':
+    # Desktop preflight only. Do not start ROS, listen, or accept commands.
+    import sys
+    try:
+        server = LanServer(sys.argv[1], int(sys.argv[2]), None, None, None)
+        server._load_profile()
+        with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind((server.host, server.port))
+    except (OSError, ValueError, IndexError) as error:
+        raise SystemExit(f'手机手柄启动检查失败，请检查热点、证书和端口占用。{error}')
