@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Temporary loopback-only TLS server. No ROS domain or production credentials."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 import importlib.util
 import io
 from pathlib import Path
+import socket
 import ssl
 import sys
 import tempfile
@@ -12,8 +14,87 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from phone_lan import ASSETS, LanServer, _pairing_token, local_ip
+from phone_lan import ASSETS, LanServer, _lan_socket, _pairing_token, local_ip
 from setup_phone_lan import prepare
+
+
+class ListenerLease(unittest.TestCase):
+    """Use a private broker and ephemeral loopback port, never the real hotspot."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / 'test.sock'
+        self.listener = socket.socket()
+        self.addCleanup(self.listener.close)
+        self.listener.bind(('127.0.0.1', 0))
+        self.address = self.listener.getsockname()
+        for key, value in [('WEB_LEASE', path), ('DOG_HOTSPOT', self.address)]:
+            substitute = patch('phone_lan.' + key, value)
+            substitute.start()
+            self.addCleanup(substitute.stop)
+        self.broker = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(self.broker.close)
+        self.broker.settimeout(2.)
+        self.broker.bind(str(path))
+        self.broker.listen()
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(self.pool.shutdown)
+
+    def respond(self, reply, *fds):
+        def exchange():
+            connection, _ = self.broker.accept()
+            with connection:
+                connection.settimeout(2.)
+                command = connection.recv(16)
+                if fds:
+                    socket.send_fds(connection, [reply], fds)
+                else:
+                    connection.sendall(reply)
+                self.assertEqual(connection.recv(16), b'')
+                return command
+        return self.pool.submit(exchange)
+
+    def test_probe_and_transfer(self):
+        self.listener.listen()
+        response = self.respond(b'ok')
+        with _lan_socket(*self.address, check_only=True) as probe:
+            self.assertIsNone(probe)
+        self.assertEqual(response.result(), b'check')
+        response = self.respond(b'ok', self.listener.fileno())
+        with _lan_socket(*self.address) as borrowed:
+            self.assertEqual(borrowed.getsockname(), self.address)
+            self.assertFalse(borrowed.get_inheritable())
+            self.assertFalse(response.done())
+        self.assertEqual(borrowed.fileno(), -1)
+        self.assertEqual(response.result(), b'take')
+        self.assertTrue(self.listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+
+    def test_fail_closed_on_busy_or_invalid_listener(self):
+        for probe in (True, False):
+            response = self.respond(b'busy')
+            with self.assertRaisesRegex(OSError, 'unavailable'), _lan_socket(*self.address, check_only=probe):
+                self.fail('Unexpected lease')
+            self.assertEqual(response.result(), b'check' if probe else b'take')
+        with socket.socket() as other:
+            other.bind(('127.0.0.1', 0))
+            other.listen()
+            for sock in (self.listener, other):
+                response = self.respond(b'ok', sock.fileno())
+                with self.assertRaisesRegex(OSError, 'Invalid'), _lan_socket(*self.address):
+                    self.fail('Unexpected lease')
+                self.assertEqual(response.result(), b'take')
+
+    def test_standalone_and_wrong_owner(self):
+        with patch('phone_lan.os.geteuid', return_value=-1):
+            with self.assertRaises(PermissionError), _lan_socket(*self.address):
+                self.fail('Unexpected owner')
+        with _lan_socket('127.0.0.1', 0) as direct:
+            self.assertNotEqual(direct.getsockname(), self.address)
+        self.listener.close()
+        with patch('phone_lan.WEB_LEASE', Path(self.broker.getsockname()).with_name('absent')):
+            with _lan_socket(*self.address) as direct:
+                self.assertEqual(direct.getsockname(), self.address)
 
 
 class Settings(unittest.TestCase):

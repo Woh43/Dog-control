@@ -1,18 +1,23 @@
 """Optional HTTPS/WSS transport for DogPad. No ROS imports or network on import."""
 import asyncio
+from contextlib import contextmanager
 import gzip
 import ipaddress
 import json
+import os
 import re
 import secrets
 import socket
 import ssl
+import struct
 import threading
 import time
 from pathlib import Path
 
 
 CONFIG = Path.home() / '.config/custom_dog_control/phone-lan'
+DOG_HOTSPOT = ('192.168.78.1', 8443)
+WEB_LEASE = Path('/run/dogpad-web/lease.sock')
 ASSETS = {
     'index.html': 'text/html',
     'pad.css': 'text/css',
@@ -58,6 +63,51 @@ def _pairing_token(host, config):
     if not re.fullmatch(r'[A-Za-z0-9_-]{22,64}', token):
         raise ValueError('Invalid pairing.txt, use setup_phone_lan.py')
     return token
+
+
+@contextmanager
+def _lan_socket(host, port, *, check_only=False):
+    """Borrow the dedicated hotspot listener if present. Other profiles bind directly."""
+    address = host, port
+    if address != DOG_HOTSPOT or not WEB_LEASE.exists():
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(address)
+            yield sock
+        return
+
+    # The standby web page has no control authority. A probe must never evict it.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as lease:
+        lease.settimeout(2.)
+        lease.connect(str(WEB_LEASE))
+        creds = struct.Struct('iII')
+        _, uid, _ = creds.unpack(lease.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, creds.size))
+        if uid != os.geteuid():
+            raise PermissionError('Unexpected DogPad web service owner')
+        lease.sendall(b'check' if check_only else b'take')
+        if check_only:
+            if lease.recv(16) != b'ok':
+                raise OSError('DogPad web listener unavailable')
+            yield None
+            return
+
+        reply, fds, flags, _ = socket.recv_fds(lease, 16, 1, socket.MSG_CMSG_CLOEXEC)
+        try:
+            if reply != b'ok' or len(fds) != 1 or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+                raise OSError('DogPad web listener unavailable')
+            # Python 3.10 recv_fds may ignore the requested close-on-exec flag.
+            os.set_inheritable(fds[0], False)
+            listener = socket.socket(fileno=fds[0])
+            fds.clear()
+        finally:
+            for fd in fds:
+                os.close(fd)
+        with listener:
+            if (listener.family != socket.AF_INET or listener.type != socket.SOCK_STREAM
+                    or listener.getsockname() != address
+                    or not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)):
+                raise OSError('Invalid DogPad web listener')
+            yield listener
 
 
 class LanServer:
@@ -135,19 +185,17 @@ class LanServer:
         app = web.Application(client_max_size=256)
         app.router.add_get('/{path:.*}', self._request)
         runner = web.AppRunner(app, access_log=None)
-        await runner.setup()
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                sock.bind((self.host, self.port))
+        with _lan_socket(self.host, self.port) as sock:
+            await runner.setup()
+            try:
                 self.port = sock.getsockname()[1]
                 await web.SockSite(runner, sock, ssl_context=self._tls).start()
                 self._ready.set()
                 await self._stop.wait()
                 await asyncio.gather(*(ws.close(code=1001) for ws in list(self._sockets)),
                                      return_exceptions=True)
-        finally:
-            await runner.cleanup()
+            finally:
+                await runner.cleanup()
 
     async def _request(self, request):
         from aiohttp import web
@@ -273,8 +321,7 @@ if __name__ == '__main__':
     try:
         server = LanServer(sys.argv[1], int(sys.argv[2]), None, None, None)
         server._load_profile()
-        with socket.socket() as probe:
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            probe.bind((server.host, server.port))
+        with _lan_socket(server.host, server.port, check_only=True):
+            pass
     except (OSError, ValueError, IndexError) as error:
         raise SystemExit(f'手机手柄启动检查失败，请检查热点、证书和端口占用。{error}')
